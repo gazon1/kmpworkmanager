@@ -15,14 +15,10 @@ Android uses WorkManager and AlarmManager. The first-party supported platform po
 
 ## Decision
 
-Core (`dev.brewkits:kmpworkmanager`) owns the public SPI in
-`dev.brewkits.kmpworkmanager.backend`, capabilities, normalized requests, the guarded runtime
-operations and the application facade. A backend owns OS registration, constraints, wakeups,
-retries, persistence/recovery and native callbacks. The existing platform-native worker bridges
-remain in the built-in adapters for the first increment.
+`PlatformBackend` and its runtime currently live in `:kmpworker` commonMain and are published as part of the monolithic `dev.brewkits:kmpworkmanager` artifact. This is the accepted SPI v1 implementation, **not yet a separately published Core artifact**. Extraction into `:kmpworker-core` and a standalone portable publication is tracked by [#5](https://github.com/gazon1/kmpworkmanager/issues/5). The intended Core owns portable contracts, normalized requests, checked runtime operations and common worker execution. A backend owns OS registration, constraints, wakeups, retries, persistence/recovery and native callbacks. The existing Android-native worker bridge remains in the built-in Android adapter.
 
 The [public Kotlin declarations](../../kmpworker/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend)
-are the contract. The following decisions settle the details of the original proposal.
+are the current contract location. The source-level SPI declarations are common Kotlin, but this does not by itself prove a separately published Core boundary. See the [Core/SPI audit](../audits/2026-12-23-core-spi-boundary-audit.md).
 
 - One interface, `PlatformBackend`, extends `BackendOperations`. The runtime exposes the latter
   as a checked operation view, without handing out lifecycle control of the backend itself.
@@ -94,8 +90,7 @@ return `BACKEND_NOT_READY` until it completes.
 The execution host is ready during start so a backend can resume durable work as it registers
 callbacks. The suspending public factory closes partial resources if start throws. The runtime stops
 admitting operations on close, cancels and joins its in-flight operations and observations,
-then calls backend close once. A late execution callback receives a failed worker result.
-A backend must release its resources even after a partial start, safely ignore late callbacks,
+then calls backend close once. The current runtime treats close as at-most-once even if `backend.close()` throws; the follow-up [#33](https://github.com/gazon1/kmpworkmanager/issues/33) tracks whether this policy should change and adds the missing failure/race tests. A late execution callback receives a failed worker result. A backend must release its resources even after a partial start, safely ignore late callbacks,
 and keep durable schedules unless explicitly cancelled. Call close from the runtime's owner,
 outside an operation or worker currently executing in that runtime.
 
@@ -124,15 +119,29 @@ The legacy defaults in `BackgroundTaskScheduler` remain for existing third-party
 ## Capability mapping
 
 **BE** = best effort, **G** = guaranteed under the stated preconditions, **—** = unsupported.
-The Android declarations are in [AndroidBackend.kt](../../kmpworker/src/androidMain/kotlin/dev/brewkits/kmpworkmanager/backend/AndroidBackend.kt). The former iOS column below is historical context only and is not part of the supported target matrix.
+The Android declarations are in [AndroidBackend.kt](../../kmpworker/src/androidMain/kotlin/dev/brewkits/kmpworkmanager/backend/AndroidBackend.kt). The table below summarizes the current built-in Android declarations; it is not a promise of OS execution timing.
 
-| Capability | Android |
+| Capability | Android | Guarantee / qualification |
 |---|---|---|
+| ONE_TIME / PERIODIC | BE | WorkManager controls execution timing |
+| EXACT_TIME | BE | AlarmManager permission and OS policy apply |
+| WINDOWED | BE | Earliest delay plus execution-time deadline |
+| CONTENT_URI | BE | WorkManager content URI trigger |
+| PERIODIC_FLEX | BE | WorkManager clamps to OS limits |
+| ALLOW_WHILE_IDLE | BE | Exact alarms only |
+| BATTERY_CONSTRAINTS / STORAGE_CONSTRAINTS | G | WorkManager request constraints |
+| NETWORK_CONSTRAINTS / UNMETERED_NETWORK_CONSTRAINT / CHARGING_CONSTRAINT | G | WorkManager request constraints |
+| TASK_TAGS | G | WorkManager tags |
+| TASK_DEADLINE | BE | One-time tasks and chain steps only |
+| TASK_CANCELLATION | BE | WorkManager and pending exact alarms |
+| TAG_CANCELLATION / WORKER_TYPE_CANCELLATION | BE | WorkManager tasks only |
+| TASK_STATE_OBSERVATION / TASK_QUERY | G | WorkManager records within retention; exact alarms excluded |
+| EXECUTION_HISTORY | BE | Library-maintained local history and retention |
+| TASK_CHAINS | BE | WorkManager continuations |
+| PERSISTENT_SCHEDULE / PROCESS_DEATH_RECOVERY | BE | WorkManager database and AlarmStore under OS policy |
+| BOOT_RECOVERY | BE | WorkManager and AlarmBootReceiver with manifest/permission requirements |---|
 
-Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduling rejects such
-combinations. Both engines ignore periodic deadlines, so strict requests return Unsupported for
-that combination. Android `allowWhileIdle` is meaningful only for exact alarms. WorkManager rejects the existing
-scheduler’s idle-plus-backoff combination, so DEVICE_IDLE is unsupported even on Android in SPI v1. The former iOS adapter had additional best-effort constraint limitations; those are not part of the supported platform contract and any future implementation must declare and test its own capabilities. These restrictions do not change the legacy Android scheduling path.
+Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduling rejects such combinations. Periodic deadlines are unsupported. Android `allowWhileIdle` is meaningful only for exact alarms. WorkManager rejects the existing scheduler’s idle-plus-backoff combination, so `DEVICE_IDLE` is unsupported even on Android in SPI v1. A future backend must declare and test its own capability set; the former iOS mapping is historical only.
 
 ## Current code mapping
 
@@ -143,11 +152,7 @@ scheduler’s idle-plus-backoff combination, so DEVICE_IDLE is unsupported even 
 | `KmpWorkManager.android.kt`, `AndroidBackend.kt`, `NativeSchedulerBackend` | Android adapter construction, capabilities and delegation |
 | Android `NativeTaskScheduler`, `AlarmStore`, `AlarmReceiver`, `AlarmBootReceiver` | WorkManager and exact alarm registration, cancellation, native recovery |
 | `KmpWorker`, `KmpHeavyWorker`, `BaseKmpWorker`, `AndroidWorkerFactory` | Existing AndroidX execution bridge and worker resolution |
-| `KmpWorkManager.ios.kt`, (retired iOS adapter; historical mapping only), `NativeSchedulerBackend` | iOS adapter construction, capabilities and delegation |
-| Former iOS `NativeTaskScheduler`, `IosBackgroundTaskHandler` | Historical BGTask registration/queue callback bridge; future backend must reimplement and validate independently |
-| `DynamicTaskDispatcher`, `SingleTaskExecutor`, `ChainExecutor`, `IosWorkerFactory` | Existing iOS worker/chain engine |
-| `IosFileStorage`, `IosFileCoordinator`, `QueueIndex`, `QueueRecordCodec`, `StorageMigration` | Persisted queue, integrity and recovery |
-| `IosNetworkStateProvider`, `StandaloneConstraintGuard` | iOS dispatch-time constraint evaluation |
+| Former iOS scheduler/queue/storage/worker classes | Historical implementation only; not shipped or maintained in the supported target matrix. A future iOS backend must implement and validate its own adapter. |
 | `TaskEventManager`, `EventSyncManager`, `RuntimeEventContext` | Scoped event emission and replay, legacy compatibility helpers |
 | `BuiltinWorkerRegistry`, `WorkerFactory`, `BackendExecutionHost` | Runtime registration and worker execution, independent of backend capability |
 
@@ -161,14 +166,8 @@ scheduler’s idle-plus-backoff combination, so DEVICE_IDLE is unsupported even 
   registration/boot restore. `V340DeadlineAndInputMergerTest`, `V340ObserveTaskStateAndroidTest`,
   `V340QueryTasksAndroidTest`, `ContentUriStressTest`, `AndroidExactAlarmTest` and
   `QA_AlarmBootRestoreTest` cover engine-specific behavior and OS integration.
-- The historical `IosBackendConformanceTest` exercised the SPI using native storage, queue and handler wiring,
-  including persisted scheduling, constraints, cancellation, observation, query, chains, progress
-  and history. `V340StandaloneConstraintGuardTest`, `V340ConstraintDeferralNoAttemptBurnTest`,
-  `V340ComputeIosTaskStateTest`, `V340QueryIosTasksTest`, `IosScheduleToExecutionRoundTripTest`,
-  `QA_PersistenceResilienceTest` and `ChainExecutorTest` cover execution and recovery behavior.
-  These historical tests verified library-owned behavior, not an OS guarantee of a wakeup after termination; they are not part of current CI.
-- `samples/external-backend` is a separate Gradle build that compiles common code exclusively
-  against the locally published `dev.brewkits:kmpworkmanager` artifact, configured in CI.
+- Historical iOS conformance tests are not part of the current supported target matrix or CI.
+- `samples/external-backend` exists, but it currently declares Android and iOS targets, no `jvm()` target, and depends on the monolithic `dev.brewkits:kmpworkmanager` artifact. It is **not yet evidence of a Linux/JVM consumer of a separate Core artifact**. This gap is tracked by [#11](https://github.com/gazon1/kmpworkmanager/issues/11) and documented in the [Core/SPI audit](../audits/2026-12-23-core-spi-boundary-audit.md).
 
 ## Versioning and consequences
 
