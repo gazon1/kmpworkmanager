@@ -53,8 +53,7 @@ are the contract. The following decisions settle the details of the original pro
   aged out of retention, never an unsupported operation.
 - Chains belong in v1. `BackendChainRequest` has an id, ordered non-empty steps (parallel workers
   within each step) using the existing `TaskRequest`, and policy. This avoids any need for an
-  external backend to access the internal `TaskChain` builder. The Android adapter uses its existing chain engine; any external backend supplies its own implementation. Chain progress flushing is a separate capability. The iOS executor supports
-  additional crash/idempotency semantics that are specific to its queue.
+  external backend to access the internal `TaskChain` builder. The Android adapter uses its existing chain engine; any external backend supplies its own implementation. Chain progress flushing is a separate capability. The former iOS executor had additional crash/idempotency semantics specific to its queue; these are not part of Core's guarantee and would need independent implementation/validation by a future backend.
 - Cancellation and progress flush are synchronous functions returning a result, matching the
   non-suspending application facade and the existing native APIs. Cancellation acknowledges the
   request, without claiming an exact affected-task count or waiting for active workers to stop.
@@ -113,14 +112,7 @@ platform initialization does not create multiple independent instances of the sa
 ### Compatibility
 
 Existing `KmpWorkManager.initialize(...)`, `getInstance().backgroundTaskScheduler` and `shutdown()`
-remain available. The Android initializer creates the platform adapter and runtime in its service registry. Future platform adapters must be supplied by a separate backend artifact. The existing scheduler accessor uses the adapter's compatibility mapping, including
-historically accepted iOS exact notification/attempt modes, Android's no-op progress flush, and
-platform-specific `cancelAll` and state behavior. Existing host callback registrations still
-receive the same iOS executors and dispatchers. The handler unwraps the native scheduler from the
-facade and its callback jobs belong to the registry. On iOS the synchronous legacy shutdown stops
-admission, cancels callbacks, releases the registry and drains resources asynchronously to avoid
-blocking the main thread. Use the suspending `getInstance().runtime.close()` when full cleanup
-must finish before a fresh native initialization.
+remain available. The Android initializer creates the platform adapter and runtime in its service registry. Future platform adapters must be supplied by a separate backend artifact. The existing scheduler accessor retains the Android compatibility mapping, including Android's no-op progress flush and platform-specific `cancelAll` and state behavior. The former iOS initialization, callback and shutdown behavior is historical only and is not shipped or maintained in the Android/JVM target matrix. Use the suspending `getInstance().runtime.close()` when full cleanup must finish before a fresh initialization.
 
 `getInstance().runtime.operations` is the strict SPI view and `getInstance().runtime.scheduler`
 is the strict facade. New callers can distinguish absence, rejection, failure and a real empty
@@ -134,45 +126,13 @@ The legacy defaults in `BackgroundTaskScheduler` remain for existing third-party
 **BE** = best effort, **G** = guaranteed under the stated preconditions, **—** = unsupported.
 The Android declarations are in [AndroidBackend.kt](../../kmpworker/src/androidMain/kotlin/dev/brewkits/kmpworkmanager/backend/AndroidBackend.kt). The former iOS column below is historical context only and is not part of the supported target matrix.
 
-| Capability | Android | Former iOS (historical) |
+| Capability | Android |
 |---|---|---|
-| ONE_TIME | BE WorkManager | BE opportunistic BGTask wakeup |
-| PERIODIC | BE WorkManager | BE anchor and resubmission |
-| EXACT_TIME | BE AlarmManager with permission and policy | — Notification/attempt is not exact worker execution |
-| WINDOWED | BE earliest delay and deadline check | BE earliest wakeup and skip stale work |
-| CONTENT_URI | BE WorkManager URI trigger | — |
-| PERIODIC_FLEX | BE clamped to native limits | — |
-| DEVICE_IDLE | — existing WorkManager requests always set backoff, which conflicts with idle mode | — |
-| ALLOW_WHILE_IDLE | BE exact alarms only | — |
-| BATTERY_CONSTRAINTS | G native constraint on WorkManager requests | BE Low Power Mode guard, non-periodic standalone/chain steps |
-| STORAGE_CONSTRAINTS | G native mapping of allow-low-storage | — |
-| NETWORK_CONSTRAINTS | G native WorkManager constraint | BE heavy standalone requests, dynamic batch based on aggregate requirements |
-| UNMETERED_NETWORK_CONSTRAINT | G native WorkManager constraint | BE cellular check, non-periodic standalone / chain steps |
-| CHARGING_CONSTRAINT | G native WorkManager constraint | BE heavy standalone requests or host-enabled battery monitoring for non-periodic standalone |
-| TASK_TAGS | G WorkManager tag stamping | G persisted metadata and chain steps after registration |
-| TASK_DEADLINE | BE one-time WorkManager and chain steps | BE dynamic one-time and chain steps; dedicated ids enforce Windowed.latest only |
-| TASK_CANCELLATION | BE WorkManager and pending exact alarm cancellation | BE pending standalone tasks; running standalone work may finish, chains use tag/worker cancellation |
-| ALL_TASK_CANCELLATION | — legacy cancelAll excludes exact alarms | — legacy cancelAll does not remove all chain definitions |
-| TAG_CANCELLATION | BE WorkManager tasks/chain steps | BE metadata/chain scan including active chains |
-| WORKER_TYPE_CANCELLATION | BE WorkManager tasks/chain steps | BE metadata/chain scan including active chains |
-| TASK_STATE_OBSERVATION | G native WorkManager Flow within retention; known pending exact alarms return Unsupported | BE file metadata/history, polling and inferred Running; cancelled standalone metadata can disappear |
-| TASK_QUERY | G WorkManager records within retention; excludes alarms | BE file metadata/history, inferred states, bounded retention |
-| EXECUTION_HISTORY | BE persisted library worker history | BE persisted library worker history |
-| TASK_CHAINS | BE WorkManager continuation | BE persisted definition and queue plus opportunistic dispatcher |
-| CHAIN_PROGRESS | — no buffered chain progress flush | BE flush of the chain executor's buffered progress |
-| PERSISTENT_SCHEDULE | BE WorkManager database/AlarmStore | BE persisted files/queues |
-| PROCESS_DEATH_RECOVERY | BE WorkManager and native alarms, OS policy applies | BE persisted recovery when the app is relaunched or woken |
-| BOOT_RECOVERY | BE WorkManager and AlarmBootReceiver after unlock, manifest and permissions required | — |
-| IMMEDIATE_EXECUTION | — OS controls execution | — OS controls execution |
 
 Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduling rejects such
 combinations. Both engines ignore periodic deadlines, so strict requests return Unsupported for
 that combination. Android `allowWhileIdle` is meaningful only for exact alarms. WorkManager rejects the existing
-scheduler’s idle-plus-backoff combination, so DEVICE_IDLE is unsupported even on Android in SPI v1. On iOS standalone
-network flags apply to BGProcessingTask requests, and the dynamic queue can combine tasks with
-different requirements; the declaration is best effort. iOS chain steps lack a connectivity and
-charging guard and periodic dedicated identifiers lack some standalone guards. Those specific
-combinations return Unsupported. These restrictions do not change the legacy scheduling path.
+scheduler’s idle-plus-backoff combination, so DEVICE_IDLE is unsupported even on Android in SPI v1. The former iOS adapter had additional best-effort constraint limitations; those are not part of the supported platform contract and any future implementation must declare and test its own capabilities. These restrictions do not change the legacy Android scheduling path.
 
 ## Current code mapping
 
