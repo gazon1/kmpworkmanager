@@ -11,10 +11,7 @@ cancellation, state observation and queries can make an unsupported operation lo
 successful cancellation or a missing record. An independent backend needs a portable contract
 with explicit outcomes.
 
-Android uses WorkManager and AlarmManager. iOS uses BGTaskScheduler to obtain opportunistic
-wakeups and runs tasks from its own persisted queue. The contract must preserve these platform
-differences. Replacing either engine, its worker bridge or its persistence format is outside
-this decision.
+Android uses WorkManager and AlarmManager. The first-party supported platform policy is now Android + JVM Desktop; the former former iOS implementation is being retired because it cannot be reliably validated in the project's development/CI environment. The SPI remains platform-neutral so a future separately maintained iOS backend can implement it without adding Apple dependencies or iOS targets to Core. This ADR defines the extension contract, not a commitment to ship an iOS backend.
 
 ## Decision
 
@@ -89,8 +86,7 @@ try {
 ```
 
 The common factory takes an explicit backend and worker factory as separate parameters to preserve
-`KmpWorkManagerConfig`'s existing constructor and binary surface. Android and iOS additionally
-expose `KmpWorkManager.create` with the same parameters. Each call owns a fresh backend and its own
+`KmpWorkManagerConfig`'s existing constructor and binary surface. The Android compatibility entry point exposes `KmpWorkManager.create` with the same parameters. A future platform-specific artifact may expose an equivalent convenience factory. Each call owns a fresh backend and its own
 worker registration, event streams, operations and lifecycle. No Koin or platform registry is
 needed. A backend instance belongs to one runtime and must not be reused between runtimes.
 
@@ -112,14 +108,13 @@ stream. The suspending legacy event helpers route to the current worker runtime.
 legacy `TaskEventBus.emit` remains the global compatibility bus. Built-in platform engines continue
 to use their process-wide compatibility hooks, and their one active registry forwards them into
 its runtime streams for that registry's lifetime. Custom backends do not register or clear those
-hooks. Android's OS-owned WorkManager and iOS's native scheduler/queue are singletons per app;
+hooks. Android's OS-owned WorkManager is a singleton per app;
 platform initialization does not create multiple independent instances of the same native engine.
 
 ### Compatibility
 
 Existing `KmpWorkManager.initialize(...)`, `getInstance().backgroundTaskScheduler` and `shutdown()`
-remain available. The initializers create the platform adapter and runtime in their service
-registry. The existing scheduler accessor uses the adapter's compatibility mapping, including
+remain available. The Android initializer creates the platform adapter and runtime in its service registry. Future platform adapters must be supplied by a separate backend artifact. The existing scheduler accessor uses the adapter's compatibility mapping, including
 historically accepted iOS exact notification/attempt modes, Android's no-op progress flush, and
 platform-specific `cancelAll` and state behavior. Existing host callback registrations still
 receive the same iOS executors and dispatchers. The handler unwraps the native scheduler from the
@@ -138,8 +133,7 @@ The legacy defaults in `BackgroundTaskScheduler` remain for existing third-party
 ## Capability mapping
 
 **BE** = best effort, **G** = guaranteed under the stated preconditions, **—** = unsupported.
-The exact declarations are in [AndroidBackend.kt](../../kmpworker/src/androidMain/kotlin/dev/brewkits/kmpworkmanager/backend/AndroidBackend.kt)
-and [IosBackend.kt](../../kmpworker/src/iosMain/kotlin/dev/brewkits/kmpworkmanager/backend/IosBackend.kt).
+The Android declarations are in [AndroidBackend.kt](../../kmpworker/src/androidMain/kotlin/dev/brewkits/kmpworkmanager/backend/AndroidBackend.kt). The former iOS column below is historical context only and is not part of the supported target matrix.
 
 | Capability | Android | iOS |
 |---|---|---|
@@ -190,8 +184,8 @@ combinations return Unsupported. These restrictions do not change the legacy sch
 | `KmpWorkManager.android.kt`, `AndroidBackend.kt`, `NativeSchedulerBackend` | Android adapter construction, capabilities and delegation |
 | Android `NativeTaskScheduler`, `AlarmStore`, `AlarmReceiver`, `AlarmBootReceiver` | WorkManager and exact alarm registration, cancellation, native recovery |
 | `KmpWorker`, `KmpHeavyWorker`, `BaseKmpWorker`, `AndroidWorkerFactory` | Existing AndroidX execution bridge and worker resolution |
-| `KmpWorkManager.ios.kt`, `IosBackend.kt`, `NativeSchedulerBackend` | iOS adapter construction, capabilities and delegation |
-| iOS `NativeTaskScheduler`, `IosBackgroundTaskHandler` | BGTask registration, queue coordination, callback and expiration bridge |
+| `KmpWorkManager.ios.kt`, (retired iOS adapter; historical mapping only), `NativeSchedulerBackend` | iOS adapter construction, capabilities and delegation |
+| Former iOS `NativeTaskScheduler`, `IosBackgroundTaskHandler` | Historical BGTask registration/queue callback bridge; future backend must reimplement and validate independently |
 | `DynamicTaskDispatcher`, `SingleTaskExecutor`, `ChainExecutor`, `IosWorkerFactory` | Existing iOS worker/chain engine |
 | `IosFileStorage`, `IosFileCoordinator`, `QueueIndex`, `QueueRecordCodec`, `StorageMigration` | Persisted queue, integrity and recovery |
 | `IosNetworkStateProvider`, `StandaloneConstraintGuard` | iOS dispatch-time constraint evaluation |
@@ -208,7 +202,7 @@ combinations return Unsupported. These restrictions do not change the legacy sch
   registration/boot restore. `V340DeadlineAndInputMergerTest`, `V340ObserveTaskStateAndroidTest`,
   `V340QueryTasksAndroidTest`, `ContentUriStressTest`, `AndroidExactAlarmTest` and
   `QA_AlarmBootRestoreTest` cover engine-specific behavior and OS integration.
-- `IosBackendConformanceTest` exercises the SPI using native storage, queue and handler wiring,
+- The historical `IosBackendConformanceTest` exercised the SPI using native storage, queue and handler wiring,
   including persisted scheduling, constraints, cancellation, observation, query, chains, progress
   and history. `V340StandaloneConstraintGuardTest`, `V340ConstraintDeferralNoAttemptBurnTest`,
   `V340ComputeIosTaskStateTest`, `V340QueryIosTasksTest`, `IosScheduleToExecutionRoundTripTest`,
