@@ -2259,12 +2259,17 @@ final object dev.brewkits.kmpworkmanager.utils/LogTags { // dev.brewkits.kmpwork
 
 final object dev.brewkits.kmpworkmanager.utils/Logger { // dev.brewkits.kmpworkmanager.utils/Logger|null[0]
     final fun d(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.d|d(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun d(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.d|d(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun e(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.e|e(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun e(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.e|e(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun i(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.i|i(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun i(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.i|i(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun setCustomLogger(dev.brewkits.kmpworkmanager.utils/CustomLogger?) // dev.brewkits.kmpworkmanager.utils/Logger.setCustomLogger|setCustomLogger(dev.brewkits.kmpworkmanager.utils.CustomLogger?){}[0]
     final fun setMinLevel(dev.brewkits.kmpworkmanager.utils/Logger.Level) // dev.brewkits.kmpworkmanager.utils/Logger.setMinLevel|setMinLevel(dev.brewkits.kmpworkmanager.utils.Logger.Level){}[0]
     final fun v(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.v|v(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun v(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.v|v(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun w(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.w|w(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun w(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.w|w(kotlin.String;kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
 
     final enum class Level : kotlin/Enum<dev.brewkits.kmpworkmanager.utils/Logger.Level> { // dev.brewkits.kmpworkmanager.utils/Logger.Level|null[0]
         enum entry DEBUG_LEVEL // dev.brewkits.kmpworkmanager.utils/Logger.Level.DEBUG_LEVEL|null[0]

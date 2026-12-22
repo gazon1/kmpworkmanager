@@ -356,21 +356,24 @@ class V350BugFixesIosTest {
     }
 
     /**
-     * `LoggerPlatform.ios` passed the message straight to `NSLog`, whose first argument is a
-     * printf-style FORMAT string. Every conversion specifier in log text was therefore read
-     * against an argument list that does not exist.
+     * Log text must never be interpreted as a printf/os_log FORMAT string.
      *
-     * Found on an iPhone 14 Pro Max: "Step 1/5 completed (20% complete, ...)" arrived in the
-     * console as "20\u00CBomplete" — "%c" had consumed a register and printed it as a
-     * character. The same mechanism with "%@" or "%s" dereferences that register instead of
-     * printing it, which is a crash or a leaked pointer rather than a cosmetic glitch.
+     * Historically the library's iOS sink passed the message straight to `NSLog(message)`.
+     * `NSLog` reads its first argument as a format string, so every conversion specifier in
+     * caller text was read against an argument list that did not exist. Found on an iPhone 14
+     * Pro Max: "Step 1/5 completed (20% complete, ...)" arrived in the console as
+     * "20Ëomplete" — `%c` had consumed a register and printed it as a character; `%@`/`%s`
+     * dereference that register (a crash or a leaked pointer) and `%n` writes. It is reachable
+     * from the public API because a task id is caller-supplied and interpolated into log lines
+     * verbatim.
      *
-     * It is reachable from the public API, which is what makes it more than a formatting bug:
-     * a task id is caller-supplied and gets interpolated into log lines verbatim.
-     *
-     * This test drives the specifiers most likely to fault — "%@" and "%s" dereference, "%n"
-     * writes — through the real logger. Restore `NSLog(message)` and it stops being a passing
-     * test.
+     * The hand-rolled `LoggerPlatform` expect/actual was replaced by Kermit (issue #14). The
+     * default Apple writer is Kermit's `OSLogWriter`; its native cinterop wrapper calls
+     * `os_log_with_type(log, type, "%s", msg)` — a constant `%s` format with the message as the
+     * data argument — so specifiers inside the message are inert, and the Kotlin/Native
+     * C-variadic call lives inside compiled C rather than Kotlin. This test still drives the
+     * real public logger through that native writer; if message text were ever passed as the
+     * format string again, the hostile payloads below would fault and fail the suite.
      */
     @Test
     fun formatSpecifiersInLogTextAreNotInterpretedAsAFormatString() {
@@ -383,15 +386,32 @@ class V350BugFixesIosTest {
             "100%",
         )
 
-        // Each call reaches NSLog. Before the fix these read (and %n would write) memory that
-        // was never passed as an argument; the process either faults or prints garbage.
-        for (text in hostile) {
-            Logger.v(TAG_FORMAT, text)
-            Logger.d(TAG_FORMAT, text)
-            Logger.i(TAG_FORMAT, text)
-            Logger.w(TAG_FORMAT, text)
-            Logger.e(TAG_FORMAT, text)
+        // Force the native platform writer (no custom logger) at the lowest threshold so every
+        // payload reaches os_log. Reset to the same clean default afterwards for other classes.
+        Logger.setMinLevel(Logger.Level.VERBOSE)
+        Logger.setCustomLogger(null)
+        try {
+            // Each call reaches the native writer. If message text were used as the format
+            // string, these read (and %n would write) memory that was never passed as an
+            // argument; the process either faults or prints garbage.
+            for (text in hostile) {
+                Logger.v(TAG_FORMAT, text)
+                Logger.d(TAG_FORMAT, text)
+                Logger.i(TAG_FORMAT, text)
+                Logger.w(TAG_FORMAT, text)
+                Logger.e(TAG_FORMAT, text)
+            }
+        } finally {
+            Logger.setCustomLogger(null)
+            Logger.setMinLevel(Logger.Level.VERBOSE)
         }
+
+        // Surviving the loop is the assertion — a format-string fault aborts the process and
+        // takes the whole suite with it. Assert on the payloads too so the test cannot be
+        // mistaken for an empty one.
+        assertEquals(6, hostile.size)
+        assertTrue(hostile.all { it.contains("%") }, "every payload must carry a specifier")
+    }
 
         // Surviving the loop is the assertion — a format-string fault aborts the process and
         // takes the whole suite with it. Assert on the payloads too so the test cannot be

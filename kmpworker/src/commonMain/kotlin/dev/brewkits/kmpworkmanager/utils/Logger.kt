@@ -1,12 +1,35 @@
 package dev.brewkits.kmpworkmanager.utils
 
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger as KermitLogger
+import co.touchlab.kermit.Severity
+import co.touchlab.kermit.StaticConfig
+import co.touchlab.kermit.platformLogWriter
 import kotlin.concurrent.Volatile
 
 /**
  * Professional logging utility for KMP WorkManager.
- * Provides structured logging with levels, tags, and platform-specific formatting.
  *
+ * This is a thin, source-compatible facade over [Kermit](https://github.com/touchlab/Kermit).
+ * The public surface — the [Level] enum, [v]/[d]/[i]/[w]/[e] methods, [setMinLevel],
+ * [setCustomLogger], and the [CustomLogger] interface — is unchanged. Kermit types never appear
+ * in the public API; the underlying engine and its writers are an internal implementation detail.
+ *
+ * Severity mapping to Kermit:
+ *  - [Level.VERBOSE]     -> [Severity.Verbose]
+ *  - [Level.DEBUG_LEVEL] -> [Severity.Debug]
+ *  - [Level.INFO]        -> [Severity.Info]
+ *  - [Level.WARN]        -> [Severity.Warn]
+ *  - [Level.ERROR]       -> [Severity.Error]
+ *
+ * Each configuration change publishes a fully-built, immutable [Snapshot] atomically via a
+ * `@Volatile` reference. A logging call reads the snapshot once, so it can never observe a
+ * half-constructed logger/writer list. In-flight logs during a reconfiguration resolve against
+ * either the old or the new complete configuration — that transition is the only documented
+ * ambiguity; messages are never routed to a partially-built writer list.
  */
+// The logging facade intentionally exposes five levels in both eager String and lazy lambda forms.
+@Suppress("TooManyFunctions")
 object Logger {
 
     enum class Level {
@@ -18,18 +41,47 @@ object Logger {
     }
 
     /**
-     * Minimum log level to output. Logs below this level are filtered out.
-     * Default: VERBOSE (log everything) for backward compatibility.
+     * An immutable, fully-constructed logging configuration. The Kermit [logger] owns the
+     * severity filter and the writer list for one generation of configuration.
      */
-    @Volatile private var minLevel: Level = Level.VERBOSE
+    private class Snapshot(
+        val minLevel: Level,
+        val customLogger: CustomLogger?,
+        val logger: KermitLogger,
+    )
 
     /**
-     * Custom logger implementation. If set, delegates all logging to this instance.
+     * Cached platform writer. Kermit provides the expect/actual: Logcat on Android and the
+     * unified-logging (`os_log`/`os.Logger`) writer on iOS. The Apple writer passes log text to
+     * the logging system as a data argument (a fixed `%@`/`%s`-style format with the message as
+     * an argument), so `%`, `%@`, and `%s` in caller text are emitted literally rather than
+     * being interpreted as format specifiers.
      */
-    @Volatile private var customLogger: CustomLogger? = null
+    private val platformWriter: LogWriter by lazy { platformLogWriter() }
+
+    @Volatile
+    private var state: Snapshot = buildSnapshot(Level.VERBOSE, null)
+
+    private fun buildSnapshot(minLevel: Level, custom: CustomLogger?): Snapshot {
+        // Exclusive routing: when a custom logger is installed it is the ONLY writer, so the
+        // platform sink is bypassed (preserving the historical behavior — custom logging was
+        // never additive). Passing null to setCustomLogger rebuilds the list with the platform
+        // writer and restores native output.
+        val writers: List<LogWriter> = if (custom != null) {
+            listOf(CustomLoggerWriter(custom))
+        } else {
+            listOf(platformWriter)
+        }
+        val config = StaticConfig(
+            minSeverity = minLevel.toKermitSeverity(),
+            logWriterList = writers,
+        )
+        return Snapshot(minLevel, custom, KermitLogger(config, ""))
+    }
 
     /**
-     * Set the minimum log level. Logs below this level will be filtered out.
+     * Set the minimum log level. Logs below this level are filtered out before any message
+     * lambda is evaluated or writer invoked.
      *
      * Example:
      * ```
@@ -37,11 +89,14 @@ object Logger {
      * ```
      */
     fun setMinLevel(level: Level) {
-        minLevel = level
+        val current = state
+        state = buildSnapshot(level, current.customLogger)
     }
 
     /**
-     * Set a custom logger implementation. All logs will be delegated to this logger.
+     * Set a custom logger implementation. When non-null, ALL logs are routed exclusively to
+     * [logger] and platform output (Logcat/NSLog/os_log) is bypassed. Pass `null` to remove the
+     * custom logger and restore the platform writer.
      *
      * Example:
      * ```
@@ -53,105 +108,124 @@ object Logger {
      * ```
      */
     fun setCustomLogger(logger: CustomLogger?) {
-        customLogger = logger
+        val current = state
+        state = buildSnapshot(current.minLevel, logger)
     }
 
+    // ── Eager String API (source-compatible with the previous facade) ──────────────────────
+
     /**
-     * Log verbose message - high-frequency operational details
+     * Log verbose message - high-frequency operational details.
      *
      * Examples: Individual enqueue/dequeue operations, byte-level I/O
      */
     fun v(tag: String, message: String, throwable: Throwable? = null) {
-        log(Level.VERBOSE, tag, message, throwable)
+        state.logger.v(message, throwable, tag)
     }
 
     /**
      * Log debug message - verbose information for development
      */
     fun d(tag: String, message: String, throwable: Throwable? = null) {
-        log(Level.DEBUG_LEVEL, tag, message, throwable)
+        state.logger.d(message, throwable, tag)
     }
 
     /**
      * Log info message - general informational messages
      */
     fun i(tag: String, message: String, throwable: Throwable? = null) {
-        log(Level.INFO, tag, message, throwable)
+        state.logger.i(message, throwable, tag)
     }
 
     /**
      * Log warning message - potentially harmful situations
      */
     fun w(tag: String, message: String, throwable: Throwable? = null) {
-        log(Level.WARN, tag, message, throwable)
+        state.logger.w(message, throwable, tag)
     }
 
     /**
      * Log error message - error events that might still allow the app to continue
      */
     fun e(tag: String, message: String, throwable: Throwable? = null) {
-        log(Level.ERROR, tag, message, throwable)
+        state.logger.e(message, throwable, tag)
     }
 
-    /**
-     * Platform-specific logging implementation with filtering
-     */
-    private fun log(level: Level, tag: String, message: String, throwable: Throwable?) {
-        // Filter by minimum level
-        if (level.ordinal < minLevel.ordinal) {
-            return  // Skip logs below minimum level
-        }
+    // ── Lazy message-lambda overloads ─────────────────────────────────────────────────────
+    // The lambda is only invoked when the configured minimum severity allows the message
+    // through, so expensive string construction is skipped for filtered levels. Existing
+    // call sites that pass a plain String keep using the eager overloads above.
 
-        // Delegate to custom logger if set
-        customLogger?.let {
-            it.log(level, tag, message, throwable)
-            return
-        }
-
-        // Default: platform-specific logging
-        val formattedMessage = formatMessage(level, tag, message, throwable)
-        platformLog(level, formattedMessage)
+    /** Lazy verbose log. The [message] lambda is not evaluated below the configured threshold. */
+    fun v(tag: String, throwable: Throwable? = null, message: () -> String) {
+        state.logger.v(throwable, tag, message)
     }
 
-    /**
-     * Format message with level indicator
-     */
-    private fun formatMessage(level: Level, tag: String, message: String, throwable: Throwable?): String {
-        val levelIcon = when (level) {
-            Level.VERBOSE -> "💬"        // Verbose operational details
-            Level.DEBUG_LEVEL -> "🔍"   // Debug information
-            Level.INFO -> "ℹ️"           // Informational
-            Level.WARN -> "⚠️"           // Warning
-            Level.ERROR -> "❌"          // Error
-        }
-
-        val baseMessage = "$levelIcon [$tag] $message"
-
-        return if (throwable != null) {
-            "$baseMessage\n${throwable.stackTraceToString()}"
-        } else {
-            baseMessage
-        }
+    /** Lazy debug log. The [message] lambda is not evaluated below the configured threshold. */
+    fun d(tag: String, throwable: Throwable? = null, message: () -> String) {
+        state.logger.d(throwable, tag, message)
     }
 
-    /**
-     * Platform-specific logging - implemented in expect/actual
-     */
-    private fun platformLog(level: Level, message: String) {
-        LoggerPlatform.log(level, message)
+    /** Lazy info log. The [message] lambda is not evaluated below the configured threshold. */
+    fun i(tag: String, throwable: Throwable? = null, message: () -> String) {
+        state.logger.i(throwable, tag, message)
     }
+
+    /** Lazy warning log. The [message] lambda is not evaluated below the configured threshold. */
+    fun w(tag: String, throwable: Throwable? = null, message: () -> String) {
+        state.logger.w(throwable, tag, message)
+    }
+
+    /** Lazy error log. The [message] lambda is not evaluated below the configured threshold. */
+    fun e(tag: String, throwable: Throwable? = null, message: () -> String) {
+        state.logger.e(throwable, tag, message)
+    }
+
+    // ── Test seam (internal; not part of the published API) ────────────────────────────────
+
+    /** The active writer list for the current configuration. Tests use this to assert routing. */
+    internal val activeWriters: List<LogWriter>
+        get() = state.logger.config.logWriterList
 }
 
 /**
- * Platform-specific logger implementation
+ * Routes a Kermit [LogWriter.log] callback to the library's [CustomLogger] interface, mapping
+ * the Kermit [Severity] back to the public [Logger.Level]. The original [Throwable] is passed
+ * through untouched (it is not stringified here); custom implementations decide how to record it.
  */
-internal expect object LoggerPlatform {
-    fun log(level: Logger.Level, message: String)
+internal class CustomLoggerWriter(
+    private val custom: CustomLogger,
+) : LogWriter() {
+    override fun log(severity: Severity, message: String, tag: String, throwable: Throwable?) {
+        custom.log(severity.toLibraryLevel(), tag, message, throwable)
+    }
+}
+
+internal fun Logger.Level.toKermitSeverity(): Severity = when (this) {
+    Logger.Level.VERBOSE -> Severity.Verbose
+    Logger.Level.DEBUG_LEVEL -> Severity.Debug
+    Logger.Level.INFO -> Severity.Info
+    Logger.Level.WARN -> Severity.Warn
+    Logger.Level.ERROR -> Severity.Error
+}
+
+internal fun Severity.toLibraryLevel(): Logger.Level = when (this) {
+    Severity.Verbose -> Logger.Level.VERBOSE
+    Severity.Debug -> Logger.Level.DEBUG_LEVEL
+    Severity.Info -> Logger.Level.INFO
+    Severity.Warn -> Logger.Level.WARN
+    Severity.Error -> Logger.Level.ERROR
+    // The library never emits Assert; map it to the highest supported level rather than dropping.
+    Severity.Assert -> Logger.Level.ERROR
 }
 
 /**
  * Custom logger interface for delegating log output.
  * Implement this interface to send logs to custom destinations (analytics, crash reporting, etc.)
+ *
+ * When a [CustomLogger] is configured via [Logger.setCustomLogger], it becomes the exclusive
+ * log destination: the platform writer (Logcat/iOS unified logging) is bypassed. Pass `null` to
+ * [Logger.setCustomLogger] to restore native platform output.
  *
  * Example:
  * ```
@@ -174,7 +248,7 @@ interface CustomLogger {
      * @param level The log level (VERBOSE, DEBUG_LEVEL, INFO, WARN, ERROR)
      * @param tag The log tag for categorization
      * @param message The log message
-     * @param throwable Optional exception to log
+     * @param throwable Optional exception to log (the original object, not a stringified stack trace)
      */
     fun log(level: Logger.Level, tag: String, message: String, throwable: Throwable?)
 }

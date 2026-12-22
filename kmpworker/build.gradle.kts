@@ -86,6 +86,9 @@ kotlin {
             implementation(libs.kotlinx.atomicfu)
             // Okio for cross-platform file I/O (storage engine + FileCompressionWorker)
             implementation(libs.okio)
+            // Kermit: internal multiplatform logging engine (issue #14). `implementation` keeps
+            // Kermit types out of the published public API; the dev.brewkits Logger facade wraps it.
+            implementation(libs.kermit)
         }
 
         commonTest.dependencies {
