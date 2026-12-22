@@ -11,7 +11,7 @@ cancellation, state observation and queries can make an unsupported operation lo
 successful cancellation or a missing record. An independent backend needs a portable contract
 with explicit outcomes.
 
-Android uses WorkManager and AlarmManager. The first-party supported platform policy is now Android + JVM Desktop; the former former iOS implementation is being retired because it cannot be reliably validated in the project's development/CI environment. The SPI remains platform-neutral so a future separately maintained iOS backend can implement it without adding Apple dependencies or iOS targets to Core. This ADR defines the extension contract, not a commitment to ship an iOS backend.
+Android uses WorkManager and AlarmManager. The first-party supported platform policy is now Android + JVM Desktop; the former iOS implementation is being retired because it cannot be reliably validated in the project's development/CI environment. The SPI remains platform-neutral so a future separately maintained iOS backend can implement it without adding Apple dependencies or iOS targets to Core. This ADR defines the extension contract, not a commitment to ship an iOS backend.
 
 ## Decision
 
@@ -33,7 +33,7 @@ are the contract. The following decisions settle the details of the original pro
 - `BackendCapabilities` declares `CapabilitySupport` with `BEST_EFFORT` or `GUARANTEED` and an
   optional contract note. An absent capability is unsupported. Guarantee applies to the
   documented action and preconditions. For example, passing a network constraint to WorkManager
-  can be guaranteed even though the OS chooses when work runs. Neither OS guarantees a wakeup.
+  can be guaranteed even though the OS chooses when work runs. No backend can guarantee that the operating system will wake the process at a requested time.
 - `BackendResult<T>` has `Success`, `Rejected`, `Unsupported` and `Failure`. An accepted
   `ScheduleReceipt(taskId)` acknowledges registration/submission, including an existing task
   retained by `KEEP`. OS policy, quota, invalid requests, unavailable storage, expired deadlines
@@ -53,8 +53,7 @@ are the contract. The following decisions settle the details of the original pro
   aged out of retention, never an unsupported operation.
 - Chains belong in v1. `BackendChainRequest` has an id, ordered non-empty steps (parallel workers
   within each step) using the existing `TaskRequest`, and policy. This avoids any need for an
-  external backend to access the internal `TaskChain` builder. Both adapters use their existing
-  chain engines. Chain progress flushing is a separate capability. The iOS executor supports
+  external backend to access the internal `TaskChain` builder. The Android adapter uses its existing chain engine; any external backend supplies its own implementation. Chain progress flushing is a separate capability. The iOS executor supports
   additional crash/idempotency semantics that are specific to its queue.
 - Cancellation and progress flush are synchronous functions returning a result, matching the
   non-suspending application facade and the existing native APIs. Cancellation acknowledges the
@@ -135,7 +134,7 @@ The legacy defaults in `BackgroundTaskScheduler` remain for existing third-party
 **BE** = best effort, **G** = guaranteed under the stated preconditions, **—** = unsupported.
 The Android declarations are in [AndroidBackend.kt](../../kmpworker/src/androidMain/kotlin/dev/brewkits/kmpworkmanager/backend/AndroidBackend.kt). The former iOS column below is historical context only and is not part of the supported target matrix.
 
-| Capability | Android | iOS |
+| Capability | Android | Former iOS (historical) |
 |---|---|---|
 | ONE_TIME | BE WorkManager | BE opportunistic BGTask wakeup |
 | PERIODIC | BE WorkManager | BE anchor and resubmission |
@@ -207,7 +206,7 @@ combinations return Unsupported. These restrictions do not change the legacy sch
   and history. `V340StandaloneConstraintGuardTest`, `V340ConstraintDeferralNoAttemptBurnTest`,
   `V340ComputeIosTaskStateTest`, `V340QueryIosTasksTest`, `IosScheduleToExecutionRoundTripTest`,
   `QA_PersistenceResilienceTest` and `ChainExecutorTest` cover execution and recovery behavior.
-  These tests verify the library-owned behavior, not an OS guarantee of a wakeup after termination.
+  These historical tests verified library-owned behavior, not an OS guarantee of a wakeup after termination; they are not part of current CI.
 - `samples/external-backend` is a separate Gradle build that compiles common code exclusively
   against the locally published `dev.brewkits:kmpworkmanager` artifact, configured in CI.
 
