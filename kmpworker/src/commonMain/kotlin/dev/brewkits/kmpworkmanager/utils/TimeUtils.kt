@@ -1,7 +1,10 @@
+@file:JvmName("TimeUtils_androidKt")
+
 package dev.brewkits.kmpworkmanager.utils
 
-/**
- * Get current time in milliseconds since epoch.
- * Implemented via expect/actual to avoid Kotlin/Native compiler bugs with Clock.System.
- */
-expect fun currentTimeMillis(): Long
+import kotlinx.datetime.Clock
+import kotlin.jvm.JvmName
+
+fun currentTimeMillis(): Long = Clock.System.now().toEpochMilliseconds()
+
+internal fun currentTimeMillis(clock: Clock): Long = clock.now().toEpochMilliseconds()

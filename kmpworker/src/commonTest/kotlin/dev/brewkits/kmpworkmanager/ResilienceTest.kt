@@ -9,6 +9,8 @@ import dev.brewkits.kmpworkmanager.persistence.StoredEvent
 import dev.brewkits.kmpworkmanager.utils.currentTimeMillis
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
 import kotlin.test.*
 
 /**
@@ -63,7 +65,16 @@ class ResilienceTest {
         val start = t1
         while (currentTimeMillis() == start) { /* wait */ }
         val t2 = currentTimeMillis()
-        
+
         assertTrue(t2 > t1, "Time must move forward: $t2 > $t1")
+    }
+
+    @Test
+    fun currentTimeMillis_usesInjectedClockForEpochConversion() {
+        val fixedClock = object : Clock {
+            override fun now(): Instant = Instant.fromEpochMilliseconds(1234567890123L)
+        }
+
+        assertEquals(1234567890123L, currentTimeMillis(fixedClock))
     }
 }

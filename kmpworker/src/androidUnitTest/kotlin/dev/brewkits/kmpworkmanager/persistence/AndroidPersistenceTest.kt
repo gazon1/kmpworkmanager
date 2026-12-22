@@ -5,6 +5,8 @@ import androidx.test.core.app.ApplicationProvider
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -82,6 +84,52 @@ class AndroidPersistenceTest {
         
         eventStore.clearAll()
         assertEquals(0, eventStore.getEventCount())
+    }
+
+    @Test
+    fun concurrentSaves_areAllPersisted() = runTest {
+        val jobs = (1..20).map { index ->
+            launch {
+                eventStore.saveEvent(TaskCompletionEvent("Concurrent$index", true, "msg"))
+            }
+        }
+        jobs.joinAll()
+
+        assertEquals(20, eventStore.getEventCount())
+        assertEquals(20, eventStore.getUnconsumedEvents().size)
+    }
+
+    @Test
+    fun markConsumed_atomicRewriteLeavesNoTempFile() = runTest {
+        val firstId = eventStore.saveEvent(TaskCompletionEvent("First", true, ""))
+        eventStore.saveEvent(TaskCompletionEvent("Second", true, ""))
+
+        eventStore.markEventConsumed(firstId)
+
+        val eventsDir = File(testFilesDir, "events")
+        assertFalse(File(eventsDir, "events.jsonl.tmp").exists())
+        assertTrue(File(eventsDir, "events.jsonl").exists())
+        assertEquals(2, eventStore.getEventCount())
+        assertEquals(1, eventStore.getUnconsumedEvents().size)
+    }
+
+    @Test
+    fun staleTempFile_isOverwrittenAndRemovedDuringAtomicRewrite() = runTest {
+        val eventId = eventStore.saveEvent(TaskCompletionEvent("Recovery", true, "original"))
+        val eventsDir = File(testFilesDir, "events")
+        val tempFile = File(eventsDir, "events.jsonl.tmp")
+        tempFile.parentFile?.mkdirs()
+        tempFile.writeText("interrupted-write")
+
+        eventStore.markEventConsumed(eventId)
+
+        assertFalse(tempFile.exists())
+        val eventsFile = File(eventsDir, "events.jsonl")
+        val content = eventsFile.readText()
+        assertTrue(content.contains("Recovery"))
+        assertFalse(content.contains("interrupted-write"))
+        assertEquals(1, eventStore.getEventCount())
+        assertEquals(0, eventStore.getUnconsumedEvents().size)
     }
 
     @Test
