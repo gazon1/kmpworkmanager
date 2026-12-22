@@ -65,6 +65,21 @@ jobs:
             kmpworker-ksp/build/test-results/
           retention-days: 7
 
+  external-backend:
+    name: Published Core backend sample
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Publish Core locally
+        run: ./gradlew :kmpworker:publishAllPublicationsToMavenCentralLocalRepository -PVERSION_NAME=0.0.0-spi-local
+      - name: Compile external backend against publication
+        run: ./gradlew -p samples/external-backend compileDebugKotlinAndroid compileKotlinIosSimulatorArm64
+
   # ───────────────────────────────────────────────────────────────────────────
   # Static analysis (detekt + binary compatibility) across all 5 publish modules.
   # Runs on ubuntu — neither check needs a macOS toolchain — in parallel with

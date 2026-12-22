@@ -40,6 +40,8 @@ public class DynamicTaskDispatcher(
     private val fileStorage: IosFileStorage = IosFileStorage(),
     private val networkStateProvider: IosNetworkStateProvider = DefaultIosNetworkStateProvider()
 ) {
+    internal var callbackScope: CoroutineScope? = null
+
     private val isShuttingDown = AtomicInt(0)
 
     // Job of the coroutine currently executing [executePendingTasks]. Captured on

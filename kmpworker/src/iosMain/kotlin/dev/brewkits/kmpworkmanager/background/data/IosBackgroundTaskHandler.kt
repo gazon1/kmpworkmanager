@@ -6,6 +6,7 @@
 
 package dev.brewkits.kmpworkmanager.background.data
 
+import dev.brewkits.kmpworkmanager.backend.BackendSchedulerFacade
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
@@ -21,10 +22,37 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import platform.BackgroundTasks.BGProcessingTaskRequest
 import platform.BackgroundTasks.BGTask
 import platform.BackgroundTasks.BGTaskScheduler
 import platform.Foundation.*
+
+private fun resolveNativeScheduler(
+    scheduler: BackgroundTaskScheduler,
+    callbackScope: CoroutineScope
+): NativeTaskScheduler? {
+    if (!callbackScope.isActive) return null
+    val native = (scheduler as? NativeTaskScheduler)
+        ?: ((scheduler as? BackendSchedulerFacade)?.nativeAdapter?.nativeScheduler as? NativeTaskScheduler)
+    if (native == null) {
+        Logger.e(LogTags.SCHEDULER, "handleSingleTask: scheduler must use the iOS native backend")
+    }
+    return native
+}
+
+private fun hasMissedWindow(taskId: String, metadata: Map<String, String>?): Boolean {
+    val windowLatest = metadata?.get("windowLatest")?.toDoubleOrNull() ?: return false
+    val nowMs = NSDate().timeIntervalSince1970 * 1000.0
+    if (nowMs <= windowLatest) return false
+    val overdueSeconds = ((nowMs - windowLatest) / 1000.0).toInt()
+    Logger.w(
+        LogTags.SCHEDULER,
+        "DEADLINE_MISSED — Windowed task '$taskId' ran ${overdueSeconds}s past its 'latest' deadline. " +
+            "Skipping worker execution to prevent stale work."
+    )
+    return true
+}
 
 /**
  * iOS background task execution handler — the Kotlin-native API that replaces Swift boilerplate.
@@ -127,7 +155,7 @@ object IosBackgroundTaskHandler {
      * re-schedules if the task is periodic, then calls `task.setTaskCompleted`.
      *
      * @param task The [BGTask] received in the BGTaskScheduler registration closure.
-     * @param scheduler The [BackgroundTaskScheduler] (must be [NativeTaskScheduler] on iOS).
+     * @param scheduler The [BackgroundTaskScheduler] using the iOS native backend.
      *   Used to re-schedule periodic tasks after execution.
      * @param executor The [SingleTaskExecutor] that runs the worker inside a coroutine
      *   with timeout protection.
@@ -137,12 +165,8 @@ object IosBackgroundTaskHandler {
         scheduler: BackgroundTaskScheduler,
         executor: SingleTaskExecutor
     ) {
-        val nativeScheduler = scheduler as? NativeTaskScheduler ?: run {
-            Logger.e(
-                LogTags.SCHEDULER,
-                "handleSingleTask: scheduler must be NativeTaskScheduler on iOS. " +
-                    "Received: ${scheduler::class.simpleName}"
-            )
+        val callbackScope = executor.callbackScope ?: scope
+        val nativeScheduler = resolveNativeScheduler(scheduler, callbackScope) ?: run {
             task.setTaskCompletedWithSuccess(false)
             return
         }
@@ -156,20 +180,9 @@ object IosBackgroundTaskHandler {
             return
         }
 
-        // Deadline check for windowed tasks
-        val windowLatest = meta.rawMeta?.get("windowLatest")?.toDoubleOrNull()
-        if (windowLatest != null) {
-            val nowMs = NSDate().timeIntervalSince1970 * 1000.0
-            if (nowMs > windowLatest) {
-                val overdueSeconds = ((nowMs - windowLatest) / 1000.0).toInt()
-                Logger.w(
-                    LogTags.SCHEDULER,
-                    "DEADLINE_MISSED — Windowed task '$taskId' ran ${overdueSeconds}s past its 'latest' deadline. " +
-                        "Skipping worker execution to prevent stale work."
-                )
-                task.setTaskCompletedWithSuccess(false)
-                return
-            }
+        if (hasMissedWindow(taskId, meta.rawMeta)) {
+            task.setTaskCompletedWithSuccess(false)
+            return
         }
 
         // Guard against calling setTaskCompletedWithSuccess twice.
@@ -197,7 +210,7 @@ object IosBackgroundTaskHandler {
             completeTask(false)
         }
 
-        job = scope.launch {
+        job = callbackScope.launch {
             try {
                 // Constraint guard for standalone tasks with a static Info.plist identifier.
                 // requiresNetwork/requiresCharging are already covered by the BGTaskRequest's
@@ -255,6 +268,7 @@ object IosBackgroundTaskHandler {
                 completeTask(false)
             }
         }
+        job?.invokeOnCompletion { completeTask(false) }
     }
 
     // Metadata key used to count retry attempts across BGTask invocations for
@@ -450,17 +464,21 @@ object IosBackgroundTaskHandler {
             dispatcher.requestShutdownSync()
         }
 
-        scope.launch {
+        val completed = kotlin.concurrent.AtomicInt(0)
+        fun complete(success: Boolean) {
+            if (completed.compareAndSet(0, 1)) task.setTaskCompletedWithSuccess(success)
+        }
+        (dispatcher.callbackScope ?: scope).launch {
             try {
                 dispatcher.resetShutdownState()
                 val count = dispatcher.executePendingTasks(scheduler)
                 Logger.i(LogTags.SCHEDULER, "Master dispatcher done - $count task(s) processed")
-                task.setTaskCompletedWithSuccess(true)
+                complete(true)
             } catch (e: Exception) {
                 Logger.e(LogTags.SCHEDULER, "Master dispatcher failed", e)
-                task.setTaskCompletedWithSuccess(false)
+                complete(false)
             }
-        }
+        }.invokeOnCompletion { cause -> if (cause != null) complete(false) }
     }
 
     /**
@@ -488,7 +506,11 @@ object IosBackgroundTaskHandler {
             chainExecutor.requestShutdownSync()
         }
 
-        scope.launch {
+        val completed = kotlin.concurrent.AtomicInt(0)
+        fun complete(success: Boolean) {
+            if (completed.compareAndSet(0, 1)) task.setTaskCompletedWithSuccess(success)
+        }
+        (chainExecutor.callbackScope ?: scope).launch {
             try {
                 chainExecutor.resetShutdownState()
                 val count = chainExecutor.executeChainsInBatch(
@@ -496,12 +518,12 @@ object IosBackgroundTaskHandler {
                     totalTimeoutMs = chainExecutor.chainTimeout
                 )
                 Logger.i(LogTags.CHAIN, "Batch execution done — $count chain(s) processed")
-                task.setTaskCompletedWithSuccess(true)
+                complete(true)
             } catch (e: Exception) {
                 Logger.e(LogTags.CHAIN, "Chain executor task failed", e)
-                task.setTaskCompletedWithSuccess(false)
+                complete(false)
             }
-        }
+        }.invokeOnCompletion { cause -> if (cause != null) complete(false) }
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -594,7 +616,7 @@ object IosBackgroundTaskHandler {
      * Used by the [ChainExecutor] continuation callback.
      */
     fun triggerChainExecutorReschedule(chainExecutor: ChainExecutor) {
-        scope.launch {
+        (chainExecutor.callbackScope ?: scope).launch {
             rescheduleChainExecutorIfNeeded(chainExecutor)
         }
     }

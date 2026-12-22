@@ -79,9 +79,9 @@ kotlin {
             // Kotlinx Datetime for handling dates and times
             implementation(libs.kotlinx.datetime)
             // Kotlinx Serialization for JSON processing
-            implementation(libs.kotlinx.serialization.json)
+            api(libs.kotlinx.serialization.json)
             // Kotlinx Coroutines
-            implementation(libs.kotlinx.coroutines.core)
+            api(libs.kotlinx.coroutines.core)
             // Atomic operations (v2.3.7 fix)
             implementation(libs.kotlinx.atomicfu)
             // Okio for cross-platform file I/O (storage engine + FileCompressionWorker)

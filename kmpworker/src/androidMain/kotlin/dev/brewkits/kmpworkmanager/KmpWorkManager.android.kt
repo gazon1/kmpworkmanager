@@ -1,9 +1,22 @@
 package dev.brewkits.kmpworkmanager
 
 import android.content.Context
+import dev.brewkits.kmpworkmanager.backend.BACKEND_SPI_MAJOR
+import dev.brewkits.kmpworkmanager.backend.BackendCapability
+import dev.brewkits.kmpworkmanager.backend.BackendDescriptor
+import dev.brewkits.kmpworkmanager.backend.BackendId
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.NativeSchedulerBackend
+import dev.brewkits.kmpworkmanager.backend.PlatformBackend
+import dev.brewkits.kmpworkmanager.backend.RuntimeImpl
+import dev.brewkits.kmpworkmanager.backend.androidBackendCapabilities
+import dev.brewkits.kmpworkmanager.backend.androidChainLimitation
+import dev.brewkits.kmpworkmanager.backend.androidTaskLimitation
+import dev.brewkits.kmpworkmanager.backend.KmpWorkManagerRuntime as BackendRuntime
 import androidx.work.Configuration
 import androidx.work.DelegatingWorkerFactory
 import androidx.work.WorkManager
+import dev.brewkits.kmpworkmanager.background.data.AlarmStore
 import dev.brewkits.kmpworkmanager.background.data.KmpWorkerFactory
 import dev.brewkits.kmpworkmanager.background.data.NativeTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.AndroidWorkerFactory
@@ -19,6 +32,9 @@ import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
 
 /**
  * Android service registry — the Koin-free replacement for the private `koinApplication`
@@ -30,16 +46,37 @@ import kotlinx.coroutines.launch
  */
 internal class AndroidServiceRegistry(
     val context: Context,
-    val workerFactory: WorkerFactory
+    val workerFactory: WorkerFactory,
+    private val config: KmpWorkManagerConfig
 ) {
     val androidWorkerFactory: AndroidWorkerFactory by lazy {
         workerFactory as? AndroidWorkerFactory
             ?: error("WorkerFactory must implement AndroidWorkerFactory on Android")
     }
 
-    val backgroundTaskScheduler: BackgroundTaskScheduler by lazy {
-        NativeTaskScheduler(context)
-    }
+    private val nativeScheduler by lazy { NativeTaskScheduler(context) }
+    private val cleanupJob = SupervisorJob()
+    val cleanupScope = CoroutineScope(Dispatchers.IO + cleanupJob)
+    private val backend = NativeSchedulerBackend(
+        descriptor = BackendDescriptor(BackendId("android"), "Android WorkManager / AlarmManager", BACKEND_SPI_MAJOR),
+        capabilities = androidBackendCapabilities,
+        schedulerProvider = { nativeScheduler },
+        onClose = {
+            cleanupJob.cancelAndJoin()
+            KmpWorkManagerAndroid.release(this)
+        },
+        taskLimitation = ::androidTaskLimitation,
+        chainLimitation = ::androidChainLimitation,
+        observationLimitation = { id ->
+            if (AlarmStore.getFutureAlarms(context).any { it.id == id }) {
+                BackendResult.Unsupported(
+                    BackendCapability.TASK_STATE_OBSERVATION, "AlarmManager does not expose worker state"
+                )
+            } else null
+        }
+    )
+    val runtime = RuntimeImpl(backend, workerFactory, config, backend)
+    val backgroundTaskScheduler: BackgroundTaskScheduler get() = runtime.legacyScheduler
 
     val eventStore: EventStore by lazy { AndroidEventStore(context) }
 
@@ -64,6 +101,7 @@ internal class AndroidServiceRegistry(
     fun createEagerServices() {
         TaskEventManager.initialize(eventStore)
         KmpWorkManagerRuntime.setHistoryStore(executionHistoryStore)
+        runtime.start()
     }
 }
 
@@ -143,7 +181,7 @@ internal object KmpWorkManagerAndroid {
                 }
             }
 
-            val created = AndroidServiceRegistry(context = context, workerFactory = workerFactory)
+            val created = AndroidServiceRegistry(context = context, workerFactory = workerFactory, config = config)
             created.createEagerServices()
             registry = created
 
@@ -151,7 +189,7 @@ internal object KmpWorkManagerAndroid {
             // If the app was force-killed between spilling the file and the worker's finally block,
             // the file is left orphaned in cacheDir. Clean up files older than 24 h at init time
             // when no workers are running yet, so there's no risk of racing with an active worker.
-            cleanupStaleOverflowFiles(context)
+            cleanupStaleOverflowFiles(created, context)
 
             Logger.i("KmpWorkManager", "✅ Initialized (no DI framework required)")
         }
@@ -166,8 +204,8 @@ internal object KmpWorkManagerAndroid {
      * at cold-start and blocking any concurrent `initialize()`/`shutdown()` call on another
      * thread for the same duration.
      */
-    private fun cleanupStaleOverflowFiles(context: Context) {
-        CoroutineScope(Dispatchers.IO).launch {
+    private fun cleanupStaleOverflowFiles(registry: AndroidServiceRegistry, context: Context) {
+        registry.cleanupScope.launch {
             try {
                 val maxAgeMs = 24 * 60 * 60 * 1000L
                 val now = System.currentTimeMillis()
@@ -191,15 +229,18 @@ internal object KmpWorkManagerAndroid {
      * Useful for testing or when reinitializing with different configuration
      */
     fun shutdown() {
-        synchronized(initLock) {
-            if (registry == null) {
-                Logger.w("KmpWorkManager", "Not initialized - nothing to shutdown")
-                return
+        val current = synchronized(initLock) {
+            registry?.also {
+                it.runtime.stopAccepting()
+                release(it)
             }
+        } ?: return
+        runBlocking { current.runtime.close() }
+    }
+
+    internal fun release(owner: AndroidServiceRegistry) = synchronized(initLock) {
+        if (registry === owner) {
             registry = null
-            // Release the global side-channel registrations too. TaskEventManager.initialize()
-            // is first-call-wins, so leaving the claim in place would make a later
-            // initialize() silently keep this dead registry's store.
             TaskEventManager.releaseStore()
             KmpWorkManagerRuntime.clearHistoryStore()
             Logger.i("KmpWorkManager", "✅ Shutdown complete - resources released")
@@ -262,6 +303,14 @@ internal object KmpWorkManagerAndroid {
  * ```
  */
 object KmpWorkManager {
+    /** Creates an independent runtime using a caller-supplied backend. */
+    suspend fun create(
+        backend: PlatformBackend,
+        workerFactory: WorkerFactory,
+        config: KmpWorkManagerConfig = KmpWorkManagerConfig(),
+        eventStore: EventStore? = null
+    ): BackendRuntime = BackendRuntime.create(backend, workerFactory, config, eventStore)
+
     /**
      * Initialize KmpWorkManager.
      *
@@ -318,6 +367,9 @@ object KmpWorkManager {
  * KmpWorkManager instance providing access to scheduler and other services
  */
 class KmpWorkManagerInstance internal constructor(private val registry: AndroidServiceRegistry) {
+    /** Strict backend operations, capabilities and instance lifecycle. */
+    val runtime: BackendRuntime get() = registry.runtime
+
     /**
      * Background task scheduler for enqueuing and managing tasks
      */

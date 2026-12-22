@@ -4,6 +4,8 @@ import dev.brewkits.kmpworkmanager.persistence.EventStore
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.coroutineContext
 
 /**
  * Central manager for task completion events.
@@ -84,31 +86,35 @@ object TaskEventManager {
      * @return Event ID if saved successfully, null otherwise
      */
     suspend fun emit(event: TaskCompletionEvent): String? {
-        try {
-            // 1. Save to persistent storage
-            val eventId = eventStoreRef.value?.saveEvent(event)
-
-            if (eventId != null) {
-                Logger.d(LogTags.SCHEDULER, "TaskEventManager: Saved event $eventId for task ${event.taskName}")
-            } else {
+        val runtime = coroutineContext[RuntimeEventContext]
+        return if (runtime != null) {
+            emitTo(runtime.store, event, runtime.completion)
+        } else {
+            val store = eventStoreRef.value
+            if (store == null) {
                 Logger.w(LogTags.SCHEDULER, "TaskEventManager: EventStore not initialized, event not persisted")
             }
-
-            // 2. Emit to EventBus for live UI (best effort)
-            TaskEventBus.emit(event)
-
-            return eventId
-        } catch (e: Exception) {
-            Logger.e(LogTags.SCHEDULER, "TaskEventManager: Failed to emit event", e)
-
-            // Still try to emit to EventBus even if persistence failed
-            try {
-                TaskEventBus.emit(event)
-            } catch (busError: Exception) {
-                Logger.e(LogTags.SCHEDULER, "TaskEventManager: EventBus emit also failed", busError)
-            }
-
-            return null
+            emitTo(store, event, TaskEventBus::emit)
         }
+    }
+
+    internal suspend fun emitTo(
+        store: EventStore?,
+        event: TaskCompletionEvent,
+        publish: (TaskCompletionEvent) -> Unit
+    ): String? {
+        val eventId = try {
+            store?.saveEvent(event)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.e(LogTags.SCHEDULER, "TaskEventManager: Failed to persist event", e)
+            null
+        }
+        if (eventId != null) {
+            Logger.d(LogTags.SCHEDULER, "TaskEventManager: Saved event $eventId for task ${event.taskName}")
+        }
+        publish(event)
+        return eventId
     }
 }
