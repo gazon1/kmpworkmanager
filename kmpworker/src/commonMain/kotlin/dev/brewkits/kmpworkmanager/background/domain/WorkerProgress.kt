@@ -1,5 +1,7 @@
 package dev.brewkits.kmpworkmanager.background.domain
 
+import kotlin.coroutines.coroutineContext
+
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -214,6 +216,10 @@ object TaskProgressBus {
     private val MIN_EMIT_INTERVAL = 100.milliseconds  // max 10 updates/second per task
 
     suspend fun emit(event: TaskProgressEvent) {
+        coroutineContext[RuntimeEventContext]?.let {
+            it.progress(event)
+            return
+        }
         val shouldEmit = emitGateMutex.withLock {
             val last = lastEmittedAt[event.taskId]
             if (last == null || last.elapsedNow() >= MIN_EMIT_INTERVAL) {
@@ -232,6 +238,7 @@ object TaskProgressBus {
      * Call this from the worker executor when a task finishes.
      */
     suspend fun clearThrottle(taskId: String) {
+        if (coroutineContext[RuntimeEventContext] != null) return
         emitGateMutex.withLock { lastEmittedAt.remove(taskId) }
     }
 }

@@ -438,6 +438,7 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 |---|---|
 | [Quick Start](docs/quickstart.md) | Running in 5 minutes |
 | [Platform Setup](docs/platform-setup.md) | Android & iOS configuration |
+| [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [API Reference](docs/api-reference.md) | Full public API |
 | [Task Chains](docs/task-chains.md) | Chain API and recovery semantics |
 | [Built-in Workers](docs/BUILTIN_WORKERS_GUIDE.md) | Worker reference and input schema |

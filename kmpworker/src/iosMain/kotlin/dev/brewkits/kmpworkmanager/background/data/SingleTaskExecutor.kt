@@ -17,6 +17,8 @@ import kotlin.time.TimeSource
  */
 class SingleTaskExecutor(private val workerFactory: IosWorkerFactory) {
 
+    internal var callbackScope: CoroutineScope? = null
+
     private val job = SupervisorJob()
     private val coroutineScope = CoroutineScope(Dispatchers.Default + job)
 

@@ -3,6 +3,8 @@ package dev.brewkits.kmpworkmanager.background.domain
 import dev.brewkits.kmpworkmanager.persistence.EventStore
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LogTags
+import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.coroutineContext
 
 /**
  * Manager for synchronizing missed events on app launch.
@@ -42,7 +44,11 @@ object EventSyncManager {
      * @param eventStore The EventStore instance to sync from
      * @return Number of events synchronized
      */
-    suspend fun syncEvents(eventStore: EventStore): Int {
+    suspend fun syncEvents(eventStore: EventStore): Int = syncEventsTo(
+        eventStore, coroutineContext[RuntimeEventContext]?.completion ?: TaskEventBus::emit
+    )
+
+    internal suspend fun syncEventsTo(eventStore: EventStore, publish: (TaskCompletionEvent) -> Unit): Int {
         return try {
             // Get all unconsumed events (sorted by timestamp, oldest first)
             val missedEvents = eventStore.getUnconsumedEvents()
@@ -58,13 +64,15 @@ object EventSyncManager {
             var successCount = 0
             missedEvents.forEach { storedEvent ->
                 try {
-                    TaskEventBus.emit(storedEvent.event)
+                    publish(storedEvent.event)
                     successCount++
 
                     Logger.d(
                         LogTags.SCHEDULER,
                         "EventSyncManager: Replayed event ${storedEvent.id} for task ${storedEvent.event.taskName}"
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Logger.e(
                         LogTags.SCHEDULER,
@@ -80,6 +88,8 @@ object EventSyncManager {
             )
 
             successCount
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(LogTags.SCHEDULER, "EventSyncManager: Sync failed", e)
             0
