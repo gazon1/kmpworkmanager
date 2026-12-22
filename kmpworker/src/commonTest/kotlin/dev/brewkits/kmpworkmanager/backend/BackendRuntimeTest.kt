@@ -6,7 +6,11 @@ import dev.brewkits.kmpworkmanager.persistence.StoredEvent
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.test.*
 
 class BackendRuntimeTest {
@@ -243,6 +247,214 @@ class BackendRuntimeTest {
             runtime.close()
             other.close()
         }
+    }
+
+    @Test
+    fun successfulWorkerPublishesAndPersistsOneCompletion() = runTest {
+        val data = buildJsonObject { put("value", 42) }
+        val result = WorkerResult.Success("done", data)
+        assertWorkerCompletion(
+            expectedResult = result,
+            expectedEvent = TaskCompletionEvent("worker", true, "done", data),
+            work = { result }
+        )
+    }
+
+    @Test
+    fun terminalFailurePublishesAndPersistsOneCompletion() = runTest {
+        val result = WorkerResult.Failure("failed")
+        assertWorkerCompletion(result, TaskCompletionEvent("worker", false, "failed"), work = { result })
+    }
+
+    @Test
+    fun retryableFailureDoesNotPublishTerminalCompletion() = runTest {
+        val result = WorkerResult.Failure("retry", shouldRetry = true)
+        assertWorkerCompletion(result, expectedEvent = null, work = { result })
+    }
+
+    @Test
+    fun explicitRetryDoesNotPublishTerminalCompletion() = runTest {
+        val result = WorkerResult.Retry("retry")
+        assertWorkerCompletion(result, expectedEvent = null, work = { result })
+    }
+
+    @Test
+    fun thrownWorkerExceptionPublishesAndPersistsOneFailure() = runTest {
+        assertWorkerCompletion(
+            WorkerResult.Failure("execution failed"),
+            TaskCompletionEvent("worker", false, "execution failed"),
+            work = { throw IllegalStateException("execution failed") }
+        )
+    }
+
+    @Test
+    fun missingWorkerPublishesAndPersistsOneFailure() = runTest {
+        val message = "Worker not registered: worker"
+        assertWorkerCompletion(WorkerResult.Failure(message), TaskCompletionEvent("worker", false, message))
+    }
+
+    @Test
+    fun factoryExceptionPublishesAndPersistsOneFailure() = runTest {
+        assertWorkerCompletion(
+            WorkerResult.Failure("factory failed"),
+            TaskCompletionEvent("worker", false, "factory failed"),
+            factoryFailure = IllegalStateException("factory failed")
+        )
+    }
+
+    @Test
+    fun closeExceptionAfterSuccessPublishesOnlyOneFailure() = runTest {
+        assertWorkerCompletion(
+            WorkerResult.Failure("close failed"),
+            TaskCompletionEvent("worker", false, "close failed"),
+            closeFailure = IllegalStateException("close failed"),
+            work = { WorkerResult.Success("done") }
+        )
+    }
+
+    @Test
+    fun closeExceptionPreservesThrownExecutionFailure() = runTest {
+        assertWorkerCompletion(
+            WorkerResult.Failure("execution failed"),
+            TaskCompletionEvent("worker", false, "execution failed"),
+            closeFailure = IllegalStateException("close failed"),
+            work = { throw IllegalStateException("execution failed") }
+        )
+    }
+
+    @Test
+    fun closeExceptionPreservesReturnedTerminalFailure() = runTest {
+        val result = WorkerResult.Failure("execution failed")
+        assertWorkerCompletion(
+            result,
+            TaskCompletionEvent("worker", false, "execution failed"),
+            closeFailure = IllegalStateException("close failed"),
+            work = { result }
+        )
+    }
+
+    @Test
+    fun closeExceptionPreservesRetryableFailureWithoutTerminalEvent() = runTest {
+        val result = WorkerResult.Failure("retry", shouldRetry = true)
+        assertWorkerCompletion(
+            result, expectedEvent = null, closeFailure = IllegalStateException("close failed"), work = { result }
+        )
+    }
+
+    @Test
+    fun cancellationExceptionSurvivesCloseFailureWithoutCompletion() = runTest {
+        assertWorkerCompletion(
+            expectedResult = null,
+            expectedEvent = null,
+            closeFailure = IllegalStateException("close failed"),
+            work = { throw CancellationException("worker cancelled") }
+        )
+    }
+
+    @Test
+    fun cancelledCoroutineCannotPublishSuccessEvenIfWorkerReturnsIt() = runTest {
+        assertWorkerCompletion(expectedResult = null, expectedEvent = null, work = {
+            currentCoroutineContext().cancel()
+            WorkerResult.Success("done")
+        })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun callerCancellationClosesWorkerExactlyOnceWithoutCompletion() = runTest {
+        val backend = TestBackend()
+        val entered = CompletableDeferred<Unit>()
+        val store = RecordingEventStore()
+        var closes = 0
+        val factory = object : WorkerFactory {
+            override fun createWorker(workerClassName: String) = object : Worker {
+                override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
+                    entered.complete(Unit)
+                    awaitCancellation()
+                }
+                override fun close() { closes++ }
+            }
+        }
+        val runtime = KmpWorkManagerRuntime.create(backend, factory, eventStore = store)
+        val observed = mutableListOf<TaskCompletionEvent>()
+        val observer = backgroundScope.launch { runtime.completionEvents.collect { observed.add(it) } }
+        try {
+            runCurrent()
+            val execution = async { backend.context.executionHost.execute(BackendExecutionRequest("task", "worker")) }
+            entered.await()
+            execution.cancelAndJoin()
+            assertFailsWith<CancellationException> { execution.await() }
+            runCurrent()
+            assertEquals(1, closes)
+            assertTrue(observed.isEmpty())
+            assertTrue(store.getUnconsumedEvents().isEmpty())
+        } finally {
+            runtime.close()
+            observer.cancelAndJoin()
+        }
+        assertEquals(1, closes)
+    }
+
+    // A live collector and a per-runtime store both count events, unlike replayCache (size one).
+    // A null expected result denotes propagated cancellation, and null work an unregistered worker.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun TestScope.assertWorkerCompletion(
+        expectedResult: WorkerResult?,
+        expectedEvent: TaskCompletionEvent?,
+        closeFailure: Exception? = null,
+        factoryFailure: Exception? = null,
+        work: (suspend () -> WorkerResult)? = null
+    ) {
+        val backend = TestBackend()
+        val store = RecordingEventStore()
+        var closes = 0
+        val factory = object : WorkerFactory {
+            override fun createWorker(workerClassName: String): Worker? {
+                factoryFailure?.let { throw it }
+                val execute = work ?: return null
+                return object : Worker {
+                    override suspend fun doWork(input: String?, env: WorkerEnvironment) = execute()
+                    override fun close() {
+                        closes++
+                        closeFailure?.let { throw it }
+                    }
+                }
+            }
+        }
+        val runtime = KmpWorkManagerRuntime.create(backend, factory, eventStore = store)
+        val observed = mutableListOf<TaskCompletionEvent>()
+        val observer = backgroundScope.launch { runtime.completionEvents.collect { observed.add(it) } }
+        try {
+            runCurrent()
+            val execution = BackendExecutionRequest("task", "worker")
+            if (expectedResult == null) {
+                assertFailsWith<CancellationException> { backend.context.executionHost.execute(execution) }
+            } else {
+                assertEquals(expectedResult, backend.context.executionHost.execute(execution))
+            }
+            runCurrent()
+            val expectedEvents = listOfNotNull(expectedEvent)
+            assertEquals(expectedEvents, observed, "Live completion events")
+            assertEquals(expectedEvents, store.getUnconsumedEvents().map { it.event }, "Persisted completion events")
+        } finally {
+            runtime.close()
+            observer.cancelAndJoin()
+        }
+        assertEquals(if (work != null && factoryFailure == null) 1 else 0, closes)
+    }
+
+    private class RecordingEventStore : EventStore {
+        private val saved = mutableListOf<StoredEvent>()
+        override suspend fun saveEvent(event: TaskCompletionEvent): String {
+            val id = saved.size.toString()
+            saved += StoredEvent(id, event, 0L)
+            return id
+        }
+        override suspend fun getUnconsumedEvents() = saved.toList()
+        override suspend fun markEventConsumed(eventId: String) = Unit
+        override suspend fun clearOldEvents(olderThanMs: Long) = 0
+        override suspend fun clearAll() { saved.clear() }
+        override suspend fun getEventCount() = saved.size
     }
 
     @Test

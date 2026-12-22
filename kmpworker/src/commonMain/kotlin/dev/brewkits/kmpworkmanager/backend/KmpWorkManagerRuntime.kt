@@ -16,6 +16,7 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerProgress
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.background.domain.validateTaskTag
+import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LoggerPlatform
 import dev.brewkits.kmpworkmanager.persistence.EventStore
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -30,6 +31,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.BufferOverflow
@@ -117,20 +119,22 @@ internal class RuntimeImpl(
     internal val legacyScheduler: BackgroundTaskScheduler =
         if (legacyAdapter != null) BackendSchedulerFacade(this, legacyAdapter, true) else scheduler
 
+    private val backendLogger = BackendLogger { level, tag, message, cause ->
+        if (level.ordinal >= config.logLevel.ordinal) {
+            config.customLogger?.log(level, tag, message, cause)
+                ?: LoggerPlatform.log(
+                    level, "[$tag] $message${cause?.let { "\n${it.stackTraceToString()}" }.orEmpty()}"
+                )
+        }
+    }
+
     fun start() {
         // The execution host is ready before start registers native callbacks. A backend may
         // resume durable work during start; the application facade is exposed only afterwards.
         synchronized(lock) { accepting = true }
         backend.start(BackendContext(
             executionHost = BackendExecutionHost { request -> execute(request) },
-            logger = BackendLogger { level, tag, message, cause ->
-                if (level.ordinal >= config.logLevel.ordinal) {
-                    config.customLogger?.log(level, tag, message, cause)
-                        ?: LoggerPlatform.log(
-                            level, "[$tag] $message${cause?.let { "\n${it.stackTraceToString()}" }.orEmpty()}"
-                        )
-                }
-            },
+            logger = backendLogger,
             configuration = BackendConfiguration(config.minFreeDiskSpaceBytes, config.minBatteryLevelPercent)
         ))
         if (legacyAdapter != null) {
@@ -175,14 +179,45 @@ internal class RuntimeImpl(
         }
     }
 
+    @Suppress("TooGenericExceptionCaught") // Worker factories and execution can throw application exceptions.
     private suspend fun execute(request: BackendExecutionRequest): WorkerResult {
         val result = asyncCall(emptySet()) {
-            val worker = workerFactory.createWorker(request.workerKey)
-                ?: return@asyncCall BackendResult.Success(
-                    WorkerResult.Failure("Worker not registered: ${request.workerKey}")
-                )
-            val executionJob = currentCoroutineContext()[Job]
             val outcome = try {
+                executeWorker(request)
+            } catch (cause: CancellationException) {
+                throw cause
+            } catch (cause: Exception) {
+                WorkerResult.Failure(cause.message ?: "Worker execution failed")
+            }
+
+            // Workers can return a result even after their coroutine has been cancelled.
+            currentCoroutineContext().ensureActive()
+            val completion = when (outcome) {
+                is WorkerResult.Success -> TaskCompletionEvent(
+                    request.workerKey, true, outcome.message.orEmpty(), outcome.data
+                )
+                is WorkerResult.Failure -> if (outcome.shouldRetry) null else TaskCompletionEvent(
+                    request.workerKey, false, outcome.message
+                )
+                is WorkerResult.Retry -> null
+            }
+            completion?.let { TaskEventManager.emit(it) }
+            BackendResult.Success(outcome)
+        }
+        return when (result) {
+            is BackendResult.Success -> result.value
+            is BackendResult.Failure -> WorkerResult.Failure(result.cause.message ?: "Worker execution failed")
+            else -> WorkerResult.Failure("Runtime is closed or not ready")
+        }
+    }
+
+    private suspend fun executeWorker(request: BackendExecutionRequest): WorkerResult {
+        val worker = workerFactory.createWorker(request.workerKey)
+            ?: return WorkerResult.Failure("Worker not registered: ${request.workerKey}")
+        val executionJob = currentCoroutineContext()[Job]
+        val cleanup: Result<Unit>
+        val execution = try {
+            runCatching {
                 worker.doWork(request.inputJson, WorkerEnvironment(
                     progressListener = object : ProgressListener {
                         override fun onProgressUpdate(progress: WorkerProgress) {
@@ -195,25 +230,29 @@ internal class RuntimeImpl(
                     },
                     isCancelled = { executionJob?.isCancelled == true }
                 ))
-            } finally {
-                worker.close()
             }
-            when (outcome) {
-                is WorkerResult.Success -> TaskEventManager.emit(TaskCompletionEvent(
-                    request.workerKey, true, outcome.message.orEmpty(), outcome.data
-                ))
-                is WorkerResult.Failure -> if (!outcome.shouldRetry) TaskEventManager.emit(TaskCompletionEvent(
-                    request.workerKey, false, outcome.message
-                )) else Unit
-                is WorkerResult.Retry -> Unit
+        } finally {
+            cleanup = runCatching { worker.close() }
+        }
+
+        // Preserve the original execution exception, including coroutine cancellation.
+        execution.exceptionOrNull()?.let { cause ->
+            cleanup.exceptionOrNull()?.takeIf { it !== cause }?.let { cause.addSuppressed(it) }
+            throw cause
+        }
+        val outcome = execution.getOrThrow()
+        cleanup.exceptionOrNull()?.let { cause ->
+            if (cause is CancellationException || cause !is Exception || outcome is WorkerResult.Success) {
+                throw cause
             }
-            BackendResult.Success(outcome)
+            // An already failed or retryable execution keeps its outcome even if cleanup fails.
+            runCatching {
+                backendLogger.log(
+                    Logger.Level.WARN, "KmpWorkManager", "Worker '${request.workerKey}' close failed", cause
+                )
+            }
         }
-        return when (result) {
-            is BackendResult.Success -> result.value
-            is BackendResult.Failure -> WorkerResult.Failure(result.cause.message ?: "Worker execution failed")
-            else -> WorkerResult.Failure("Runtime is closed or not ready")
-        }
+        return outcome
     }
 
     override suspend fun syncEvents(eventStore: EventStore): Int = asyncCall(emptySet()) {
