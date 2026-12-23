@@ -47,3 +47,7 @@ include(":kmpworker-annotations")
 include(":kmpworker-ksp")
 include(":kmpworker-testing")
 include(":composeApp")
+
+// Spike modules are not published. They exist to evaluate candidate engines before a
+// production dependency is taken (see issue #39 -> docs/decisions/2026-12-23-db-scheduler-spike.md).
+include(":spikes:db-scheduler-spike")

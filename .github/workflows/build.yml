@@ -73,6 +73,33 @@ jobs:
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-core-consumer.sh
 
   # ───────────────────────────────────────────────────────────────────────────
+  # db-scheduler spike (issue #39). Not a published module: it only proves the
+  # claims made in docs/decisions/2026-12-23-db-scheduler-spike.md.
+  # ───────────────────────────────────────────────────────────────────────────
+  db-scheduler-spike:
+    name: db-scheduler spike
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: chmod +x gradlew
+      - name: Run the db-scheduler spike tests
+        run: ./gradlew :spikes:db-scheduler-spike:test
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-scheduler-spike-results
+          path: |
+            spikes/db-scheduler-spike/build/reports/tests/
+            spikes/db-scheduler-spike/build/test-results/
+          retention-days: 7
+
+  # ───────────────────────────────────────────────────────────────────────────
   # Static analysis (detekt + binary compatibility) across all 6 publish modules.
   # Runs on ubuntu — neither check needs a macOS toolchain — in parallel with
   # common-tests rather than gating it.
