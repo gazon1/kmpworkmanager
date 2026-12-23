@@ -1,0 +1,485 @@
+package dev.brewkits.kmpworkmanager.jvm
+
+import dev.brewkits.kmpworkmanager.backend.BackendLogger
+import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.TaskState
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import java.time.Clock
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+
+/**
+ * The races the scheduler engine has to survive.
+ *
+ * Issue #8 asks for one thing above all: the engine must behave correctly when enqueue,
+ * cancel, run-now and close happen *at the same time*. The tests here pin that behaviour
+ * down.
+ *
+ * ## How a race is staged
+ *
+ * The engine is a JVM backend, so its operations are called from arbitrary threads. The
+ * tests therefore do not fake concurrency with a sleep - a sleep is a guess about timing, and
+ * a guess is not a test. Instead:
+ *
+ * - The racing operations run on real threads ([Dispatchers.Default]).
+ * - They are released together by a [CompletableDeferred], so they overlap in time without
+ *   anybody guessing how long the overlap lasts.
+ * - The engine's own loops run on the test scheduler, so the *consequences* of the race are
+ *   observed with the virtual clock and asserted as counts - "one loop", "one execution",
+ *   "no run after the cancellation" - rather than as internal fields.
+ *
+ * ## Why the race is staged with [runBlocking] and not with a suspending await
+ *
+ * A test that suspends while real threads are running lets the test scheduler advance the
+ * virtual clock on its own, because a suspended test has nothing else to do. The engine's
+ * loops then fire during the race, and the counts the test asserts stop being about the race
+ * at all. Blocking the test thread with [runBlocking] keeps the clock where it is: the race
+ * happens, and the clock only moves when the test moves it.
+ *
+ * ## What each race is allowed to end in
+ *
+ * A race has more than one legitimate outcome - whoever wins the lock wins the race. The
+ * tests therefore assert the invariant that holds for *every* outcome, and they spell out the
+ * acceptable set where the outcome is observable.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class JvmConcurrencyTest {
+
+    /** A worker that counts its calls and answers with whatever the test wants. */
+    private class CountingRunner(private val onRun: suspend (Int) -> WorkerResult = { WorkerResult.Success() }) :
+        JvmTaskRunner {
+        val runs = AtomicInteger(0)
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            val run = runs.incrementAndGet()
+            return onRun(run)
+        }
+    }
+
+    /**
+     * A worker that parks until the test lets it go.
+     *
+     * This is what makes "while the worker is running" observable: the worker is inside the
+     * backend, the test is outside, and the two are connected by two deferreds.
+     */
+    private class ParkingRunner : JvmTaskRunner {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val runs = AtomicInteger(0)
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs.incrementAndGet()
+            started.complete(Unit)
+            release.await()
+            return WorkerResult.Success()
+        }
+    }
+
+    private fun engineFor(
+        scope: TestScope,
+        runner: JvmTaskRunner,
+        clock: Clock = Clock.systemUTC(),
+        zone: ZoneId = ZoneOffset.UTC
+    ) = JvmTaskEngine(
+        scope = scope.backgroundScope,
+        clock = clock,
+        zone = zone,
+        logger = BackendLogger { _, _, _, _ -> },
+        runner = runner
+    )
+
+    /**
+     * An engine whose loops run on real threads.
+     *
+     * The close race needs it: a close that waits for the coroutines it owns can only finish
+     * when the scheduler that owns them is running, and a test that blocks its thread to keep
+     * the virtual clock still would starve exactly that scheduler.
+     */
+    private fun realEngine(runner: JvmTaskRunner) = JvmTaskEngine(
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+        clock = Clock.systemUTC(),
+        zone = ZoneOffset.UTC,
+        logger = BackendLogger { _, _, _, _ -> },
+        runner = runner
+    )
+
+    private fun plan(
+        id: String = "job",
+        schedule: JvmSchedule,
+        policy: ExistingPolicy = ExistingPolicy.KEEP
+    ) = JvmSinglePlan(
+        id = id,
+        workerKey = "worker",
+        inputJson = null,
+        schedule = schedule,
+        constraints = Constraints(),
+        tags = emptySet(),
+        deadlineEpochMillis = null,
+        policy = policy
+    )
+
+    private val hourly = JvmSchedule.Periodic(intervalMs = 3_600_000, initialDelayMs = 3_600_000)
+
+    @Test
+    fun `a replace racing a cancel leaves one loop and no run behind the cancellation`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        runBlocking {
+            val go = CompletableDeferred<Unit>()
+            val racers = listOf(
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.REPLACE))
+                },
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.cancel("job")
+                }
+            )
+            go.complete(Unit)
+            racers.awaitAll()
+        }
+
+        advanceTimeBy(2.hours + 1.minutes)
+
+        // Whichever side won, at most one loop survived the race: two loops would have
+        // produced four runs instead of two.
+        assertTrue(runner.runs.get() <= 2, "the race left more than one loop running: " + runner.runs.get())
+        val state = engine.observeState("job").first()
+        assertTrue(
+            state == TaskState.Enqueued || state == TaskState.Cancelled,
+            "the task ended up in an unexpected state: " + state
+        )
+    }
+
+    @Test
+    fun `a keep racing a re-registration of the same id keeps exactly one loop`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        runBlocking {
+            val go = CompletableDeferred<Unit>()
+            val racers = (1..8).map {
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.KEEP))
+                }
+            }
+            go.complete(Unit)
+            racers.awaitAll()
+        }
+
+        advanceTimeBy(2.hours + 1.minutes)
+
+        // One loop at one run per hour: two runs in two hours. KEEP is what makes the eight
+        // racing registrations harmless.
+        assertEquals(2, runner.runs.get(), "the racing registrations started more than one loop")
+    }
+
+    @Test
+    fun `a run-now during a recurring execution is satisfied by the running worker`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        // The recurring task runs at once: its worker is already inside the backend.
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+
+        assertEquals(
+            JvmImmediateResult.ALREADY_RUNNING,
+            engine.runNow("job"),
+            "a run-now started a second execution of a worker that was already running"
+        )
+
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the worker of the task was executed twice at once")
+    }
+
+    @Test
+    fun `two concurrent run-nows start one execution`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        runBlocking {
+            val go = CompletableDeferred<Unit>()
+            val racers = listOf(
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.runNow("job")
+                },
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.runNow("job")
+                }
+            )
+            go.complete(Unit)
+            racers.awaitAll()
+        }
+
+        // One of the two starts the run, the other is satisfied by it: the second one sees
+        // the reservation the first one took, even though neither worker has run yet.
+        assertEquals(
+            JvmImmediateResult.ALREADY_RUNNING,
+            engine.runNow("job"),
+            "a third run-now did not see the run that was already in flight"
+        )
+
+        runner.started.await()
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "two concurrent run-nows executed the worker twice")
+    }
+
+    @Test
+    fun `a cancel during a running worker stops it and records no success`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        assertTrue(engine.cancel("job"), "the cancel of a registered task reported nothing")
+        // The worker is cancelled cooperatively; releasing it afterwards must not revive it.
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the worker kept running after the cancel")
+        assertEquals(
+            TaskState.Cancelled,
+            engine.observeState("job").first(),
+            "the cancelled task is not in the cancelled state"
+        )
+        assertTrue(
+            engine.history(10).none { it.status == ExecutionStatus.SUCCESS },
+            "a cancelled run was written to the history as a success"
+        )
+    }
+
+    @Test
+    fun `a close during a running worker waits for it and stops the loop`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+
+        engine.close()
+        advanceTimeBy(2.hours)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the loop kept running after close()")
+    }
+
+    @Test
+    fun `a closed engine refuses new work`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+        engine.close()
+
+        engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.REPLACE))
+        advanceTimeBy(2.hours + 1.minutes)
+        runCurrent()
+
+        assertEquals(0, runner.runs.get(), "a closed engine started a loop")
+    }
+
+    @Test
+    fun `a close racing a registration runs nothing after the close`() = runTest {
+        val runTimes = Collections.synchronizedList(mutableListOf<Long>())
+        val closedAt = AtomicLong(Long.MAX_VALUE)
+        val runner = JvmTaskRunner { _, _, _, _ ->
+            runTimes.add(System.nanoTime())
+            WorkerResult.Success()
+        }
+        val engine = realEngine(runner)
+        try {
+            runBlocking {
+                val go = CompletableDeferred<Unit>()
+                val racers = listOf(
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+                    },
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.close()
+                        closedAt.set(System.nanoTime())
+                    }
+                )
+                go.complete(Unit)
+                racers.awaitAll()
+            }
+
+            // Whatever the race ended in, no worker may run behind the close: the close waits
+            // for the coroutines it owns, and a task registered next to it must not outlive it.
+            assertTrue(
+                runTimes.all { it < closedAt.get() },
+                "a worker ran after the close completed"
+            )
+            // One task id, one loop: a second loop would have run the worker twice.
+            assertTrue(runTimes.size <= 1, "the race left more than one loop running: " + runTimes.size)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
+    fun `a repeated close is harmless`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        engine.close()
+        engine.close()
+
+        advanceTimeBy(2.hours + 1.minutes)
+        runCurrent()
+
+        assertEquals(0, runner.runs.get(), "the loop ran after the engine was closed")
+    }
+
+    @Test
+    fun `a cancelled task that is registered again runs one loop again`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+        engine.cancel("job")
+        engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.REPLACE))
+
+        advanceTimeBy(2.hours + 1.minutes)
+        runCurrent()
+
+        assertEquals(2, runner.runs.get(), "the re-registered task did not run exactly one loop")
+    }
+
+    @Test
+    fun `a cancelled task is not run again by a run-now`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+        engine.cancel("job")
+
+        assertEquals(JvmImmediateResult.CANCELLED, engine.runNow("job"))
+
+        advanceTimeBy(2.hours + 1.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs.get(), "the cancelled task was executed anyway")
+    }
+
+    @Test
+    fun `a chain that breaks in its third step records the failing step`() = runTest {
+        val runner = CountingRunner { run ->
+            if (run == 3) WorkerResult.Failure("step three failed") else WorkerResult.Success()
+        }
+        val engine = engineFor(this, runner)
+        val chain = JvmChainPlan(
+            id = "chain",
+            steps = listOf(
+                listOf(JvmChainStep("first")),
+                listOf(JvmChainStep("second")),
+                listOf(JvmChainStep("third"))
+            ),
+            constraints = Constraints(),
+            tags = emptySet(),
+            deadlineEpochMillis = null,
+            policy = ExistingPolicy.KEEP
+        )
+
+        engine.schedule(chain)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        val record = engine.history(10).single { it.status == ExecutionStatus.FAILURE }
+        assertEquals(2, record.failedStep, "the history points at the wrong step of the chain")
+        assertEquals(2, record.completedSteps, "the history counts the wrong number of completed steps")
+        assertEquals(3, record.totalSteps, "the history reports the wrong number of steps")
+    }
+
+    @Test
+    fun `a backoff with a huge base delay does not overflow into a negative delay`() = runTest {
+        // The failure asks for a retry, so the backoff policy is the thing under test.
+        val runner = CountingRunner { WorkerResult.Failure("nope", shouldRetry = true) }
+        val engine = engineFor(this, runner)
+        val plan = JvmSinglePlan(
+            id = "overflow",
+            workerKey = "worker",
+            inputJson = null,
+            schedule = JvmSchedule.OneShot(delayMs = 0),
+            constraints = Constraints(
+                backoffDelayMs = Long.MAX_VALUE / 2,
+                backoffPolicy = BackoffPolicy.LINEAR
+            ),
+            tags = emptySet(),
+            deadlineEpochMillis = null,
+            policy = ExistingPolicy.KEEP
+        )
+
+        engine.schedule(plan)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs.get(), "the first attempt did not run")
+
+        // The backoff is capped at six hours, so the retries are hours apart.
+        advanceTimeBy(6.hours)
+        runCurrent()
+        assertEquals(2, runner.runs.get(), "the first retry did not run after the backoff")
+        advanceTimeBy(6.hours)
+        runCurrent()
+        assertEquals(3, runner.runs.get(), "the second retry did not run after the backoff")
+
+        // The third backoff is the one that overflows: base * 3 is past Long.MAX_VALUE. A
+        // negative delay is not a delay at all - the retry would run at once.
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(
+            3,
+            runner.runs.get(),
+            "the retry with the overflowing backoff ran immediately instead of waiting"
+        )
+        advanceTimeBy(6.hours)
+        runCurrent()
+        assertEquals(4, runner.runs.get(), "the retry after the overflowing backoff never ran")
+    }
+}
