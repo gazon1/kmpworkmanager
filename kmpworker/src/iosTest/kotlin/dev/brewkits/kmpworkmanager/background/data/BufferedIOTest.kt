@@ -7,7 +7,7 @@ import kotlinx.coroutines.test.*
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
 import kotlin.test.*
-import dev.brewkits.kmpworkmanager.currentTimeMillis
+import dev.brewkits.kmpworkmanager.utils.currentTimeMillis
 
 /**
  * Unit and stress tests for Buffered I/O with debouncing (Task #4)

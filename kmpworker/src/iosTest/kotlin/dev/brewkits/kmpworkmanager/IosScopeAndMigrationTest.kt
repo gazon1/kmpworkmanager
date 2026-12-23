@@ -20,7 +20,7 @@ import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
 import platform.Foundation.*
 import kotlin.test.*
-import dev.brewkits.kmpworkmanager.currentTimeMillis
+import dev.brewkits.kmpworkmanager.utils.currentTimeMillis
 
 /**
  * Comprehensive tests for Medium Priority Fixes #11-12: Scope Leak & Migration Await

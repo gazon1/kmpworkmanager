@@ -3,7 +3,7 @@ package dev.brewkits.kmpworkmanager.background.data
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
 import kotlin.test.*
-import dev.brewkits.kmpworkmanager.currentTimeMillis
+import dev.brewkits.kmpworkmanager.utils.currentTimeMillis
 
 /**
  * Unit and stress tests for Queue Persisted Index (Task #7)
