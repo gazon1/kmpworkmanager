@@ -4,7 +4,6 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import java.io.File
-import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -102,6 +101,7 @@ class ReplacementAtomicityTest {
 
         // The child registers a one-time item and then replaces it with a periodic one. It dies
         // exactly at the point where the replacement write is about to happen.
+        val outputFile = File(dir, "harness.log")
         val process = ProcessBuilder(
             listOf(
                 SpikeSupport.javaExecutable(),
@@ -113,9 +113,8 @@ class ReplacementAtomicityTest {
                 "crash-replace-1",
                 "2000",
             )
-        ).redirectErrorStream(true).start()
-        val output = process.inputStream.bufferedReader().readText()
-        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the harness must exit")
+        ).redirectErrorStream(true).redirectOutput(outputFile).start()
+        val output = process.awaitHarnessExit("replace", outputFile)
         assertTrue(output.contains("crash-at="), "the harness must crash at the failure point: $output")
 
         // The work item was confirmed before the crash and is still registered afterwards.

@@ -4,7 +4,10 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 /**
  * Requirements 4 and 5: a real process death (no clean shutdown) must not lose committed work, and
@@ -27,9 +30,11 @@ class CrashRecoveryTest {
         val dir = SpikeSupport.freshDir("crash-after-enqueue")
         val db = SpikeSupport.dbFile(dir)
 
-        val process = harness("enqueue", db.absolutePath, "crash-1", "worker", "2000").start()
-        val output = process.inputStream.bufferedReader().readText()
-        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the harness must exit")
+        val outputFile = File(dir, "harness.log")
+        val process = harness("enqueue", db.absolutePath, "crash-1", "worker", "2000")
+            .redirectOutput(outputFile)
+            .start()
+        val output = process.awaitHarnessExit("enqueue", outputFile)
         assertEquals(0, process.exitValue(), "harness output: $output")
 
         // The enqueue was committed before the crash: an independent connection sees the row.
@@ -48,6 +53,39 @@ class CrashRecoveryTest {
             assertEquals("{\"spike\":true}", worker.lastInput)
         } finally {
             backend.close()
+        }
+    }
+
+    @Test(timeout = 90_000)
+    fun `a hung child is killed on timeout and its output is reported`() {
+        val dir = SpikeSupport.freshDir("harness-timeout")
+        val outputFile = File(dir, "harness.log")
+        val marker = File(dir, "ready.txt")
+        val process = ProcessBuilder(
+            SpikeSupport.javaExecutable(),
+            "-cp",
+            SpikeSupport.testClasspath(),
+            WaitingTestChild::class.java.name,
+            marker.absolutePath,
+        ).redirectErrorStream(true).redirectOutput(outputFile).start()
+
+        try {
+            assertTrue(SpikeSupport.awaitUntil(30_000) { marker.exists() }, "the child must be ready")
+            val failure = assertFailsWith<AssertionError> {
+                process.awaitHarnessExit("waiting-test-child", outputFile, timeoutSeconds = 1)
+            }
+
+            assertFalse(process.isAlive, "the timed-out child must terminate")
+            val diagnostic = failure.message.orEmpty()
+            assertTrue(diagnostic.contains("waiting-test-child"), diagnostic)
+            assertTrue(diagnostic.contains("timed out"), diagnostic)
+            assertTrue(diagnostic.contains("waiting on stdin"), diagnostic)
+            assertTrue(diagnostic.contains("child stderr"), diagnostic)
+        } finally {
+            if (process.isAlive) {
+                process.destroyForcibly()
+                assertTrue(process.waitFor(30, TimeUnit.SECONDS), "the test child must terminate")
+            }
         }
     }
 
@@ -118,5 +156,27 @@ class CrashRecoveryTest {
             }
         }
         return rows
+    }
+}
+
+internal fun Process.awaitHarnessExit(mode: String, outputFile: File, timeoutSeconds: Long = 60): String {
+    if (!waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+        destroyForcibly()
+        val terminated = waitFor(30, TimeUnit.SECONDS)
+        fail("the $mode harness timed out after $timeoutSeconds seconds " +
+            "(terminated after destroyForcibly=$terminated)\n${outputFile.readText()}")
+    }
+    return outputFile.readText()
+}
+
+private object WaitingTestChild {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        println("waiting on stdin")
+        System.err.println("child stderr")
+        System.out.flush()
+        System.err.flush()
+        File(args.single()).writeText("ready")
+        System.`in`.read()
     }
 }
