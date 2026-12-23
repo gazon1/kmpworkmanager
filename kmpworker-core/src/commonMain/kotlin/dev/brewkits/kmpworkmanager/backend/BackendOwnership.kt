@@ -15,16 +15,16 @@ import kotlinx.atomicfu.atomic
  * The registry holds *identity* (reference equality), not equality: two distinct backend
  * instances that happen to implement `equals` alike are still two owners. Only the ownership
  * fact lives here — no configuration, telemetry or history state is process-wide.
+ *
+ * The owners are kept in a list that is compared by reference (`===`) instead of a hash set:
+ * a backend may implement a mutable `hashCode()`, and a hash-based lookup would then lose the
+ * owner once the backend changed its hash code — the runtime would stay registered as busy for
+ * ever. A list of the few live backends keeps the lookup independent of any hash code.
  */
 internal object BackendOwnership {
 
-    /** Identity wrapper: two tokens are equal only when they wrap the very same instance. */
-    private class Token(val owner: Any) {
-        override fun equals(other: Any?): Boolean = other is Token && other.owner === owner
-        override fun hashCode(): Int = owner.hashCode()
-    }
-
-    private val owned = atomic(emptySet<Token>())
+    /** The live owners. Compared by identity, never by `equals` or `hashCode`. */
+    private val owners = atomic(emptyList<PlatformBackend>())
 
     /**
  * Claims [backend] for a runtime that is about to start it.
@@ -32,27 +32,25 @@ internal object BackendOwnership {
      * @throws IllegalStateException when the instance is already owned by a live runtime.
      */
     fun acquire(backend: PlatformBackend) {
-        val token = Token(backend)
         while (true) {
-            val current = owned.value
-            if (current.any { it.owner === backend }) {
+            val current = owners.value
+            if (current.any { it === backend }) {
                 throw IllegalStateException(
                     "Backend instance '${backend.descriptor.id.value}' is already owned by another " +
                         "runtime. Create one backend instance per runtime; a backend cannot be " +
                         "shared between runtimes."
                 )
             }
-            if (owned.compareAndSet(current, current + token)) return
+            if (owners.compareAndSet(current, current + backend)) return
         }
     }
 
     /** Releases a claimed backend. Releasing an unclaimed instance is a no-op. */
     fun release(backend: PlatformBackend) {
-        val token = Token(backend)
         while (true) {
-            val current = owned.value
-            if (current.none { it.owner === backend }) return
-            if (owned.compareAndSet(current, current - token)) return
+            val current = owners.value
+            if (current.none { it === backend }) return
+            if (owners.compareAndSet(current, current.filterNot { it === backend })) return
         }
     }
 }

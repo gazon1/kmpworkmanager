@@ -103,7 +103,12 @@ interface TelemetryHook {
         val platform: String,
         /** true = WorkerResult.Success, false = WorkerResult.Failure. */
         val success: Boolean,
-        /** Wall-clock duration of doWork() in milliseconds. */
+        /**
+         * Duration of the doWork() call in milliseconds.
+         *
+         * The runtime measures it with a monotonic clock, so a system clock change does not
+         * distort it. Creating and closing the worker are not part of the duration.
+         */
         val durationMs: Long,
         /** WorkerResult.Failure.message, or null on success. */
         val errorMessage: String? = null
@@ -115,6 +120,11 @@ interface TelemetryHook {
         val stepIndex: Int? = null,
         val platform: String,
         val error: String,
+        /**
+         * Duration of the doWork() call in milliseconds, measured with a monotonic clock.
+         *
+         * Creating and closing the worker are not part of the duration.
+         */
         val durationMs: Long,
         /** Number of times this chain has been retried so far. */
         val retryCount: Int

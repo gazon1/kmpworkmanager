@@ -104,10 +104,27 @@ internal class AndroidServiceRegistry(
      * touches them; its runtime owns its event store, its telemetry hook and its configuration.
      * See `docs/runtime-ownership.md` for the full ownership table.
      */
+    @Suppress("TooGenericExceptionCaught") // A backend may fail to start with any exception.
     fun createEagerServices() {
         TaskEventManager.initialize(eventStore)
         KmpWorkManagerRuntime.setHistoryStore(executionHistoryStore)
-        runtime.start()
+        try {
+            runtime.start()
+        } catch (cause: Throwable) {
+            // A half-started registry must not leave its process-wide compatibility state
+            // behind: the next initialize() would install a second, stale store, and the
+            // workers would report into the wrong one.
+            TaskEventManager.releaseStore()
+            KmpWorkManagerRuntime.clearHistoryStore()
+            try {
+                // Closes the backend exactly once and releases its ownership. The startup
+                // failure stays the primary error; a failing cleanup is attached to it.
+                runBlocking { runtime.close() }
+            } catch (cleanup: Throwable) {
+                cause.addSuppressed(cleanup)
+            }
+            throw cause
+        }
     }
 }
 

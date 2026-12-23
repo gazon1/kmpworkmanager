@@ -7,6 +7,7 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -21,6 +22,7 @@ import kotlin.test.assertTrue
  * The backend close is at-most-once. A failing close is reported to every caller instead of
  * being silently swallowed, and no operation is admitted once close has started.
  */
+@OptIn(dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi::class)
 class CloseSemanticsTest {
 
     private open class TestBackend(
@@ -32,9 +34,11 @@ class CloseSemanticsTest {
         )
         var closes = 0
         var enqueues = 0
+        var starts = 0
         lateinit var context: BackendContext
 
         override fun start(context: BackendContext) {
+            starts++
             this.context = context
         }
 
@@ -176,6 +180,139 @@ class CloseSemanticsTest {
         assertTrue(suppressed is IllegalStateException && suppressed.message == closeFailure.message)
         assertEquals(1, backend.closes)
     }
+
+    @Test
+    fun aFailedStartOnTheIntegrationPathRollsBackTheBackend() = runTest {
+        val startupFailure = IllegalStateException("start failed")
+        val backend = object : TestBackend() {
+            var failNextStart = true
+
+            override fun start(context: BackendContext) {
+                super.start(context)
+                if (failNextStart) {
+                    failNextStart = false
+                    throw startupFailure
+                }
+            }
+        }
+        val runtime = prepare(backend)
+
+        assertFailsWith<IllegalStateException> { runtime.start() }
+
+        // The failed start is rolled back: the backend is closed once and the ownership is
+        // released, so the instance can be claimed by another runtime.
+        runtime.close()
+        assertEquals(1, backend.closes)
+        val second = BackendRuntime.create(backend, emptyFactory)
+        try {
+            assertEquals(2, backend.starts)
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
+    fun aFailedStartWithAFailingCleanupKeepsTheStartupFailurePrimary() = runTest {
+        val startupFailure = IllegalStateException("start failed")
+        val closeFailure = IllegalStateException("close failed")
+        val backend = object : TestBackend() {
+            override fun start(context: BackendContext) {
+                super.start(context)
+                throw startupFailure
+            }
+
+            override suspend fun close() {
+                closes++
+                throw closeFailure
+            }
+        }
+        val runtime = prepare(backend)
+
+        // The startup failure stays the primary error.
+        val thrown = assertFailsWith<IllegalStateException> { runtime.start() }
+        assertCloseFailure(startupFailure, thrown)
+
+        // The failing cleanup is reported by the close, and the ownership is kept.
+        assertCloseFailure(closeFailure, assertFailsWith<IllegalStateException> { runtime.close() })
+        assertEquals(1, backend.closes, "The backend close is at-most-once")
+        assertFailsWith<IllegalStateException> {
+            BackendRuntime.create(backend, emptyFactory)
+        }
+    }
+
+    @Test
+    fun aFailedStartDoesNotCloseTheBackendTwice() = runTest {
+        val backend = object : TestBackend() {
+            override fun start(context: BackendContext) {
+                super.start(context)
+                error("start failed")
+            }
+        }
+        val runtime = prepare(backend)
+        assertFailsWith<IllegalStateException> { runtime.start() }
+
+        runtime.close()
+        runtime.close()
+        assertEquals(1, backend.closes, "The backend close is at-most-once, also after a failed start")
+    }
+
+    @Test
+    fun aFailedStartStopsTheAdmissionOfNewWork() = runTest {
+        val backend = object : TestBackend() {
+            override fun start(context: BackendContext) {
+                super.start(context)
+                error("start failed")
+            }
+        }
+        val runtime = prepare(backend)
+        assertFailsWith<IllegalStateException> { runtime.start() }
+
+        assertEquals(
+            BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY),
+            runtime.operations.enqueue(request())
+        )
+        assertEquals(0, backend.enqueues)
+    }
+
+    @Test
+    fun aFailedStartReleasesTheOwnershipExactlyOnce() = runTest {
+        val backend = object : TestBackend() {
+            var failNextStart = true
+
+            override fun start(context: BackendContext) {
+                super.start(context)
+                if (failNextStart) {
+                    failNextStart = false
+                    error("start failed")
+                }
+            }
+        }
+        val runtime = prepare(backend)
+        assertFailsWith<IllegalStateException> { runtime.start() }
+
+        // The rollback of the failed start released the ownership.
+        runtime.close()
+        val second = BackendRuntime.create(backend, emptyFactory)
+        try {
+            // The closed runtime must not take the claim of the new owner away.
+            runtime.close()
+            assertFailsWith<IllegalStateException> {
+                BackendRuntime.create(backend, emptyFactory)
+            }
+        } finally {
+            second.close()
+        }
+    }
+
+    private fun prepare(backend: PlatformBackend): BackendRuntimeIntegration =
+        BackendRuntimeIntegration.prepare(
+            backend,
+            emptyFactory,
+            BackendConfiguration(),
+            BackendLogger { _, _, _, _ -> },
+            MutableSharedFlow(),
+            MutableSharedFlow()
+        )
 
     /**
      * Coroutine stacktrace recovery copies an exception when it crosses a suspension boundary,

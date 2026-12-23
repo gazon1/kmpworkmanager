@@ -12,9 +12,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.nanoseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -261,5 +266,197 @@ class TelemetryOwnershipTest {
         val runtime = BackendRuntime.create(backend, factory { WorkerResult.Success("done") }, telemetry = telemetry)
         val failure = assertFailsWith<IllegalStateException> { runtime.close() }
         assertEquals("close failed", failure.message)
+    }
+
+    @Test
+    fun theDurationCoversDoWorkOnlyAndNotTheWorkerCleanup() = runTest {
+        val clock = FakeClock()
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory {
+                clock.advance(500)
+                WorkerResult.Success("done")
+            },
+            telemetry = telemetry
+        )
+        try {
+            withClock(clock) {
+                backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            }
+            assertEquals(500L, telemetry.completed.single().durationMs)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun theWorkerCleanupIsNotPartOfTheDuration() = runTest {
+        val clock = FakeClock()
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory {
+                clock.advance(100)
+                WorkerResult.Success("done")
+            },
+            telemetry = telemetry
+        )
+        try {
+            withClock(clock) {
+                backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            }
+            // The worker cleanup runs after the duration was measured.
+            clock.advance(10_000)
+            assertEquals(100L, telemetry.completed.single().durationMs)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aWallClockChangeDoesNotChangeTheMeasuredDuration() = runTest {
+        val clock = FakeClock()
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory {
+                clock.advance(250)
+                WorkerResult.Success("done")
+            },
+            telemetry = telemetry
+        )
+        try {
+            clock.epochMillis = 1_000L
+            withClock(clock) {
+                backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            }
+            // The system clock jumps backwards after the run: the duration is unaffected.
+            clock.epochMillis = 0L
+            assertEquals(250L, telemetry.completed.single().durationMs)
+            assertEquals(1_000L, telemetry.started.single().startedAtMs)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aThrowingLoggerDoesNotBreakTheWorker() = runTest {
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory { WorkerResult.Success("done") },
+            telemetry = telemetry,
+            logger = BackendLogger { _, _, _, _ -> error("logger failed") }
+        )
+        try {
+            val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            assertEquals(WorkerResult.Success("done"), result)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aThrowingTelemetryHookAndLoggerDoNotBreakTheWorker() = runTest {
+        val broken = object : TelemetryHook {
+            override fun onTaskStarted(event: TelemetryHook.TaskStartedEvent) = error("hook failed")
+        }
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory { WorkerResult.Success("done") },
+            telemetry = broken,
+            logger = BackendLogger { _, _, _, _ -> error("logger failed") }
+        )
+        try {
+            val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            assertEquals(WorkerResult.Success("done"), result)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aFailingWorkerCleanupKeepsTheWorkerOutcome() = runTest {
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory { WorkerResult.Failure("boom") },
+            telemetry = telemetry
+        )
+        try {
+            val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            assertIs<WorkerResult.Failure>(result)
+            assertEquals("boom", result.message)
+            assertEquals(1, telemetry.failed.size)
+            assertEquals("boom", telemetry.failed.single().error)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aWorkerThatFailsAndAFailingCleanupIsNotReportedAsSuccess() = runTest {
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val failingCleanupFactory = object : WorkerFactory {
+            override fun createWorker(workerClassName: String): Worker = object : Worker {
+                override suspend fun doWork(input: String?, env: WorkerEnvironment) = WorkerResult.Failure("boom")
+                override fun close(): Unit = error("close failed")
+            }
+        }
+        val runtime = BackendRuntime.create(backend, failingCleanupFactory, telemetry = telemetry)
+        try {
+            val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            assertIs<WorkerResult.Failure>(result)
+            assertEquals("boom", result.message)
+            assertTrue(telemetry.completed.none { it.success }, "A failed worker is never reported as success")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /** Runs [block] with the runtime clock replaced by [clock]. */
+    private suspend fun withClock(clock: FakeClock, block: suspend () -> Unit) {
+        val originalSource = RuntimeClock.durationSource
+        val originalEpoch = RuntimeClock.epochMillisProvider
+        RuntimeClock.durationSource = clock
+        RuntimeClock.epochMillisProvider = { clock.epochMillis }
+        try {
+            block()
+        } finally {
+            RuntimeClock.durationSource = originalSource
+            RuntimeClock.epochMillisProvider = originalEpoch
+        }
+    }
+
+    /**
+     * A controlled monotonic clock: [advance] moves it forward, [epochMillis] is the wall-clock
+     * reading the runtime reports.
+     */
+    private class FakeClock : TimeSource {
+        var nanos = 0L
+            private set
+        var epochMillis = 1_700_000_000_000L
+
+        fun advance(millis: Long) {
+            nanos += millis * 1_000_000L
+        }
+
+        override fun markNow(): TimeMark = FakeTimeMark(nanos, this)
+    }
+
+    private class FakeTimeMark(private val startNanos: Long, private val clock: FakeClock) : TimeMark {
+        override fun elapsedNow(): Duration = (clock.nanos - startNanos).nanoseconds
+        override fun plus(duration: Duration): TimeMark = this
+        override fun minus(duration: Duration): TimeMark = this
+        override fun hasPassedNow(): Boolean = elapsedNow() > Duration.ZERO
+        override fun hasNotPassedNow(): Boolean = !hasPassedNow()
     }
 }

@@ -12,7 +12,7 @@ Everything a runtime creates or is given for its exclusive use:
 
 | Object | Owner | Notes |
 |---|---|---|
-| Backend instance | The runtime | Claimed when the runtime starts, released when the runtime closes. A second runtime that tries to claim a live instance is rejected with an `IllegalStateException` |
+| Backend instance | The runtime | Claimed when the runtime is prepared, released when the runtime closes successfully. A second runtime that tries to claim a live instance is rejected with an `IllegalStateException`. The claim is compared by identity, never by `equals` or `hashCode`, so a backend with a mutable hash code is still released correctly |
 | Worker factory and worker instances | The runtime | Workers are resolved per execution and closed after `doWork`, including on failure |
 | `BackendConfiguration` | The runtime | Immutable; one runtime's configuration never affects another runtime |
 | Completion and progress event streams | The runtime | `completionEvents` and `progressEvents` are instance-scoped flows |
@@ -95,6 +95,40 @@ Rules:
 - A cleanup failure never masks the original startup or operation failure.
 - A failed close keeps the backend instance owned: its state is undefined, so the instance must
   not be handed to another runtime.
+
+### 5.1 Failed startup
+
+A backend that throws in `start()` leaves a half-started runtime. Both creation paths roll
+that back the same way:
+
+1. Admission stops: the runtime accepts no further operation.
+2. The runtime-owned job is cancelled.
+3. The backend is closed exactly once. The close is asynchronous, because `PlatformBackend.close`
+   is a suspending function and the integration `start()` is not, but it is tracked: the
+   runtime close awaits the same result.
+4. The ownership is released only when that cleanup succeeded; a failed cleanup keeps the
+   instance owned.
+5. The startup failure stays the primary error. A failing cleanup is attached to it as a
+   suppressed exception.
+
+`BackendRuntime.create(...)` performs the rollback itself. The integration path
+(`BackendRuntimeIntegration.prepare(...)` followed by `start()`) leaves the rollback to the
+caller: the caller closes the runtime, which awaits the rollback and reports its failure. The
+built-in Android registry does exactly that and also removes the process-wide compatibility
+state it installed, so a failed initialization does not leave a stale store behind.
+
+The backend close is never attempted twice: a runtime that was closed after a failed start
+does not close its backend again.
+
+### 5.2 Measured durations
+
+The duration reported to the telemetry hook is the duration of the `doWork()` call alone:
+
+- Creating the worker and closing it are not part of the duration.
+- The duration is measured with a monotonic clock, so a system clock change during the run does
+  not distort it and the duration is never negative.
+- The event timestamps stay wall-clock readings in Unix epoch milliseconds; a wall-clock
+  reading and a duration are never mixed.
 
 ## 6. Legacy process-wide state
 

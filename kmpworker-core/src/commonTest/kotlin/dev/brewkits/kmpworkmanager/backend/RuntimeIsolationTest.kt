@@ -74,6 +74,20 @@ class RuntimeIsolationTest {
         override fun createWorker(workerClassName: String): Worker? = null
     }
 
+    /** A backend whose hash code changes while it is registered. */
+    private class MutableHashCodeBackend : RecordingBackend() {
+        var hashSeed = 0
+        override fun hashCode(): Int = hashSeed
+    }
+
+    /** A backend whose cleanup always fails. */
+    private class FailingCloseBackend : RecordingBackend() {
+        override suspend fun close() {
+            closes++
+            error("close failed")
+        }
+    }
+
     private fun factory(label: String, created: MutableList<String> = mutableListOf()) = object : WorkerFactory {
         override fun createWorker(workerClassName: String): Worker? {
             created += workerClassName
@@ -312,5 +326,74 @@ class RuntimeIsolationTest {
             runtimeA.close()
             runtimeB.close()
         }
+    }
+
+    @Test
+    fun aBackendWithAMutableHashCodeIsReleasedAfterTheRuntimeCloses() = runTest {
+        val backend = MutableHashCodeBackend()
+        val first = BackendRuntime.create(backend, emptyFactory)
+
+        // The backend changes its hash code while it is registered.
+        backend.hashSeed = 42
+        assertFailsWith<IllegalStateException> {
+            BackendRuntime.create(backend, emptyFactory)
+        }
+
+        first.close()
+
+        // The successful close released the ownership, even though the hash code changed.
+        val second = BackendRuntime.create(backend, emptyFactory)
+        try {
+            assertEquals(2, backend.starts)
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
+    fun twoConcurrentRuntimesCannotOwnTheSameBackend() = runTest {
+        val backend = RecordingBackend()
+        val gate = CompletableDeferred<Unit>()
+        val first = async {
+            gate.await()
+            runCatching { BackendRuntime.create(backend, emptyFactory) }
+        }
+        val second = async {
+            gate.await()
+            runCatching { BackendRuntime.create(backend, emptyFactory) }
+        }
+        gate.complete(Unit)
+        val outcomes = listOf(first.await(), second.await())
+
+        // Exactly one runtime owns the backend; the other one is rejected.
+        assertEquals(1, outcomes.count { it.isSuccess })
+        assertEquals(1, outcomes.count { it.exceptionOrNull() is IllegalStateException })
+        outcomes.filter { it.isSuccess }.forEach { (it.getOrThrow() as BackendRuntime).close() }
+    }
+
+    @Test
+    fun aFailedCloseKeepsTheBackendOwned() = runTest {
+        val backend = FailingCloseBackend()
+        val runtime = BackendRuntime.create(backend, emptyFactory)
+        assertFailsWith<IllegalStateException> { runtime.close() }
+
+        // The cleanup failed, so the backend is still owned: a second runtime is rejected.
+        assertFailsWith<IllegalStateException> {
+            BackendRuntime.create(backend, emptyFactory)
+        }
+    }
+
+    @Test
+    fun aCallerScopeCancelledBeforeTheRuntimeStillClosesCleanly() = runTest {
+        val callerJob = SupervisorJob()
+        val callerScope = CoroutineScope(callerJob + Dispatchers.Default)
+        val backend = RecordingBackend()
+        val runtime = BackendRuntime.create(backend, emptyFactory, scope = callerScope)
+
+        // The caller cancels its own scope before the runtime is closed.
+        callerJob.cancelAndJoin()
+        runtime.close()
+
+        assertEquals(1, backend.closes, "A cancelled caller scope does not skip the backend close")
     }
 }

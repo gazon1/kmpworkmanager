@@ -14,6 +14,14 @@ import kotlinx.coroutines.flow.SharedFlow
  */
 @InternalKmpWorkManagerApi
 interface BackendRuntimeIntegration : BackendRuntime {
+    /**
+     * Starts the backend.
+     *
+     * A failed start is rolled back by the runtime: it stops admitting work, cancels its own
+     * job and closes the backend exactly once. The caller must still close the runtime, which
+     * awaits that rollback, reports a failing cleanup and releases the backend ownership only
+     * when the cleanup succeeded.
+     */
     fun start()
     fun stopAccepting()
     suspend fun <T> dispatch(action: suspend () -> T): T

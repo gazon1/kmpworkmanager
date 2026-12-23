@@ -18,9 +18,11 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.background.domain.validateTaskTag
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.persistence.EventStore
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +30,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -70,6 +73,10 @@ interface BackendRuntime {
          * - [telemetry] is owned by this runtime instance. It receives the worker lifecycle
          *   events of the workers executed through the runtime's execution host and is never
          *   shared with another runtime or with process-wide state.
+         *
+         * A failed start is rolled back: the runtime stops admitting work, closes the backend
+         * exactly once and releases the ownership when that cleanup succeeded. The startup
+         * failure stays the primary error; a failing cleanup is attached to it.
          */
         @Suppress("TooGenericExceptionCaught") // Any startup failure must release partial resources.
         suspend fun create(
@@ -132,6 +139,15 @@ internal class RuntimeImpl(
     private var accepting = false
     private var closed = false
     private var closeFailure: Throwable? = null
+    // The backend is closed exactly once per runtime. The result is shared by every caller,
+    // including the rollback of a failed start.
+    private val backendCloseStarted = atomic(false)
+    private val backendCloseResult = CompletableDeferred<Throwable?>()
+    // The ownership is released exactly once per runtime, whoever releases it first.
+    private val ownershipReleased = atomic(false)
+    // The rollback of a failed start runs on a runtime-owned scope: the runtime job is already
+    // cancelled when a start fails, but the backend close must still run to completion.
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val completions = MutableSharedFlow<TaskCompletionEvent>(1, 32, BufferOverflow.DROP_OLDEST)
     private val progress = MutableSharedFlow<TaskProgressEvent>(1, 32, BufferOverflow.DROP_OLDEST)
     private val events = RuntimeEventContext(
@@ -146,15 +162,44 @@ internal class RuntimeImpl(
     override val progressEvents: SharedFlow<TaskProgressEvent> = progress.asSharedFlow()
 
     override val operations: BackendOperations = CheckedOperations()
+
+    /**
+     * Starts the backend.
+     *
+     * A failed start is rolled back: the runtime stops admitting work, cancels its own job and
+     * closes the backend exactly once. The close is asynchronous because [PlatformBackend.close]
+     * is a suspending function and this method is not, but it is tracked: [close] awaits the
+     * same result and reports its failure. The ownership of the backend is released only when
+     * that cleanup succeeded.
+     */
+    @Suppress("TooGenericExceptionCaught") // A backend may fail with any exception.
     override fun start() {
         // The execution host is ready before start registers native callbacks. A backend may
         // resume durable work during start; the application facade is exposed only afterwards.
         synchronized(lock) { accepting = true }
-        backend.start(BackendContext(
-            executionHost = BackendExecutionHost { request -> execute(request) },
-            logger = backendLogger,
-            configuration = configuration
-        ))
+        try {
+            backend.start(BackendContext(
+                executionHost = BackendExecutionHost { request -> execute(request) },
+                logger = backendLogger,
+                configuration = configuration
+            ))
+        } catch (cause: Throwable) {
+            // A half-started runtime must not admit work and must not keep the backend.
+            synchronized(lock) { accepting = false }
+            job.cancel()
+            cleanupScope.launch {
+                // The failure of the rollback is reported by close(), which awaits the same
+                // result; nothing may escape the cleanup scope.
+                runCatching {
+                    if (closeBackendOnce() == null) {
+                        // The backend is clean again: the instance may be claimed by another
+                        // runtime, even if the caller never closes this one.
+                        releaseOwnership()
+                    }
+                }
+            }
+            throw cause
+        }
         externalCompletions?.let { source ->
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 source.drop(source.replayCache.size).collect { completions.emit(it) }
@@ -200,20 +245,17 @@ internal class RuntimeImpl(
     @Suppress("TooGenericExceptionCaught") // Worker factories and execution can throw application exceptions.
     private suspend fun execute(request: BackendExecutionRequest): WorkerResult {
         val result = asyncCall(emptySet()) {
-            // The start timestamp is taken when the worker really starts, so a worker that
-            // could not be created never reports a start event.
-            var startedAtMs: Long? = null
-            val outcome = try {
-                executeWorker(request) { startedAtMs = it }
+            val execution = try {
+                executeWorker(request)
             } catch (cause: CancellationException) {
                 throw cause
             } catch (cause: Exception) {
-                WorkerResult.Failure(cause.message ?: "Worker execution failed")
+                WorkerExecution(WorkerResult.Failure(cause.message ?: "Worker execution failed"), 0L)
             }
 
             // Workers can return a result even after their coroutine has been cancelled.
             currentCoroutineContext().ensureActive()
-            val durationMs = (currentTimeMillis() - (startedAtMs ?: currentTimeMillis())).coerceAtLeast(0L)
+            val outcome = execution.outcome
             val completion = when (outcome) {
                 is WorkerResult.Success -> TaskCompletionEvent(
                     request.workerKey, true, outcome.message.orEmpty(), outcome.data
@@ -224,7 +266,7 @@ internal class RuntimeImpl(
                 is WorkerResult.Retry -> null
             }
             completion?.let { TaskEventManager.emit(it) }
-            notifyOutcome(request, outcome, durationMs)
+            notifyOutcome(request, outcome, execution.durationMs)
             BackendResult.Success(outcome)
         }
         return when (result) {
@@ -260,10 +302,22 @@ internal class RuntimeImpl(
         }
     }
 
-    /** Runs a telemetry callback, keeping a broken hook from breaking the worker. */
+    /**
+     * Runs a telemetry callback, keeping a broken hook from breaking the worker.
+     *
+     * A hook that throws and a logger that throws while reporting the broken hook are both
+     * contained: neither may fail the worker that the telemetry describes.
+     */
+    @Suppress("TooGenericExceptionCaught") // A hook may throw anything.
     private inline fun emitTelemetry(event: String, block: () -> Unit) {
-        runCatching(block).onFailure {
-            backendLogger.log(Logger.Level.WARN, "KmpWorkManager", "Telemetry $event failed", it)
+        try {
+            block()
+        } catch (cause: CancellationException) {
+            throw cause
+        } catch (cause: Throwable) {
+            runCatching {
+                backendLogger.log(Logger.Level.WARN, "KmpWorkManager", "Telemetry $event failed", cause)
+            }
         }
     }
 
@@ -324,43 +378,49 @@ internal class RuntimeImpl(
         }
     }
 
-    private suspend fun executeWorker(
-        request: BackendExecutionRequest,
-        onStart: (Long) -> Unit
-    ): WorkerResult {
+    @Suppress("TooGenericExceptionCaught") // Worker code may throw anything.
+    private suspend fun executeWorker(request: BackendExecutionRequest): WorkerExecution {
         val worker = workerFactory.createWorker(request.workerKey)
-            ?: return WorkerResult.Failure("Worker not registered: ${request.workerKey}")
+            ?: return WorkerExecution(
+                WorkerResult.Failure("Worker not registered: ${request.workerKey}"),
+                0L
+            )
         val executionJob = currentCoroutineContext()[Job]
         val cleanup: Result<Unit>
-        val execution = try {
-            runCatching {
-                // The worker exists from now on: report the start of the run.
-                val startTimestamp = currentTimeMillis()
-                onStart(startTimestamp)
-                notifyStarted(request, startTimestamp)
-                worker.doWork(request.inputJson, WorkerEnvironment(
-                    progressListener = object : ProgressListener {
-                        override fun onProgressUpdate(progress: WorkerProgress) {
-                            if (executionJob?.isActive == true) {
-                                val event = TaskProgressEvent(request.taskId, request.workerKey, progress)
-                                this@RuntimeImpl.progress.tryEmit(event)
-                                request.progressListener?.onProgressUpdate(progress)
+        var durationMs = 0L
+        val outcome: WorkerResult
+        try {
+            outcome = try {
+                // The worker exists from now on: report the start of the run. The duration is
+                // measured with a monotonic source and covers doWork() only: creating and
+                // closing the worker is not part of the worker run.
+                val startMark = RuntimeClock.markNow()
+                notifyStarted(request, RuntimeClock.epochMillis())
+                try {
+                    worker.doWork(request.inputJson, WorkerEnvironment(
+                        progressListener = object : ProgressListener {
+                            override fun onProgressUpdate(progress: WorkerProgress) {
+                                if (executionJob?.isActive == true) {
+                                    val event = TaskProgressEvent(request.taskId, request.workerKey, progress)
+                                    this@RuntimeImpl.progress.tryEmit(event)
+                                    request.progressListener?.onProgressUpdate(progress)
+                                }
                             }
-                        }
-                    },
-                    isCancelled = { executionJob?.isCancelled == true }
-                ))
+                        },
+                        isCancelled = { executionJob?.isCancelled == true }
+                    ))
+                } finally {
+                    durationMs = RuntimeClock.elapsedMillis(startMark)
+                }
+            } catch (cause: CancellationException) {
+                throw cause
+            } catch (cause: Throwable) {
+                WorkerResult.Failure(cause.message ?: "Worker execution failed")
             }
         } finally {
             cleanup = runCatching { worker.close() }
         }
 
-        // Preserve the original execution exception, including coroutine cancellation.
-        execution.exceptionOrNull()?.let { cause ->
-            cleanup.exceptionOrNull()?.takeIf { it !== cause }?.let { cause.addSuppressed(it) }
-            throw cause
-        }
-        val outcome = execution.getOrThrow()
         cleanup.exceptionOrNull()?.let { cause ->
             if (cause is CancellationException || cause !is Exception || outcome is WorkerResult.Success) {
                 throw cause
@@ -372,7 +432,7 @@ internal class RuntimeImpl(
                 )
             }
         }
-        return outcome
+        return WorkerExecution(outcome, durationMs)
     }
 
     override suspend fun syncEvents(eventStore: EventStore): Int = asyncCall(emptySet()) {
@@ -409,20 +469,54 @@ internal class RuntimeImpl(
             } catch (cause: Throwable) {
                 failure = cause
             }
-            try {
-                backend.close()
-            } catch (cause: Throwable) {
-                if (failure == null) failure = cause else failure.addSuppressed(cause)
+            val backendFailure = closeBackendOnce()
+            if (backendFailure != null) {
+                if (failure == null) failure = backendFailure else failure.addSuppressed(backendFailure)
             }
             closed = true
+            cleanupScope.cancel()
             val error = failure
             if (error == null) {
-                BackendOwnership.release(backend)
+                releaseOwnership()
             } else {
                 closeFailure = error
                 throw error
             }
         }
+    }
+
+    /**
+     * Releases the ownership of the backend instance, at most once per runtime.
+     *
+     * The flag matters: a rollback of a failed start and a later close of the same runtime
+     * both release, and a second release would take the claim away from the runtime that
+     * claimed the instance in the meantime.
+     */
+    private fun releaseOwnership() {
+        if (ownershipReleased.compareAndSet(false, true)) {
+            BackendOwnership.release(backend)
+        }
+    }
+
+    /**
+     * Closes the backend exactly once and returns its failure, if any.
+     *
+     * The first caller performs the close; every later caller — including the rollback of a
+     * failed start and a concurrent close — awaits the very same result. A failing close is
+     * never retried: the SPI does not require a backend to be re-entrant.
+     */
+    @Suppress("TooGenericExceptionCaught") // A backend cleanup may fail with any exception.
+    private suspend fun closeBackendOnce(): Throwable? {
+        if (backendCloseStarted.compareAndSet(false, true)) {
+            val failure = try {
+                backend.close()
+                null
+            } catch (cause: Throwable) {
+                cause
+            }
+            backendCloseResult.complete(failure)
+        }
+        return backendCloseResult.await()
     }
 
     override fun stopAccepting() {
@@ -498,6 +592,13 @@ internal class RuntimeImpl(
         syncCall(emptySet()) { BackendResult.Success(action()) }.valueOrThrow()
 
 }
+
+/**
+ * The result of one worker run.
+ *
+ * The duration is the measured duration of the doWork() call alone, in milliseconds.
+ */
+internal class WorkerExecution(val outcome: WorkerResult, val durationMs: Long)
 
 @Suppress("TooGenericExceptionCaught") // Convert exceptions from arbitrary backend implementations.
 @InternalKmpWorkManagerApi
