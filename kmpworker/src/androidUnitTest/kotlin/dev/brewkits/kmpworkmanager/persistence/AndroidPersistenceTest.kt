@@ -11,10 +11,10 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
-import org.junit.Assume.assumeFalse
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
@@ -246,32 +246,42 @@ class AndroidPersistenceTest {
 
     @Test
     fun failedAtomicRewriteLeavesOriginalFileAndRetryRecovers() = runTest {
-        assumeFalse(
-            "Root bypasses directory write-permission failure injection",
-            "root" == System.getProperty("user.name")
-        )
-
         val eventId = eventStore.saveEvent(TaskCompletionEvent("AtomicRecovery", true, "original"))
         val eventsDir = File(testFilesDir, "events")
         val eventsFile = File(eventsDir, "events.jsonl")
-        val tempFile = File(eventsDir, "events.jsonl.tmp")
+        val tempPath = File(eventsDir, "events.jsonl.tmp")
         val originalContent = eventsFile.readText()
 
-        eventsDir.setWritable(false, false)
-        try {
-            eventStore.markEventConsumed(eventId)
+        // Deterministic failure injection: the temporary path of the atomic rewrite is
+        // occupied by a directory, so opening it as a file fails for every user - root
+        // included - without relying on file permissions.
+        assertTrue(tempPath.mkdirs())
+        File(tempPath, "blocker").writeText("blocks the atomic rewrite")
 
-            assertEquals(originalContent, eventsFile.readText())
-            assertFalse(tempFile.exists())
-            assertEquals(1, eventStore.getEventCount())
-            assertEquals(1, eventStore.getUnconsumedEvents().size)
-        } finally {
-            eventsDir.setWritable(true, true)
+        // The rewrite reports the error instead of silently corrupting the store.
+        val fileAccess = AndroidEventStoreFileAccess(context)
+        assertFailsWith<IOException> {
+            fileAccess.replaceAtomically(listOf("replacement"))
         }
+        assertEquals(originalContent, eventsFile.readText())
 
+        // The store contains the failure: the event stays unconsumed, the file is intact
+        // and no partial event data leaked into the temporary artifact.
         eventStore.markEventConsumed(eventId)
 
-        assertFalse(tempFile.exists())
+        assertEquals(originalContent, eventsFile.readText())
+        assertEquals(1, eventStore.getEventCount())
+        assertEquals(1, eventStore.getUnconsumedEvents().size)
+        val tempArtifacts = tempPath.walkTopDown()
+            .filter { it.isFile }
+            .joinToString("\n") { it.readText() }
+        assertFalse(tempArtifacts.contains("AtomicRecovery"))
+
+        // Remove the obstacle and retry - the rewrite now succeeds.
+        tempPath.deleteRecursively()
+        eventStore.markEventConsumed(eventId)
+
+        assertFalse(tempPath.exists())
         assertTrue(eventsFile.readText().contains("AtomicRecovery"))
         assertEquals(1, eventStore.getEventCount())
         assertEquals(0, eventStore.getUnconsumedEvents().size)
@@ -319,7 +329,9 @@ class AndroidPersistenceTest {
 
 /**
  * Rendezvous barrier: every party parks until the last one has arrived, so the
- * operations under test really overlap instead of running one after another.
+ * operations under test start at the same moment instead of running one after
+ * another. It synchronizes the start only - it does not fix where inside the
+ * critical section a coroutine ends up.
  * No timers, no polling - just a counter and a one-shot gate.
  */
 private class Barrier(private val parties: Int) {
