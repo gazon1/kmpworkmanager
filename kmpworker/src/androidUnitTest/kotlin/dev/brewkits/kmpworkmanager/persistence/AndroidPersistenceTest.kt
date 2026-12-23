@@ -2,16 +2,20 @@ package dev.brewkits.kmpworkmanager.persistence
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.decodeFromString
 import org.junit.Assume.assumeFalse
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
 @RunWith(RobolectricTestRunner::class)
@@ -21,6 +25,8 @@ class AndroidPersistenceTest {
     private lateinit var eventStore: AndroidEventStore
     private lateinit var historyStore: AndroidExecutionHistoryStore
     private lateinit var testFilesDir: File
+
+    private val json = KmpWorkManagerRuntime.json
 
     @BeforeTest
     fun setup() {
@@ -98,6 +104,83 @@ class AndroidPersistenceTest {
 
         assertEquals(20, eventStore.getEventCount())
         assertEquals(20, eventStore.getUnconsumedEvents().size)
+    }
+
+    @Test
+    fun concurrentSaves_fromTwoInstances_areAllPersisted() = runTest {
+        val storeA = AndroidEventStore(context)
+        val storeB = AndroidEventStore(context)
+        val total = 12
+        val barrier = Barrier(total)
+
+        val jobs = (1..total).map { index ->
+            launch {
+                barrier.await()
+                val store = if (index % 2 == 0) storeA else storeB
+                store.saveEvent(TaskCompletionEvent("Concurrent$index", true, "msg"))
+            }
+        }
+        jobs.joinAll()
+
+        assertEquals(total, storeA.getEventCount())
+        assertEquals(total, storeB.getEventCount())
+        assertEquals(total, storeA.getUnconsumedEvents().size)
+        assertEquals(total, storeB.getUnconsumedEvents().size)
+    }
+
+    @Test
+    fun concurrentMarkConsumed_acrossInstances_doesNotLoseUpdates() = runTest {
+        val storeA = AndroidEventStore(context)
+        val storeB = AndroidEventStore(context)
+        val seeded = 40
+        val ids = (1..seeded).map { storeA.saveEvent(TaskCompletionEvent("Seeded$it", true, "")) }
+        val barrier = Barrier(seeded)
+
+        val jobs = ids.mapIndexed { index, id ->
+            launch {
+                barrier.await()
+                val store = if (index % 2 == 0) storeA else storeB
+                store.markEventConsumed(id)
+            }
+        }
+        jobs.joinAll()
+
+        assertEquals(seeded, storeA.getEventCount())
+        assertEquals(0, storeA.getUnconsumedEvents().size)
+        assertEquals(0, storeB.getUnconsumedEvents().size)
+    }
+
+    @Test
+    fun concurrentSavesAndMarks_acrossInstances_leaveNoTempFileAndValidContent() = runTest {
+        val storeA = AndroidEventStore(context)
+        val storeB = AndroidEventStore(context)
+        val perStore = 5
+        val barrier = Barrier(2)
+
+        val jobA = launch {
+            barrier.await()
+            val ids = (1..perStore).map { storeA.saveEvent(TaskCompletionEvent("A$it", true, "")) }
+            ids.forEach { storeA.markEventConsumed(it) }
+        }
+        val jobB = launch {
+            barrier.await()
+            val ids = (1..perStore).map { storeB.saveEvent(TaskCompletionEvent("B$it", true, "")) }
+            ids.forEach { storeB.markEventConsumed(it) }
+        }
+        jobA.join()
+        jobB.join()
+
+        val eventsDir = File(testFilesDir, "events")
+        assertFalse(File(eventsDir, "events.jsonl.tmp").exists())
+
+        val lines = File(eventsDir, "events.jsonl").readLines().filter { it.isNotBlank() }
+        assertEquals(2 * perStore, lines.size)
+        lines.forEach { line ->
+            assertTrue(json.decodeFromString<StoredEvent>(line).consumed)
+        }
+
+        assertEquals(2 * perStore, storeA.getEventCount())
+        assertEquals(0, storeA.getUnconsumedEvents().size)
     }
 
     @Test
@@ -203,5 +286,23 @@ class AndroidPersistenceTest {
         assertEquals(1, historyStore.getRecords(10).size)
         historyStore.clear()
         assertEquals(0, historyStore.getRecords(10).size)
+    }
+}
+
+/**
+ * Rendezvous barrier: every party parks until the last one has arrived, so the
+ * operations under test really overlap instead of running one after another.
+ * No timers, no polling - just a counter and a one-shot gate.
+ */
+private class Barrier(private val parties: Int) {
+
+    private val arrived = AtomicInteger(0)
+    private val gate = CompletableDeferred<Unit>()
+
+    suspend fun await() {
+        if (arrived.incrementAndGet() >= parties) {
+            gate.complete(Unit)
+        }
+        gate.await()
     }
 }

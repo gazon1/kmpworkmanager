@@ -4,6 +4,7 @@ import android.content.Context
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -20,12 +21,33 @@ class AndroidEventStore(
 ) : EventStore by FileEventStore(
     fileAccess = AndroidEventStoreFileAccess(context),
     config = config,
-    idGenerator = { UUID.randomUUID().toString() }
+    idGenerator = { UUID.randomUUID().toString() },
+    mutex = AndroidEventStoreFileAccess.storeMutex
 )
 
 internal class AndroidEventStoreFileAccess(
     context: Context
 ) : EventStoreFileAccess {
+
+    internal companion object {
+
+        /**
+         * Process-wide lock for the shared events file.
+         *
+         * Every AndroidEventStore of a process writes to the same file
+         * ({filesDir}/dev.brewkits.kmpworkmanager/events/events.jsonl), so the lock must not
+         * be per instance: two instances would otherwise touch the same file concurrently,
+         * append into the same temporary file and rename over each other, losing events.
+         */
+        val fileLock = Any()
+
+        /**
+         * Process-wide mutex serializing whole store operations (read - decide - write)
+         * across AndroidEventStore instances, so that a store which rewrites the file is
+         * never based on a snapshot another instance has already changed.
+         */
+        val storeMutex = Mutex()
+    }
 
     private val appContext: Context = context.applicationContext ?: context
 
@@ -46,8 +68,6 @@ internal class AndroidEventStoreFileAccess(
             }
         }
     }
-
-    private val fileLock = Any()
 
     override suspend fun sizeBytes(): Long = withContext(Dispatchers.IO) {
         synchronized(fileLock) {

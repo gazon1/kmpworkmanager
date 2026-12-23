@@ -166,10 +166,19 @@ internal class FileEventStore(
     private val config: EventStoreConfig = EventStoreConfig(),
     private val idGenerator: () -> String,
     private val now: () -> Long = { currentTimeMillis() },
-    private val json: Json = KmpWorkManagerRuntime.json
+    private val json: Json = KmpWorkManagerRuntime.json,
+    /**
+     * Guards the read-modify-write sequences of this store (read the file, decide,
+     * write the file back) and protects [lastCleanupTimeMs].
+     *
+     * A platform whose storage file is shared by several store instances passes a
+     * process-wide mutex here: with a per-instance mutex two instances would read the
+     * same file, decide based on that stale snapshot and write it back, losing each
+     * other's updates.
+     */
+    private val mutex: Mutex = Mutex()
 ) : EventStore {
 
-    private val mutex = Mutex()
     private var lastCleanupTimeMs: Long = 0L
 
     private data class StoredRecord(val raw: String, val event: StoredEvent?)
