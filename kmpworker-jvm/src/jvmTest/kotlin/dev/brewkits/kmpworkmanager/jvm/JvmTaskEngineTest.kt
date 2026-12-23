@@ -2,6 +2,7 @@ package dev.brewkits.kmpworkmanager.jvm
 
 import dev.brewkits.kmpworkmanager.backend.BackendLogger
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
@@ -70,6 +71,20 @@ class JvmTaskEngineTest {
         override fun getZone(): ZoneId = ZoneOffset.UTC
         override fun withZone(zone: ZoneId): Clock = this
         override fun instant(): Instant = Instant.ofEpochMilli(baseEpochMs + currentTimeMs())
+    }
+
+    /**
+     * A clock that can jump forward, the way a machine does when it is suspended.
+     *
+     * The jump is what separates "the loop woke up" from "the loop replayed what it missed".
+     */
+    private class JumpingClock(private val baseEpochMs: Long, private val currentTimeMs: () -> Long) : Clock() {
+        @Volatile
+        var jumpMs: Long = 0
+
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+        override fun withZone(zone: ZoneId): Clock = this
+        override fun instant(): Instant = Instant.ofEpochMilli(baseEpochMs + currentTimeMs() + jumpMs)
     }
 
     private fun engineFor(
@@ -284,6 +299,58 @@ class JvmTaskEngineTest {
         advanceTimeBy(5.hours)
 
         assertEquals(1, runner.runs, "the daily loop fired again inside the same day")
+    }
+
+    @Test
+    fun `a machine that slept for days does not wake up with a burst of catch-up runs`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        // Five minutes before the boundary, 2026-10-06T02:55Z.
+        val clock = JumpingClock(1_791_255_300_000L) { testScheduler.currentTime }
+        val engine = engineFor(scope = this, runner = runner, clock = clock)
+
+        engine.schedule(plan(schedule = JvmSchedule.Calendar(JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0))))
+        advanceTimeBy(10.minutes)
+        assertEquals(1, runner.runs, "the daily task did not fire on its boundary")
+
+        // The machine slept for three days. The loop must not replay the three boundaries it
+        // slept through - it wakes up on the next one.
+        clock.jumpMs = 3L * 24 * 3_600_000
+        advanceTimeBy(12.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the loop replayed the days it slept through")
+
+        // And it keeps its cadence afterwards: one run per boundary, no more.
+        advanceTimeBy(24.hours)
+        runCurrent()
+        assertEquals(2, runner.runs, "the loop did not keep its one-run-per-boundary cadence")
+    }
+
+    @Test
+    fun `a successful task records its one completed step and no failing step`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        advanceTimeBy(1.minutes)
+
+        val record = engine.history(10).single()
+        assertEquals(ExecutionStatus.SUCCESS, record.status)
+        assertEquals(1, record.completedSteps, "the successful task did not record its completed step")
+        assertEquals(null, record.failedStep, "a successful task recorded a failing step")
+    }
+
+    @Test
+    fun `a failed task records no completed step and the failing first step`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Failure("nope") }
+        val engine = engineFor(this, runner)
+
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        advanceTimeBy(1.minutes)
+
+        val record = engine.history(10).single()
+        assertEquals(ExecutionStatus.FAILURE, record.status)
+        assertEquals(0, record.completedSteps, "a failed task recorded a completed step")
+        assertEquals(0, record.failedStep, "a failed task recorded no failing step")
     }
 
     @Test

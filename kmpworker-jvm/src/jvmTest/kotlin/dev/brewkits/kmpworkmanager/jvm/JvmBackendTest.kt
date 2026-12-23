@@ -4,6 +4,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendCapability
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
+import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
@@ -322,6 +323,65 @@ class JvmBackendTest {
         assertEquals(beforeClose, worker.runs.get(), "the loop kept running after close()")
         assertTrue(callerScope.isActive, "closing the backend cancelled the caller's scope")
         assertTrue(callerJob.isActive, "closing the backend cancelled the caller's job")
+    }
+
+    @Test
+    fun `cancelling the caller's scope stops the backend's loops`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val callerJob = Job()
+        val callerScope = CoroutineScope(callerJob + StandardTestDispatcher(testScheduler))
+        val runtime = BackendRuntime.create(JvmBackend(scope = callerScope), factoryOf(worker))
+        runtime.operations.enqueue(
+            BackendTaskRequest("periodic", TaskTrigger.Periodic(intervalMs = 3_600_000), "Echo")
+        )
+        advanceTimeBy(90.minutes)
+        runCurrent()
+        val beforeCancel = worker.runs.get()
+
+        // The backend's job is a child of the caller's job: the caller can take the loops
+        // down, and the backend does not have to be closed for it.
+        callerJob.cancel()
+        advanceTimeBy(5.hours)
+        runCurrent()
+
+        assertEquals(beforeCancel, worker.runs.get(), "the loop kept running after the caller's scope was cancelled")
+        runtime.close()
+    }
+
+    @Test
+    fun `a cancelled task is not run again by a run-now`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(BackendTaskRequest("echo", TaskTrigger.OneTime(), "Echo"))
+            )
+            assertEquals(BackendResult.Success(Unit), runtime.operations.cancel("echo"))
+
+            val result = backend.runNow("echo")
+            assertIs<BackendResult.Rejected>(result)
+            assertEquals(RejectionReason.INVALID_REQUEST, result.reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a closed backend refuses new work and can be closed again`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        runtime.close()
+        // Closing twice must not throw: a consumer closes what it opened, and a failure path
+        // may close it again.
+        runtime.close()
+
+        assertEquals(
+            BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY),
+            runtime.operations.enqueue(BackendTaskRequest("echo", TaskTrigger.OneTime(), "Echo"))
+        )
+        assertEquals(0, worker.runs.get(), "a closed backend ran a worker")
     }
 
     @Test
