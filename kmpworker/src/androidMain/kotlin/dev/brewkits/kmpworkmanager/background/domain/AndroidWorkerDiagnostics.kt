@@ -158,7 +158,7 @@ class AndroidWorkerDiagnostics(
 
     /**
      * Check if device is in Battery Saver (Low Power) mode.
-     * Battery Saver restricts background activity, equivalent to iOS Low Power Mode.
+     * Battery Saver restricts background activity.
      * Available API 21+; minSdk is 24 so no version guard needed.
      */
     private fun isPowerSaveMode(): Boolean {

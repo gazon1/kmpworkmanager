@@ -41,7 +41,6 @@ enum class TaskPriority(internal val weight: Int) {
     /**
      * Mission-critical work (payments, security tokens, compliance uploads).
      * Android: mapped to expedited work.
-     * iOS: placed at head of execution queue, executed in the very first available BGTask window.
      * Use sparingly — overuse degrades the app's background execution budget.
      */
     CRITICAL(weight = 3)
@@ -52,8 +51,6 @@ enum class TaskPriority(internal val weight: Int) {
 - `CRITICAL` / `HIGH` → `setExpedited()` (bypasses Doze)
 - `NORMAL` → standard OneTime / Periodic work
 - `LOW` → standard work, deferred when battery/network is constrained
-
-**iOS mapping:** The in-memory queue is sorted by priority before each BGTask execution window. Higher-priority chains are dequeued first.
 
 **Usage:**
 
@@ -154,7 +151,7 @@ enum class ExecutionStatus {
 - `FAILURE` — a step failed; chain is re-queued for retry.
 - `ABANDONED` — max retries exhausted or non-idempotent tasks after corrupt-progress self-heal.
 - `SKIPPED` — chain discarded before execution (REPLACE policy or deadline exceeded).
-- `TIMEOUT` — chain timed out within its BGTask window; re-queued for continuation.
+- `TIMEOUT` — chain timed out within its execution window; re-queued for continuation.
 
 ---
 
@@ -174,7 +171,7 @@ interface ExecutionHistoryStore {
 }
 ```
 
-Platform implementations: iOS uses a JSONL file in Application Support; Android uses a JSONL file in `filesDir`.
+Platform implementation: Android uses a JSONL file in `filesDir`.
 
 ---
 
@@ -204,8 +201,8 @@ data class SystemHealthReport(
     val networkAvailable: Boolean,
     val storageAvailable: Long,
     val isStorageLow: Boolean,
-    val isLowPowerMode: Boolean,  // iOS only; always false on Android
-    val deviceInDozeMode: Boolean // Android only; always false on iOS
+    val isLowPowerMode: Boolean,  // always false on Android
+    val deviceInDozeMode: Boolean // Android only
 )
 
 data class TaskStatusDetail(
@@ -225,7 +222,7 @@ val diagnostics = WorkerDiagnostics.getInstance()
 val health = diagnostics.getSystemHealth()
 
 if (health.isLowPowerMode) {
-    println("BGTasks may be throttled — device in low power mode")
+    println("Device is in low power mode")
 }
 if (health.isStorageLow) {
     println("Storage critical — tasks may fail")
@@ -523,7 +520,7 @@ data class OneTime(
 
 - `initialDelayMs: Long` - Delay before execution in milliseconds (default: 0)
 
-**Supported Platforms:** Android, iOS
+**Supported Platforms:** Android
 
 **Example:**
 
@@ -553,13 +550,11 @@ data class Periodic(
 - `initialDelayMs: Long` - Delay before the very first execution (default: 0)
 - `runImmediately: Boolean` - Whether to run immediately on first schedule (default: `true`). When `false` and `initialDelayMs == 0`, the first run is deferred by one full `intervalMs`. Setting `runImmediately = false` with `initialDelayMs > 0` throws `IllegalArgumentException` — they are mutually exclusive.
 
-**Supported Platforms:** Android, iOS
+**Supported Platforms:** Android
 
 **Important Notes:**
 
 - Android: Minimum interval is 15 minutes (enforced by WorkManager)
-- iOS: Task automatically re-schedules after completion with drift correction
-- iOS: Actual execution time determined by BGTaskScheduler (opportunistic)
 
 **Example:**
 
@@ -599,12 +594,11 @@ data class Exact(
 
 - `atEpochMillis: Long` - Exact timestamp in epoch milliseconds
 
-**Supported Platforms:** Android, iOS
+**Supported Platforms:** Android
 
 **Implementation:**
 
 - Android: Uses `AlarmManager.setExactAndAllowWhileIdle()`
-- iOS: Uses `UNUserNotificationCenter` local notifications
 
 **Example:**
 
@@ -632,9 +626,9 @@ data class Windowed(
 **Parameters:**
 
 - `earliest: Long` - Window start time in epoch milliseconds
-- `latest: Long` - Window end time in epoch milliseconds. On iOS only `earliest` is enforced via `earliestBeginDate` — the OS decides when to run opportunistically within its background budget.
+- `latest: Long` - Window end time in epoch milliseconds. Enforced as a deadline: a task whose window has already closed is skipped instead of run late.
 
-**Supported Platforms:** Android ✅ iOS ⚠️ (start time is best-effort; `latest` enforced as a deadline — a task past its window is skipped, not run late)
+**Supported Platforms:** Android ✅ (the window end is enforced as a deadline — a task past its window is skipped, not run late)
 
 **Example:**
 
@@ -664,7 +658,7 @@ data class ContentUri(
 - `uriString: String` - Content URI to observe (e.g., "content://media/external/images/media")
 - `triggerForDescendants: Boolean` - Whether to trigger for descendant URIs (default: true)
 
-**Supported Platforms:** Android only (iOS returns `REJECTED_OS_POLICY`)
+**Supported Platforms:** Android only
 
 **Example:**
 
@@ -711,7 +705,6 @@ data class Constraints(
     val backoffDelayMs: Long = 30_000,
     val maxRetries: Int = -1, // N → N+1 total runs; -1 = platform default. One-time & chains only.
     val systemConstraints: Set<SystemConstraint> = emptySet(),
-    val exactAlarmIOSBehavior: ExactAlarmIOSBehavior = ExactAlarmIOSBehavior.SHOW_NOTIFICATION,
     val extras: Map<String, String> = emptyMap()
 )
 ```
@@ -732,7 +725,7 @@ requiresNetwork: Boolean = false
 
 Whether the task requires network connectivity.
 
-**Platforms:** Android, iOS
+**Platforms:** Android
 
 ---
 
@@ -743,9 +736,7 @@ requiresUnmeteredNetwork: Boolean = false
 Requires Wi-Fi (unmetered) rather than any network. There is no separate `NetworkType` enum —
 this boolean is the only network-type axis in `Constraints`.
 
-**Platforms:** ✅ Android, ✅ iOS — enforced for standalone tasks and chain steps alike
-(iOS: `StandaloneConstraintGuard`/`ChainExecutor`, checked at dispatch time since
-`BGTaskScheduler` has no native Wi-Fi-only flag).
+**Platforms:** ✅ Android
 
 ---
 
@@ -757,11 +748,7 @@ requiresCharging: Boolean = false
 
 Whether the device must be charging.
 
-**Platforms:** ✅ Android, ⚠️ iOS — honored unconditionally (OS-level flag) for a task with a
-static Info.plist identifier, and for the dynamic queue when **every** currently-pending
-dynamic task requires charging. For a queue mixing charging and non-charging tasks, enforced
-only if the host app has separately opted in to `UIDevice.batteryMonitoringEnabled` — the
-library never toggles that flag itself. See `docs/ROADMAP.md` for the tracked gap.
+**Platforms:** ✅ Android
 
 ---
 
@@ -774,16 +761,14 @@ boolean fields with an explicit set:
 
 ```kotlin
 enum class SystemConstraint {
-    REQUIRE_BATTERY_NOT_LOW,  // ✅ Android, ✅ iOS (via Low Power Mode / NSProcessInfo)
-    ALLOW_LOW_BATTERY,        // ✅ Android, ✅ iOS — overrides REQUIRE_BATTERY_NOT_LOW for that task
-    ALLOW_LOW_STORAGE,        // ✅ Android, ❌ iOS — no storage-pressure API on iOS
-    DEVICE_IDLE               // ✅ Android, ❌ iOS — no Doze-equivalent on iOS
+    REQUIRE_BATTERY_NOT_LOW,  // ✅ Android
+    ALLOW_LOW_BATTERY,        // ✅ Android — overrides REQUIRE_BATTERY_NOT_LOW for that task
+    ALLOW_LOW_STORAGE,        // ✅ Android
+    DEVICE_IDLE               // ✅ Android
 }
 ```
 
-`ALLOW_LOW_STORAGE`/`DEVICE_IDLE` are iOS-`❌` because there is genuinely no OS primitive to
-implement them against, not because they're merely unwired — see `docs/constraints-triggers.md`
-for the full platform matrix.
+The full platform matrix is in `docs/constraints-triggers.md`.
 
 ---
 
@@ -793,7 +778,7 @@ allowWhileIdle: Boolean = false
 
 Whether the task can run while the device is in Doze mode.
 
-**Platforms:** Android only — no Doze-equivalent on iOS to bypass.
+**Platforms:** Android only.
 
 ---
 
@@ -806,9 +791,8 @@ isHeavyTask: Boolean = false
 Whether this is a long-running task (>10 minutes).
 
 - Android: Uses `KmpHeavyWorker` with foreground service
-- iOS: Uses `BGProcessingTask` instead of `BGAppRefreshTask`
 
-**Platforms:** Android, iOS
+**Platforms:** Android
 
 ---
 
@@ -820,8 +804,7 @@ enum class TaskPriority { CRITICAL, HIGH, NORMAL, LOW }
 ```
 
 `CRITICAL`/`HIGH` are expedited via `setExpedited()` (subject to delay/heavy/charging/unmetered
-checks); `NORMAL`/`LOW` (the default) are not. iOS has no expedited-queue primitive; priority
-only affects iOS dynamic-queue sort order. **Platforms:** Android (expediting), iOS (sort order
+checks); `NORMAL`/`LOW` (the default) are not. **Platforms:** Android (expediting)
 only).
 
 ---
@@ -837,9 +820,9 @@ Retry strategy when a task fails. Options:
 - `BackoffPolicy.EXPONENTIAL` - Exponential backoff (10s, 20s, 40s, 80s, ...)
 - `BackoffPolicy.LINEAR` - Linear backoff (10s, 20s, 30s, 40s, ...)
 
-**Platforms:** ✅ Android, ✅ iOS — iOS honors this for standalone-task retry timing when
-explicitly set (the 30s/EXPONENTIAL default preserves the pre-3.4.0 "retry on next
-opportunistic wake" behavior for callers who never touch these fields).
+**Platforms:** ✅ Android — honored for standalone-task retry timing when explicitly set
+(the 30s/EXPONENTIAL default preserves the pre-3.4.0 behavior for callers who never touch
+these fields).
 
 ---
 
@@ -850,7 +833,7 @@ backoffDelayMs: Long = 30_000
 Initial backoff delay in milliseconds (default: 30 seconds — note this differs from the
 `10_000` shown in some older examples in this doc).
 
-**Platforms:** Android, iOS
+**Platforms:** Android
 
 ---
 
@@ -861,10 +844,9 @@ maxRetries: Int = -1
 Hard ceiling on retry attempts. `maxRetries = N` allows at most **N + 1** total runs
 (1 initial + N retries). Caps both `Failure(shouldRetry = true)` and a `Retry` with no explicit
 `attemptCap` (a per-result `attemptCap` takes precedence). **One-time and chained tasks only** —
-periodic tasks ignore it. Default `-1` = platform default (Android uncapped; iOS 5 attempts for
-single tasks, 3 whole-chain retries).
+periodic tasks ignore it. Default `-1` = platform default (Android uncapped).
 
-**Platforms:** Android, iOS
+**Platforms:** Android
 
 ---
 
@@ -875,21 +857,6 @@ single tasks, 3 whole-chain retries).
 further down for the full enum and platform support (`KEEP`/`REPLACE`/`UPDATE` — no `APPEND`).
 
 ---
-
-### iOS Quality of Service
-
-```kotlin
-qos: Qos = Qos.Background
-```
-
-iOS priority hint for task execution:
-
-```kotlin
-enum class Qos { Utility, Background, UserInitiated, UserInteractive }
-```
-
-**Platforms:** iOS only — Android has no equivalent per-task QoS knob (`isHeavyTask`/priority
-cover the closest analogues there).
 
 ---
 
@@ -1073,7 +1040,7 @@ data class TaskCompletionEvent(
 **Emitting events from workers:**
 
 ```kotlin
-class SyncWorker : IosWorker {
+class SyncWorker : Worker {
     override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
         return try {
             syncDataFromServer()
@@ -1136,7 +1103,7 @@ Result of a task scheduling operation.
 ```kotlin
 enum class ScheduleResult {
     ACCEPTED,             // Task scheduled successfully
-    REJECTED_OS_POLICY,   // OS rejected the task (e.g. Info.plist ID missing, Low Power Mode, BGTaskScheduler error)
+    REJECTED_OS_POLICY,   // the OS rejected the task (e.g. an alarm the app may not schedule)
     DEADLINE_ALREADY_PASSED, // Exact/Windowed trigger target time is in the past
     THROTTLED             // OS throttled the request (too many pending tasks)
 }
@@ -1171,7 +1138,7 @@ enum class ExistingPolicy {
 }
 ```
 
-**Platforms:** ✅ Android, ✅ iOS — full parity, all three values.
+**Platforms:** ✅ Android — full parity, all three values.
 
 `APPEND`/`APPEND_OR_REPLACE` do **not** exist on this enum. Appending steps to an
 already-queued-or-running chain is a real, tracked, unimplemented gap — see
@@ -1188,15 +1155,6 @@ one. Network requirements are two independent booleans on `Constraints`:
 above.
 
 ---
-
-### Qos (iOS)
-
-Priority hint for iOS tasks — the real type is `Qos`, not `QualityOfService`, and it is
-currently a no-op on both platforms (see [Constraints](#constraints) above for detail).
-
-```kotlin
-enum class Qos { Utility, Background, UserInitiated, UserInteractive }
-```
 
 ---
 
@@ -1257,74 +1215,6 @@ class KmpHeavyWorker(
 ```
 
 ---
-
-### iOS
-
-#### IosBackgroundTaskHandler
-
-Kotlin-native API for handling the iOS background task lifecycle. Replaces the need for manual Swift boilerplate in `AppDelegate`.
-
-```kotlin
-object IosBackgroundTaskHandler {
-    fun handleSingleTask(
-        task: BGTask,
-        scheduler: BackgroundTaskScheduler,
-        executor: SingleTaskExecutor
-    )
-
-    fun handleChainExecutorTask(
-        task: BGTask,
-        chainExecutor: ChainExecutor
-    )
-}
-```
-
-**Swift Usage:**
-
-```swift
-BGTaskScheduler.shared.register(forTaskWithIdentifier: "my-task", using: nil) { task in
-    IosBackgroundTaskHandler.shared.handleSingleTask(
-        task: task,
-        scheduler: SetupKt.kmpScheduler(),
-        executor: SetupKt.kmpExecutor()
-    )
-}
-```
-
----
-
-#### IosWorker
-
-Interface for iOS background workers.
-
-```kotlin
-interface IosWorker : dev.brewkits.kmpworkmanager.background.domain.Worker {
-    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult
-}
-```
-
-**Implementation:**
-
-```kotlin
-class SyncWorker : IosWorker {
-    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
-        // Your implementation (must complete within 25 seconds for light tasks)
-        return WorkerResult.Success(message = "Sync complete")
-    }
-}
-```
-
----
-
-#### IosWorkerFactory
-
-Factory for creating worker instances.
-
-```kotlin
-interface IosWorkerFactory : dev.brewkits.kmpworkmanager.background.domain.WorkerFactory {
-    override fun createWorker(workerClassName: String): IosWorker?
-}
-```
 
 ---
 

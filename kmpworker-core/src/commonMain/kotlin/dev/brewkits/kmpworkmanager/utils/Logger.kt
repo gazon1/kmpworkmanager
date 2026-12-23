@@ -26,8 +26,7 @@ import kotlinx.atomicfu.atomic
  * artifact and must not bind to a platform logging API itself, so every record is published to
  * the [PlatformLogSink] supplied by the host artifact (the Android facade registers one, found
  * through `java.util.ServiceLoader`). Core therefore stays free of platform dependencies while
- * the host decides where the text ends up — Logcat on Android, the unified logging system on
- * Apple platforms once an iOS backend exists.
+ * the host decides where the text ends up — Logcat on Android, the console on the JVM.
  *
  * Each configuration change publishes a fully-built, immutable [Snapshot] through an atomic
  * compare-and-set loop: setters retry on contention and update only their own field, so a

@@ -27,11 +27,13 @@ kotlin {
         }
     }
 
+    // A real JVM target, not an Android variant: the annotations are consumed by the KSP
+    // processor, which runs on the JVM, and by plain JVM (desktop) consumers that annotate
+    // workers for the JVM backend.
+    jvm()
+
     // Support Maven Central requirements
     withSourcesJar()
-
-    // The active release graph uses Android/JVM platforms. The historical
-    // iOS API snapshot is retained pending #29.
 
     sourceSets {
         val commonMain by getting {

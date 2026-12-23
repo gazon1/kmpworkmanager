@@ -21,22 +21,24 @@ Android and JVM Desktop are the supported first-party platforms. The Android art
 includes the existing WorkManager/AlarmManager implementation. JVM Desktop uses the new
 [Core SPI and runtime](kmpworker-core/README.md) together with the official
 [JVM backend](kmpworker-jvm/README.md); independent backends can implement the same SPI
-themselves. The legacy iOS documentation below describes
-earlier releases while the remaining sources are retired in #27–#29.
+themselves.
+
+> **iOS support was removed in 4.0.0.** The last iOS-compatible release is **3.5.0**. See the
+> [4.0.0 migration guide](docs/MIGRATION_V4.0.0.md) for what was removed and how to migrate.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:3.5.0") // JVM Desktop backend (includes Core)
-    implementation("dev.brewkits:kmpworkmanager-core:3.5.0") // Core only, for a custom backend
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0") // JVM Desktop backend (includes Core)
+    implementation("dev.brewkits:kmpworkmanager-core:4.0.0") // Core only, for a custom backend
 }
 ```
 
 ```kotlin
 // build.gradle.kts
 androidMain.dependencies {
-    implementation("dev.brewkits:kmpworkmanager:3.5.0")          // Android engine (includes Core)
+    implementation("dev.brewkits:kmpworkmanager:4.0.0")          // Android engine (includes Core)
     // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
-    implementation("dev.brewkits:kmpworkmanager-http:3.5.0")     // Ktor 3 HTTP workers
+    implementation("dev.brewkits:kmpworkmanager-http:4.0.0")     // Ktor 3 HTTP workers
 }
 ```
 
@@ -65,60 +67,23 @@ class MyApplication : Application() {
 </details>
 
 <details>
-<summary><b>Historical iOS setup (earlier releases)</b></summary>
+<summary><b>JVM Desktop setup</b></summary>
 
-**1. AppDelegate**:
-
-```swift
-@main
-class AppDelegate: UIResponder, UIApplicationDelegate {
-
-    override init() {
-        super.init()
-        // Expose these from Kotlin, e.g. in a Setup.kt:
-        //   fun initKmpWorkManager() =
-        //       KmpWorkManager.initialize(workerFactory = IosWorkerFactoryGenerated())
-        //   fun kmpChainExecutor() = KmpWorkManager.getInstance().chainExecutor
-        SetupKt.initKmpWorkManager()
-    }
-
-    func application(_ application: UIApplication,
-                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "kmp_chain_executor_task",
-            using: nil
-        ) { task in
-            IosBackgroundTaskHandler.shared.handleChainExecutorTask(
-                task: task,
-                chainExecutor: SetupKt.kmpChainExecutor()
-            )
-        }
-        return true
-    }
-}
+```kotlin
+// The JVM backend is in-process: it schedules work on the JVM's own executor.
+// It does NOT survive process death - use the Android backend when you need
+// OS-managed, durable scheduling.
+val runtime = BackendRuntime.create(JvmBackend(), MyWorkerFactory())
+val scheduler = runtime.scheduler
 ```
 
-> **No DI framework required since v3.3.0.** If your app uses Koin or Hilt, bind
-> `KmpWorkManager.getInstance()` from your own module — see
-> [`docs/MIGRATION_V3.3.0.md`](docs/MIGRATION_V3.3.0.md).
-
-**2. `Info.plist`**:
-
-```xml
-<key>BGTaskSchedulerPermittedIdentifiers</key>
-<array>
-    <string>kmp_chain_executor_task</string>
-    <!-- Add other worker bgTaskIds here -->
-</array>
-```
-
-Full setup: [docs/platform-setup.md](docs/platform-setup.md)
+Full setup: [docs/jvm-backend.md](docs/jvm-backend.md)
 
 </details>
 
 ---
 
-## Migration from 3.5.0 to the Core split
+## Migration to 4.0.0 (Core split + iOS removal)
 
 The extraction of Core includes a **breaking source and binary API change** for the
 following public constructor parameters and properties.
@@ -132,10 +97,14 @@ Both settings are excluded from the portable Core API. The Android facade retain
 its existing initialization and scheduler APIs. Recompile consumers against the
 new artifacts and update any calls to the affected constructors and properties.
 
-This migration requires a **major release**. Use the existing
-[release workflow](.github/workflows/release.yml) with `bump_type=major` when
-publishing it. The repository's current `VERSION_NAME=3.5.0` remains the version
-source until that workflow performs the major bump.
+**iOS support was removed in the same release.** The published artifacts now target
+**Android and JVM (Desktop)** only. The last iOS-compatible release is **3.5.0**.
+
+This migration requires a **major release** (target removal and public API removal are
+breaking changes). The repository's current `VERSION_NAME=4.0.0` is that major version.
+
+Full details, including the replacement path for iOS users, are in the
+[4.0.0 migration guide](docs/MIGRATION_V4.0.0.md).
 
 ## Quick start
 
@@ -183,11 +152,11 @@ class SyncWorkerAndroid : AndroidWorker {
         SyncWorker().doWork(input, env)
 }
 
-// iosMain
+// jvmMain / commonMain - a portable worker, usable by the JVM backend too
 import dev.brewkits.kmpworkmanager.annotations.Worker
 
-@Worker(name = "SyncWorker", bgTaskId = "sync_task")
-class SyncWorkerIos : IosWorker {
+@Worker(name = "SyncWorker")
+class SyncWorkerPortable : Worker {
     override suspend fun doWork(input: String?, env: WorkerEnvironment) =
         SyncWorker().doWork(input, env)
 }
@@ -195,14 +164,16 @@ class SyncWorkerIos : IosWorker {
 
 The `name` argument **must match** the `workerClassName` you pass to `scheduler.enqueue(...)` (`"SyncWorker"` above). Set it explicitly so ProGuard/R8 rename of the wrapper class doesn't break factory lookup.
 
-*Note: Use `AndroidWorkerFactoryGenerated()` and `IosWorkerFactoryGenerated()` in your DI/Initialization if you use KSP. Otherwise, manually implement `AndroidWorkerFactory` and `IosWorkerFactory`.*
+*Note: With KSP, use `AndroidWorkerFactoryGenerated()` (Android facade) and/or
+`WorkerFactoryGenerated()` (portable Core factory, used by the JVM backend) in your
+DI/initialization. Otherwise, implement `AndroidWorkerFactory` / `WorkerFactory` yourself.*
 
 ### Chain tasks
 
 ```kotlin
-// Multi-step workflows that survive process death.
-// If step 47 of 100 was running when iOS killed the app —
-// the next BGTask invocation resumes at step 47, not step 0.
+// Multi-step workflows that survive process death on Android.
+// If step 47 of 100 was running when the process was killed,
+// the next run resumes at step 47, not step 0.
 scheduler.beginWith(TaskRequest("DownloadWorker", inputJson = """{"url":"$fileUrl"}"""))
     .then(TaskRequest("ValidateWorker"))
     .then(TaskRequest("TranscodeWorker"))
@@ -266,9 +237,8 @@ scheduler.enqueue(
 )
 ```
 
-This is what finally makes `TaskTrigger.Windowed(earliest, latest)` enforceable on iOS:
-`latest` is now honoured as a deadline at execution time, where BGTaskScheduler itself
-offers no ceiling.
+`TaskTrigger.Windowed(earliest, latest)` is honoured as a deadline at execution time:
+a step that starts after `latest` is skipped instead of running late.
 
 ---
 
@@ -278,20 +248,23 @@ The Android facade provides WorkManager and AlarmManager integration with the
 shared worker contracts, chains, cancellation, execution history and progress flows.
 Core exposes the capability-checked SPI to independent JVM backends.
 
-### Historical Android/iOS engine comparison
+### Android vs JVM backend
 
-Most KMP libraries wrap the happy path — iOS BGTaskScheduler is not just "a different API."
-It has a credit system that punishes apps overrunning their time budget, an opaque scheduling policy,
-and no recovery mechanism for incomplete work. Getting it wrong means your tasks silently stop running.
+The two supported backends have very different guarantees, and the difference is
+deliberate rather than accidental.
 
-| | Android | iOS |
-|---|---------|-----|
-| Scheduling | Deterministic via WorkManager | Opportunistic — OS decides when |
-| Exact timing | ✅ AlarmManager | ⚠️ Best-effort |
-| Chain recovery | ✅ WorkContinuation | ✅ Step-level persistence |
-| Time budget enforcement | — | ✅ Adaptive (reserves 15–30% safety margin) |
-| Queue integrity | ✅ | ✅ CRC32-verified binary format |
-| Thread-safe expiry | ✅ | ✅ AtomicInt shutdown flag |
+| | Android | JVM (Desktop) |
+|---|---------|---------------|
+| Scheduling | OS-managed via WorkManager / AlarmManager | In-process, on the JVM's own executor |
+| Survives process death | Yes | **No** |
+| Survives device reboot | Yes (boot restore) | Not applicable |
+| Exact timing | Yes (AlarmManager, subject to OS policy) | Best effort - a busy JVM delays the task |
+| Chains | WorkContinuation, step-level persistence | In-process chain, no crash recovery |
+| Constraints | WorkManager constraints, enforced by the OS | Only the capabilities the backend advertises |
+
+The JVM backend is a **desktop** backend: it is the right choice for a JVM application
+that wants background work while the process is alive (a sync, a report, a poll), and the
+wrong choice for anything that must survive a restart.
 
 ---
 
@@ -309,67 +282,55 @@ AlarmManager triggers, subject to their respective constraints and OS policies.
 | `Windowed(earliest, latest)` | `WINDOWED` |
 | `ContentUri(uri)` | `CONTENT_URI` |
 
-### Historical trigger mapping before the Core split
+### Trigger mapping per backend
 
-| Trigger | Android | iOS | Notes |
-|---------|---------|-----|-------|
-| `OneTime(delayMs)` | WorkManager | BGTaskScheduler | Minimum delay may be enforced by OS |
-| `Periodic(intervalMs)` | WorkManager | BGTaskScheduler | Min 15 min on both platforms |
-| `Exact(epochMs)` | AlarmManager | Best-effort | iOS: shows a notification by default — worker code does not run unless the user taps it or the app is reopened. Not a substitute for Android's real exact alarm; see `docs/iOS-EXACT-ALARM-GUIDE.md` |
-| `Windowed(earliest, latest)` | WorkManager with delay | BGTaskScheduler | Preferred over Exact on iOS |
-| `ContentUri(uri)` | WorkManager ContentUriTrigger | — | Android only |
+| Trigger | Android | JVM (Desktop) |
+|---------|---------|---------------|
+| `OneTime(delayMs)` | WorkManager | In-process delay |
+| `Periodic(intervalMs)` | WorkManager | In-process periodic timer |
+| `Exact(epochMs)` | AlarmManager (exact-alarm policy applies) | Best effort |
+| `Windowed(earliest, latest)` | WorkManager with delay | In-process window |
+| `ContentUri(uri)` | WorkManager ContentUriTrigger | Unsupported |
 
----
+```text
+A trigger the active backend does not advertise is rejected with an explicit
+"unsupported" result - never with a silent success.
+```
 
-## What's new in v3.4.0
 
-**Jetpack WorkManager parity.** Four features native WorkManager users expect, now on both
-platforms: **task tags + group cancellation** (`cancelByTag` / `cancelByWorkerClass`),
-**per-task deadlines** (`deadlineMs` — skip rather than run stale work), the **chain
-InputMerger** (`mergeOutputFromPreviousStep` — pass a step's output into the next step's
-input), and **`ExistingPolicy.UPDATE`** (change a periodic task's constraints without
-resetting its interval timer). See the sections above for usage.
 
-Adding `cancelByTag`/`cancelByWorkerClass` to `BackgroundTaskScheduler` is source-compatible
-— both ship with no-op default implementations so existing custom schedulers and test doubles
-keep compiling. Classes that *override* `enqueue()` must add the new `tags` and `deadlineMs`
-parameters.
+## What's new in 4.0.0
 
-**Second Android/iOS constraint-parity pass.** Six gaps closed, all previously just unwired
-rather than platform-impossible: `requiresUnmeteredNetwork`/`requiresCharging` now enforced
-for standalone iOS tasks (not just chain steps), `backoffPolicy`/`backoffDelayMs` now affect
-real iOS retry timing, `SystemConstraint.REQUIRE_BATTERY_NOT_LOW`/`ALLOW_LOW_BATTERY`
-implemented on iOS, and Android's `setExpedited()` now actually respects `TaskPriority` as
-documented (a real behavior change for `NORMAL`/`LOW` tasks — see [CHANGELOG.md](CHANGELOG.md)).
+**The Core split.** The platform-neutral SPI and runtime moved into their own artifact,
+`kmpworker-core`, and the platform implementations depend on it instead of the other way
+round. Independent backends implement the same SPI - see
+[the SPI decision record](docs/decisions/2026-12-23-platform-backend-spi.md).
 
-**Two `WorkQuery`-style batch APIs**, matching `androidx.work.WorkQuery`'s own
-AND-across-axes/OR-within-axis semantics: `observeTaskState(id): Flow<TaskState>` for a live
-state stream (`Enqueued`/`Running`/`Succeeded`/`Failed`/`Cancelled`/`Unknown`), and
-`queryTasks(tags, workerClassNames, states): List<QueriedTask>` for a batch read filtered by
-any combination of those three. Both ship with no-op defaults for source compatibility.
+**iOS support removed.** The published artifacts target **Android and JVM (Desktop)** only.
+The last iOS-compatible release is **3.5.0**; the removal is a breaking, major-version
+change and is documented in the [4.0.0 migration guide](docs/MIGRATION_V4.0.0.md). A future
+iOS integration would be an independent backend built on the published Core SPI - see
+[the future iOS backend guide](docs/future-backends/ios-backend-guide.md).
 
-**Extends two "Ultra" iOS features shipped in earlier releases**: `IosBackgroundUploadWorker`
-(upload counterpart to the download-only `IosBackgroundDownloadWorker`), `sharedContainerIdentifier`
-on both background-transfer configs (App Group transport sharing), and a new
-`KmpWorkManager.initialize(appGroupIdentifier = ...)` for read-only cross-process task
-visibility — see [`docs/IOS_APP_GROUP_STORAGE.md`](docs/IOS_APP_GROUP_STORAGE.md).
+**A first-party JVM backend.** `kmpworker-jvm` ships an in-process JVM backend that runs
+without an Android SDK and without Apple tooling. It is documented as
+[in-process only](docs/jvm-backend.md) - it does not claim OS-managed background transfer
+or process-death survival.
 
-**Closes out Flutter parity Group 2**: `maxBytesPerSecond` bandwidth throttling on all four
-HTTP download/upload configs (`kmpworkmanager-http`), a token-bucket rate limiter shared
-across every concurrent chunk/file in the parallel variants.
+**Compose Desktop sample.** The sample app now has a `jvm()` target that runs against the
+JVM backend, next to the existing Android app target.
 
-**Documentation accuracy sweep**: `TaskTrigger.Exact` on iOS corrected to reflect its real
-best-effort behavior (it does not guarantee code execution — see
-[`docs/iOS-EXACT-ALARM-GUIDE.md`](docs/iOS-EXACT-ALARM-GUIDE.md)), and a pre-refactor
-`Constraints`/`ExistingPolicy` shape that had drifted into several docs (`networkType`,
-`requiresBatteryNotLow`, `expedited` as a `Constraints` field, a fictional `APPEND`/
-`APPEND_OR_REPLACE` on `ExistingPolicy`) corrected throughout.
+**HTTP workers on the JVM.** `kmpworker-http` publishes a JVM variant with a supported
+Ktor engine; the common worker semantics (streaming, checksums, cancellation, partial-file
+policy) are unchanged.
 
-## What's new in v3.2.0
-
-**Opt-In Permissions Architecture (Android).** To comply with strict Play Store guidelines and prevent unwarranted app rejections, KMP WorkManager no longer automatically merges `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_DATA_SYNC` permissions into your app's manifest. If your app only uses standard background tasks, this update ensures you won't be blocked during app review.
-
-> **Breaking Change for Heavy Worker Users:** If you use `KmpHeavyWorker`, you **must** now manually declare the required FGS permissions in your `AndroidManifest.xml`. See the [v3.2.0 Migration Guide](docs/MIGRATION_V3.2.0.md).
+**A platform boundary guard.** `./gradlew verifySupportedPlatforms` fails the build when an
+Apple or Kotlin/Native dependency leaks into the supported artifacts. It inspects the
+resolved runtime classpath of every published artifact of the matrix - Core, the Android
+facade, the JVM backend, the HTTP workers, the annotations, the KSP processor, the test
+doubles and the desktop sample - so a JVM classpath that pulls in AndroidX or the Android
+facade fails the build too. The guard carries its own negative and positive regression
+fixtures.
 
 ## Previous releases
 
@@ -387,17 +348,13 @@ See the [changelog](CHANGELOG.md) for the full history, and the per-version upgr
 | `ParallelHttpDownloadWorker` | Stable | Splits a single file into N (1..16, default 4) HTTP `Range` chunks downloaded concurrently with per-chunk `.partN` resume. Automatic sequential fallback when the server does not advertise `Accept-Ranges: bytes`. Same checksum verification surface as `HttpDownloadWorker`. |
 | `HttpUploadWorker` | ⚠️ Experimental | Streaming multipart upload. No resumable / chunked upload yet (see `ParallelHttpUploadWorker` for multi-file uploads). |
 | `ParallelHttpUploadWorker` | Stable | One POST per file with per-host `maxConcurrent` limit (1..16, default 3) and per-file retry on 5xx / network errors (`maxRetries` 0..5). Per-file outcomes exposed via `WorkerResult.Success.data.fileResults`. |
-| `IosBackgroundDownloadWorker` | iOS-only, experimental (v2.5+) | Hands the download to `URLSessionConfiguration.background` so the transfer survives **full app termination**. Host AppDelegate must wire `application(_:handleEventsForBackgroundURLSession:completionHandler:)` — see [docs/IOS_BACKGROUND_URL_SESSION.md](docs/IOS_BACKGROUND_URL_SESSION.md). |
-| `IosBackgroundUploadWorker` | iOS-only, experimental (v3.4+) | Upload counterpart to `IosBackgroundDownloadWorker` — same background-daemon lifecycle and AppDelegate hook. Source must be a file on disk (`uploadTaskWithRequest(_:fromFile:)`; background sessions don't support in-memory bodies). |
 | `HttpSyncWorker` | Stable | Fetch-and-persist data sync. |
-| `FileCompressionWorker` | ✅ Stable | Produces a real PKZIP archive (DEFLATE) on both Android and iOS. Android uses `java.util.zip`; iOS uses native `platform.zlib` (system library, no external deps). Supports low/medium/high compression levels, exclude patterns, and optional delete-original. The `allowIosUncompressedFallback` flag is **deprecated** (ignored) since v3.2.0 — iOS now always produces a valid ZIP. |
+| `FileCompressionWorker` | Stable (Android facade) | Produces a real PKZIP archive (DEFLATE) using `java.util.zip`. Supports low/medium/high compression levels, exclude patterns, and optional delete-original. It lives in the Android facade, so it is not available to the JVM backend. |
 
 > **Camera / media-app advisory.** For burst upload (50 photos at once), use
-> `ParallelHttpUploadWorker` instead of one chain step per file. For RAW / video
-> downloads over cellular, prefer `IosBackgroundDownloadWorker` on iOS so the
-> transfer survives swipe-to-quit. `HttpUploadWorker` is the only stable worker
-> without resumable/chunked semantics — pin those uploads to Wi-Fi
-> (`Constraints(requiresUnmeteredNetwork = true)`) until v2.6.
+> `ParallelHttpUploadWorker` instead of one chain step per file. `HttpUploadWorker` is the
+> only stable worker without resumable/chunked semantics - pin those uploads to Wi-Fi
+> (`Constraints(requiresUnmeteredNetwork = true)`).
 
 ---
 
@@ -429,58 +386,48 @@ the JVM consumer and Android unit tests.
 ```sh
 ./gradlew :kmpworker-core:build :kmpworker:testDebugUnitTest
 scripts/test-core-consumer.sh
+scripts/test-jvm-backend-consumer.sh
+scripts/test-ksp-consumer.sh
 ```
 
-The following test inventory describes the pre-Core-split release.
+The test inventory below describes the current 4.0.0 layout. Every source set listed
+runs on Linux CI - there is no simulator-only or Apple-only test set any more.
 
-```
-1,505 tests across 8 source sets
-```
+| Source set | Runs on |
+|---|---|
+| `kmpworker-core` commonTest / jvmTest | JVM |
+| `kmpworker` commonTest | JVM |
+| `kmpworker` androidUnitTest | JVM (Robolectric) |
+| `kmpworker` androidInstrumentedTest | device / emulator |
+| `kmpworker-http` commonTest / jvmTest | JVM |
+| `kmpworker-jvm` jvmTest | JVM |
+| `kmpworker-ksp` test | JVM |
+| `kmpworker-testing` commonTest | JVM |
 
-| Source set | Tests | Runs on |
-|---|---:|---|
-| `kmpworker` commonTest | 485 | all platforms |
-| `kmpworker` iosTest | 625 | iOS simulator |
-| `kmpworker` androidUnitTest | 177 | JVM (Robolectric) |
-| `kmpworker` androidInstrumentedTest | 76 (9 are diagnostics — see below) | device / emulator |
-| `kmpworker-http` commonTest | 102 | all platforms |
-| `kmpworker-http` iosTest | 3 | iOS simulator (opt-in, network) |
-| `kmpworker-ksp` test | 29 | JVM |
-| `kmpworker-testing` commonTest | 8 | all platforms |
-
-> **Nine of the 76 instrumented tests are diagnostics, not verification.**
-> `ChineseROMCompatibilityTest` inspects the device it runs on — manufacturer,
-> battery-optimisation state, whether an OEM settings Intent resolves — and prints what it
+> **Nine of the instrumented tests are diagnostics, not verification.**
+> `ChineseROMCompatibilityTest` inspects the device it runs on - manufacturer,
+> battery-optimisation state, whether an OEM settings Intent resolves - and prints what it
 > finds. It contains no assertions and cannot fail. Run it to learn about a device before
 > shipping to that market; do not read it as coverage. The class KDoc says the same.
 
-> Every test in the table runs. Nothing is `@Ignore`d: as of v3.5.0 the KSP compile-testing
-> suite (23 tests that had been skipped since it was written) executes, and the two
-> load-sensitive iOS stress tests are behind an opt-in flag that reports itself when it skips
-> rather than disappearing — `KMP_RUN_STRESS_TESTS=1 ./gradlew :kmpworker:iosSimulatorArm64Test`.
+> **On coverage numbers:** `koverVerify` gates the JVM/Android side. The whole supported
+> matrix is JVM- or Android-based, so Kover measures every published source set. See
+> [`docs/COVERAGE.md`](docs/COVERAGE.md) for what is and is not measured.
 
-> **On coverage numbers:** `koverVerify` gates the JVM/Android side only — Kover cannot
-> instrument Kotlin/Native, so the iOS half of the library has no line-coverage figure
-> despite carrying the most tests. See [`docs/COVERAGE.md`](docs/COVERAGE.md) for what is
-> and is not measured.
-
-- `QA_PersistenceResilienceTest` — 100-step chain killed at step 50, resumes at exactly step 50
-- `V236ChainExecutorTest` — time budget, shutdown propagation, batch loop correctness
-- `IosExecutionHistoryStoreTest` — save/get/clear, auto-pruning, all status variants
-- `AppendOnlyQueueTest` — CRC32 corruption detection, truncation recovery, concurrent access
-- `SecurityValidatorTest` — SSRF, IPv6 compressed loopback, multi-`@` UserInfo bypass
+- `QA_PersistenceResilienceTest` - 100-step chain killed at step 50, resumes at exactly step 50
+- `SecurityValidatorTest` - SSRF, IPv6 compressed loopback, multi-`@` UserInfo bypass
 
 ### Testing your own code
 
-Unit-test code that calls `BackgroundTaskScheduler` without touching real WorkManager or
-BGTaskScheduler by depending on `kmpworker-testing` and using `FakeBackgroundTaskScheduler`:
+Unit-test code that calls `BackgroundTaskScheduler` without touching real WorkManager by
+depending on `kmpworker-testing` and using `FakeBackgroundTaskScheduler`:
 
 > **Ships starting with 3.5.0.** `kmpworker-testing` is new since the 3.4.1 release — it
 > is not published under 3.4.1 or any earlier version.
 
 ```kotlin
 commonTest.dependencies {
-    implementation("dev.brewkits:kmpworker-testing:3.5.0")
+    implementation("dev.brewkits:kmpworker-testing:4.0.0")
 }
 ```
 
@@ -501,25 +448,20 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | | |
 |---|---|
 | [Quick Start](docs/quickstart.md) | Running in 5 minutes |
-| [Platform Setup](docs/platform-setup.md) | Android & iOS configuration |
+| [Platform Setup](docs/platform-setup.md) | Android & JVM Desktop configuration |
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
+| [KSP Consumer Sample](samples/ksp-consumer/README.md) | Published KSP processor against a standalone consumer (JVM + Android) |
+| [Future iOS Backend Guide](docs/future-backends/ios-backend-guide.md) | How an independent iOS backend would integrate with the Core SPI (not a supported platform) |
 | [API Reference](docs/api-reference.md) | Full public API |
 | [Task Chains](docs/task-chains.md) | Chain API and recovery semantics |
 | [Built-in Workers](docs/BUILTIN_WORKERS_GUIDE.md) | Worker reference and input schema |
 | [Constraints & Triggers](docs/constraints-triggers.md) | All scheduling options |
-| [iOS Best Practices](docs/ios-best-practices.md) | BGTask gotchas and recommendations |
-| [iOS BGTask Hard Limits](docs/IOS_BGTASK_LIMITS.md) | Opportunistic scheduling, time budget, headless DI |
-| [iOS Exact Alarm Guide](docs/iOS-EXACT-ALARM-GUIDE.md) | What `TaskTrigger.Exact` actually does on iOS, and what not to use it for |
-| [App Store Review Compliance](docs/APPLE_APP_STORE_REVIEW_GUIDELINES.md) | §2.5.4 — what gets rejected and how to ship safely |
 | [Android FGS Type Guide](docs/ANDROID_FGS_GUIDE.md) | `mediaProcessing` / `camera` / `dataSync` setup |
-| [iOS Background URLSession](docs/IOS_BACKGROUND_URL_SESSION.md) | Surviving app termination during long downloads/uploads |
-| [iOS App Group Storage](docs/IOS_APP_GROUP_STORAGE.md) | Sharing task storage with a Widget/Share Extension |
-| [iOS Live Activities](docs/IOS_LIVE_ACTIVITIES.md) | Dynamic Island & Lock Screen progress via `IosLiveActivityBridge` |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Common issues |
 | [CHANGELOG](CHANGELOG.md) | Release history |
 
-**Migration:** [v3.4.x → v3.5.0](docs/MIGRATION_V3.5.0.md) · [v3.2.x → v3.3.0](docs/MIGRATION_V3.3.0.md) · [v3.1.x → v3.2.0](docs/MIGRATION_V3.2.0.md) · [v2.5.x → v3.0.0](docs/MIGRATION_V3.0.0.md)
+**Migration:** [v3.5.0 → v4.0.0](docs/MIGRATION_V4.0.0.md) · [v3.4.x → v3.5.0](docs/MIGRATION_V3.5.0.md) · [v3.2.x → v3.3.0](docs/MIGRATION_V3.3.0.md) · [v3.1.x → v3.2.0](docs/MIGRATION_V3.2.0.md) · [v2.5.x → v3.0.0](docs/MIGRATION_V3.0.0.md)
 
 ---
 

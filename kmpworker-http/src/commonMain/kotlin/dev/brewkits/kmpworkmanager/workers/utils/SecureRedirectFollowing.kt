@@ -25,12 +25,11 @@ import io.ktor.http.takeFrom as takeFromUrlString
  * `Authorization`/`Cookie` on any cross-origin hop (RFC 7235 §3.1) — `takeFrom()` copies
  * every header including credentials, which must not leak to a different host.
  *
- * **Why this lives in commonMain:** until this fix, both `HttpClientProvider.android.kt`
- * and `HttpClientProvider.ios.kt` carried an identical, independently-copied ~25-line
- * version of this exact interceptor. Being security-critical logic, two copies risked
- * silently drifting apart on a future change (e.g. adjusting the hop limit, or adding a
- * header to strip, in only one file). One shared implementation removes that risk instead
- * of merely documenting it.
+ * **Why this lives in commonMain:** until this fix, the platform-specific HTTP client
+ * providers carried identical, independently-copied ~25-line versions of this exact
+ * interceptor. Being security-critical logic, two copies risked silently drifting apart on
+ * a future change (e.g. adjusting the hop limit, or adding a header to strip, in only one
+ * file). One shared implementation removes that risk instead of merely documenting it.
  */
 internal fun HttpClient.installSecureRedirectFollowing(): HttpClient {
     plugin(HttpSend).intercept { request ->

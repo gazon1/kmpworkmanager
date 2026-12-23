@@ -172,8 +172,8 @@ internal class DefaultAlarmReceiver : BaseAlarmReceiver() {
      * Writes the [ExecutionRecord] that makes an exact-alarm run visible to
      * `getExecutionHistory()`.
      *
-     * Closes I-26. Every other execution path — [BaseKmpWorker] on Android, `ChainExecutor`
-     * and `SingleTaskExecutor` on iOS — writes one; this receiver did not, so a
+     * Closes I-26. Every other execution path — [BaseKmpWorker] — writes one; this receiver
+     * did not, so a
      * `TaskTrigger.Exact` task ran, succeeded or failed, and left no trace in the history a
      * host app shows its users. The gap was invisible precisely because everything *else*
      * about the run was reported: the completion event fired, telemetry fired, the log line

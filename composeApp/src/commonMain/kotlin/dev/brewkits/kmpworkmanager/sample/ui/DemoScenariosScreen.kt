@@ -49,15 +49,12 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
     // Guards against double-taps while a scenario is being *scheduled*. It is deliberately
     // not "is a task running":
     //
-    // Tapping a card calls scheduler.enqueue(), which hands the work to the platform. On
-    // Android WorkManager usually starts it within seconds; on iOS BGTaskScheduler queues a
-    // BGTaskRequest and the OS decides when to run it — which, for an app in the foreground,
-    // is essentially never.
+    // Tapping a card calls scheduler.enqueue(), which hands the work to the platform.
+    // WorkManager usually starts it within seconds.
     //
-    // This used to be cleared ONLY by a TaskEventBus completion event, so on iOS the flag
-    // never cleared: one tap disabled every other button on the screen for the rest of the
-    // session, and the only way out was the Stop button. It looked fine on Android purely
-    // because the work completed quickly there. Now it clears when the enqueue call returns,
+    // This used to be cleared ONLY by a TaskEventBus completion event, so the flag could
+    // linger long after the work had finished: one tap disabled every other button on the
+    // screen for the rest of the session. Now it clears when the enqueue call returns,
     // which is the operation the button actually performs.
     var isScheduling by remember { mutableStateOf(false) }
     var schedulingTaskName by remember { mutableStateOf("") }
@@ -141,9 +138,9 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             // "Scheduling", not "Task Running": at this point the work has
-                            // been handed to WorkManager or BGTaskScheduler and this app does
-                            // not know whether it has started. Claiming otherwise is what made
-                            // the old indicator misleading on iOS, where it had not.
+                            // been handed to WorkManager and this app does not know whether it
+                            // has started. Claiming otherwise is what made the old indicator
+                            // misleading.
                             Text(
                                 "Scheduling",
                                 style = MaterialTheme.typography.titleSmall,
@@ -409,7 +406,7 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                                 )
                             ).withId("demo-critical-non-idempotent").enqueue()
                             snackbarHostState.showSnackbar(
-                                message = "CRITICAL priority, non-idempotent task started — Android: expedited work; iOS: highest queue weight",
+                                message = "CRITICAL priority, non-idempotent task started — Android: expedited work",
                                 duration = SnackbarDuration.Short
                             )
                         }
@@ -607,7 +604,7 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                     enabled = !isScheduling,
                     onClick = {
                         runTask("Heavy Processing") {
-                            scheduleTask("Heavy task scheduled (ForegroundService/BGProcessingTask)") {
+                            scheduleTask("Heavy task scheduled (ForegroundService on Android)") {
                                 scheduler.enqueue(
                                     id = "demo-heavy",
                                     trigger = TaskTrigger.OneTime(initialDelayMs = 3.seconds.inWholeMilliseconds),
@@ -667,7 +664,7 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                     onClick = {
                         runTask("Download \u2192 Compress \u2192 Upload Chain") {
                             // Step 1: Download file
-                            // Note: Using httpbin.org for demo (works reliably on iOS simulator)
+                            // Note: Using httpbin.org for demo
                             val downloadConfig = HttpDownloadConfig(
                                 url = "https://httpbin.org/bytes/10240",
                                 savePath = getDummyDownloadPath(context)
@@ -967,7 +964,7 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                     onClick = {
                         runTask("HTTP Download Worker") {
                             val config = HttpDownloadConfig(
-                                url = "https://httpbin.org/bytes/10240", // 10KB test file (works on iOS simulator)
+                                url = "https://httpbin.org/bytes/10240", // 10KB test file
                                 savePath = getDummyDownloadPath(context)
                             )
                             scheduleTask("HttpDownloadWorker scheduled") {
@@ -1076,9 +1073,6 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                                 inputPath = getDummyCompressionInputPath(context),
                                 outputPath = getDummyCompressionOutputPath(context),
                                 compressionLevel = "medium",
-                                // v2.5: iOS now fails fast unless explicitly opted in.
-                                // Demo wants the chain to proceed even on iOS where ZIP isn't wired up.
-                                allowIosUncompressedFallback = true
                             )
                             scheduleTask("FileCompressionWorker scheduled. (Requires dummy folder)") {
                                 scheduler.enqueue(
@@ -1086,33 +1080,6 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                                     trigger = TaskTrigger.OneTime(initialDelayMs = 1.seconds.inWholeMilliseconds),
                                     workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.FILE_COMPRESSION_WORKER,
                                     inputJson = Json.encodeToString(FileCompressionConfig.serializer(), config)
-                                )
-                            }
-                        }
-                    }
-                )
-
-                DemoCard(
-                    title = "Background URLSession Download (iOS)",
-                    description = "Survives full app termination — managed by the iOS system daemon, not BGTaskScheduler's ~30s budget. No-op on Android (ordinary HttpDownloadWorker already survives process death via WorkManager)",
-                    icon = Icons.Default.CloudDownload,
-                    enabled = !isScheduling,
-                    onClick = {
-                        runTask("Background URLSession Download (iOS)") {
-                            val config = dev.brewkits.kmpworkmanager.workers.config.IosBackgroundDownloadConfig(
-                                url = "https://httpbin.org/bytes/102400", // 100KB
-                                savePath = getDummyDownloadPath(context)
-                            )
-                            scheduleTask("Background URLSession download queued (iOS) — survives app kill; see docs/IOS_BACKGROUND_URL_SESSION.md") {
-                                scheduler.enqueue(
-                                    id = "demo-ios-background-download",
-                                    trigger = TaskTrigger.OneTime(initialDelayMs = 1.seconds.inWholeMilliseconds),
-                                    workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.IOS_BACKGROUND_DOWNLOAD_WORKER,
-                                    inputJson = Json.encodeToString(
-                                        dev.brewkits.kmpworkmanager.workers.config.IosBackgroundDownloadConfig.serializer(),
-                                        config
-                                    ),
-                                    constraints = Constraints(requiresNetwork = true)
                                 )
                             }
                         }
@@ -1380,74 +1347,6 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                         }
                     }
                 )
-                // IOS-1: Chain without network requirement
-                DemoCard(
-                    title = "Fix IOS-1: Offline Chain Execution",
-                    description = "Chain executor BGTask no longer requires network. " +
-                        "Before fix: a file-processing chain would never start on an offline device " +
-                        "because the executor itself had requiresNetworkConnectivity=true.",
-                    icon = Icons.Default.CloudOff,
-                    enabled = !isScheduling,
-                    onClick = {
-                        runTask("Fix IOS-1: Offline Chain Execution") {
-                            // Simulate a chain of local-only tasks (no network needed)
-                            scheduler.beginWith(
-                                dev.brewkits.kmpworkmanager.background.domain.TaskRequest(
-                                    workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.DATABASE_WORKER,
-                                    constraints = Constraints(requiresNetwork = false)
-                                )
-                            )
-                            .then(
-                                dev.brewkits.kmpworkmanager.background.domain.TaskRequest(
-                                    workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.CLEANUP_WORKER,
-                                    constraints = Constraints(requiresNetwork = false)
-                                )
-                            )
-                            .withId("v236-ios1-offline-chain", policy = dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy.REPLACE)
-                            .enqueue()
-                            snackbarHostState.showSnackbar(
-                                message = "Fix IOS-1: Offline chain started — executor no longer blocks on network (iOS)",
-                                duration = SnackbarDuration.Short
-                            )
-                        }
-                    }
-                )
-                // CE-1/2/3: Chain correctness (withTimeout return + CancellationException + for+break)
-                DemoCard(
-                    title = "Fix CE-1/2/3: Chain Correctness",
-                    description = "Chain success now correctly reflects step outcomes (CE-1). " +
-                        "BGTask expiry properly cancels running chains (CE-2). " +
-                        "Queue-empty check actually stops the batch loop (CE-3). iOS only.",
-                    icon = Icons.Default.Link,
-                    enabled = !isScheduling,
-                    onClick = {
-                        runTask("Fix CE-1/2/3: Chain Correctness") {
-                            // A 3-step chain — on iOS, CE-1 ensures chainSucceeded tracks real outcome,
-                            // CE-2 ensures BGTask expiry signal propagates, CE-3 ensures loop stops early.
-                            scheduler.beginWith(
-                                dev.brewkits.kmpworkmanager.background.domain.TaskRequest(
-                                    workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.SYNC_WORKER
-                                )
-                            )
-                            .then(
-                                dev.brewkits.kmpworkmanager.background.domain.TaskRequest(
-                                    workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.DATABASE_WORKER
-                                )
-                            )
-                            .then(
-                                dev.brewkits.kmpworkmanager.background.domain.TaskRequest(
-                                    workerClassName = dev.brewkits.kmpworkmanager.sample.background.WorkerTypes.ANALYTICS_WORKER
-                                )
-                            )
-                            .withId("v236-ce-chain-correctness", policy = dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy.REPLACE)
-                            .enqueue()
-                            snackbarHostState.showSnackbar(
-                                message = "Fix CE-1/2/3: Chain scheduled — success flag, cancellation and loop break all fixed",
-                                duration = SnackbarDuration.Short
-                            )
-                        }
-                    }
-                )
             }
 
             DemoSection(
@@ -1477,7 +1376,7 @@ fun DemoScenariosScreen(scheduler: BackgroundTaskScheduler) {
                 )
                 DemoCard(
                     title = "Fix: Periodic with REPLACE policy",
-                    description = "iOS: REPLACE policy no longer incorrectly applies drift-correction delay.",
+                    description = "REPLACE policy no longer incorrectly applies drift-correction delay.",
                     icon = Icons.Default.PublishedWithChanges,
                     enabled = !isScheduling,
                     onClick = {

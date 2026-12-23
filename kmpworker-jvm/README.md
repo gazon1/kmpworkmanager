@@ -7,7 +7,7 @@ framework.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:3.5.0")
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
 }
 ```
 

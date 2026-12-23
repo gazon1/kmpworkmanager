@@ -60,7 +60,7 @@ If tests pass after these mutations, your tests aren't thorough enough.
 **Limitations:**
 - Only works for JVM/Android code
 - Does not support Kotlin Multiplatform common code
-- Cannot test iOS-specific code
+- Cannot test the shared `commonMain` sources directly (they are covered manually, see below)
 
 **Setup:**
 
@@ -102,15 +102,16 @@ Not applicable for Kotlin Multiplatform.
 
 ### 3. Manual Mutation Testing
 
-For common/iOS code, perform manual mutation testing:
+For the shared `commonMain` code (and for anything Pitest cannot reach), perform manual
+mutation testing:
 
 #### Step 1: Identify Critical Code
 
 Target high-risk areas:
 - SecurityValidator (SSRF protection)
-- ChainExecutor (iOS chain logic)
-- AppendOnlyQueue (memory optimization)
-- NativeTaskScheduler (platform integration)
+- RecurrenceCalculator (calendar recurrence math)
+- TaskTriggerHelper (delay/period conversion)
+- Chain execution in the JVM backend (`JvmTaskEngine`)
 
 #### Step 2: Introduce Mutations
 
@@ -230,57 +231,47 @@ if (!hostname.startsWith("169.254.")) return true  // MUST FAIL test
 
 ---
 
-### 2. ChainExecutor Mutations (iOS)
+### 2. RecurrenceCalculator Mutations (common)
 
-**Target:** Time-slicing logic
-
-```kotlin
-// Original
-val timeoutMs = when (taskType) {
-    BGTaskType.PROCESSING -> 255_000L  // 255s
-    BGTaskType.APP_REFRESH -> 25_500L   // 25.5s
-}
-
-// Mutation 1: Increase timeout (dangerous!)
-BGTaskType.PROCESSING -> 300_000L  // 300s - should cause timeout failures
-
-// Mutation 2: Swap values
-BGTaskType.PROCESSING -> 25_500L  // Wrong timeout - should fail chain tests
-```
-
-**Tests that should fail:**
-- `ChainExecutorTest.testProcessingTaskTimeout`
-- `ChainExecutorTest.testAppRefreshTaskTimeout`
-
----
-
-### 3. AppendOnlyQueue Mutations (iOS)
-
-**Target:** O(1) memory optimization
+**Target:** calendar recurrence math
 
 ```kotlin
 // Original
-private const val READ_CHUNK_SIZE = 8192  // 8KB chunks
-
-// Mutation: Increase chunk size
-private const val READ_CHUNK_SIZE = 81920  // 80KB - defeats optimization
-
-// Original
-fun loadChainIds(): List<String> {
-    return file.useLines { lines ->
-        lines.take(1000).toList()  // Limit memory usage
-    }
+private fun nextDaily(now: LocalDateTime, hour: Int, minute: Int): LocalDateTime {
+    var candidate = now.toLocalDate().atTime(hour, minute)
+    if (!candidate.isAfter(now)) candidate = candidate.plusDays(1)
+    return candidate
 }
 
-// Mutation: Remove limit
-lines.toList()  // Load entire file - should fail memory tests
+// Mutation 1: drop the "is in the future" guard (fires in the past)
+candidate = now.toLocalDate().atTime(hour, minute)
+
+// Mutation 2: off-by-one on the day increment
+if (!candidate.isAfter(now)) candidate = candidate.plusDays(2)
 ```
 
 **Tests that should fail:**
-- `QueueOptimizationTest.testQueueMemoryO1`
-- `QueueOptimizationTest.testLargeQueueMemoryUsage`
+- `RecurrenceCalculatorTest` daily/weekly/monthly next-occurrence cases
+- the JVM backend recurrence-delay tests in `kmpworker-jvm`
 
----
+### 3. JVM Backend Retry Mutations
+
+**Target:** the retry/exhaustion logic in `JvmTaskEngine.executeWithRetries`
+
+```kotlin
+// Original: retry while attempts are left, then fail permanently
+while (attempt < maxRetries) { /* ... */ }
+
+// Mutation 1: off-by-one on the attempt budget (one extra retry)
+while (attempt <= maxRetries) { /* ... */ }
+
+// Mutation 2: never give up (infinite retry)
+while (true) { /* ... */ }
+```
+
+**Tests that should fail:**
+- the retry-cap and permanent-failure tests in `kmpworker-jvm`
+- the `TaskState` transition assertions (`Retry` -> `Failed`)
 
 ## Mutation Coverage Report Template
 
@@ -289,16 +280,16 @@ lines.toList()  // Load entire file - should fail memory tests
 
 **Date:** 2026-02-16
 **Version:** 2.3.2
-**Tool:** Pitest (Android) + Manual (Common/iOS)
+**Tool:** Pitest (Android/JVM) + Manual (common)
 
 ## Summary
 
 | Module | Total Mutants | Killed | Survived | Coverage |
 |--------|---------------|--------|----------|----------|
 | SecurityValidator | 45 | 40 | 5 | 88.9% |
-| ChainExecutor | 32 | 28 | 4 | 87.5% |
-| AppendOnlyQueue | 28 | 25 | 3 | 89.3% |
-| NativeTaskScheduler | 50 | 38 | 12 | 76.0% |
+| RecurrenceCalculator | 32 | 28 | 4 | 87.5% |
+| TaskTriggerHelper | 28 | 25 | 3 | 89.3% |
+| JvmTaskEngine (retries) | 50 | 38 | 12 | 76.0% |
 | **Total** | **155** | **131** | **24** | **84.5%** |
 
 ## Surviving Mutants Analysis
@@ -313,11 +304,11 @@ lines.toList()  // Load entire file - should fail memory tests
 **Status:** Survived
 **Action:** Add test with malformed URLs
 
-### 2. ChainExecutor (4 survivors)
+### 2. RecurrenceCalculator (4 survivors)
 
-**Mutant:** Increased cleanup timeout by 1 second
+**Mutant:** Changed the daily "is in the future" guard to `>=`
 **Status:** Survived
-**Action:** Add precise timing assertion
+**Action:** Add a test for a rule whose time is exactly the current time
 
 ## Recommendations
 
@@ -398,9 +389,9 @@ jobs:
 | Module | Criticality | Target Coverage |
 |--------|-------------|-----------------|
 | SecurityValidator | HIGH | 90%+ |
-| ChainExecutor | HIGH | 85%+ |
-| AppendOnlyQueue | MEDIUM | 80%+ |
-| NativeTaskScheduler | HIGH | 85%+ |
+| RecurrenceCalculator | HIGH | 85%+ |
+| TaskTriggerHelper | MEDIUM | 80%+ |
+| JvmTaskEngine (retries) | HIGH | 85%+ |
 | Built-in Workers | MEDIUM | 75%+ |
 | Utilities | LOW | 70%+ |
 

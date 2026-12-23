@@ -5,7 +5,6 @@
     <ID>CyclomaticComplexMethod:HttpDownloadWorker.kt$HttpDownloadWorker$private suspend fun downloadFile( client: HttpClient, config: HttpDownloadConfig, env: WorkerEnvironment ): WorkerResult</ID>
     <ID>CyclomaticComplexMethod:ParallelHttpDownloadWorker.kt$ParallelHttpDownloadWorker$private suspend fun doDownload( config: ParallelHttpDownloadConfig, env: WorkerEnvironment ): WorkerResult</ID>
     <ID>CyclomaticComplexMethod:ParallelHttpDownloadWorker.kt$ParallelHttpDownloadWorker$private suspend fun downloadSequential( config: ParallelHttpDownloadConfig, savePath: Path, env: WorkerEnvironment ): WorkerResult</ID>
-    <ID>MaxLineLength:HttpDownloadWorker.kt$HttpDownloadWorker$Logger.w("HttpDownloadWorker", "Failed to delete partial after checksum mismatch: $partialPath", e)</ID>
     <ID>MaxLineLength:HttpRequestWorker.kt$HttpRequestWorker$Logger.e("HttpRequestWorker", "Invalid or unsafe refresh URL: ${SecurityValidator.sanitizedURL(refresh.refreshUrl)}")</ID>
     <ID>MaxLineLength:HttpRequestWorker.kt$HttpRequestWorker$Logger.i("HttpRequestWorker", "Executing ${config.httpMethod} request to ${SecurityValidator.sanitizedURL(config.url)}")</ID>
     <ID>MaxLineLength:HttpRequestWorker.kt$HttpRequestWorker$val sendsBody = config.httpMethod in setOf(WorkerHttpMethod.PUT, WorkerHttpMethod.PATCH, WorkerHttpMethod.POST)</ID>
@@ -26,20 +25,13 @@
     <ID>TooGenericExceptionCaught:TokenRefresh.kt$e: Exception</ID>
     <ID>UseCheckOrError:ParallelHttpUploadWorker.kt$ParallelHttpUploadWorker$throw IllegalStateException( "Size unknown for ${file.filePath} — refusing to upload (cannot enforce size limit)" )</ID>
     <ID>UseCheckOrError:SecureRedirectFollowing.kt$throw IllegalStateException( "Redirect to unsafe URL blocked: ${SecurityValidator.sanitizedURL(location)}" )</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.client.*</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.client.engine.okhttp.*</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.client.plugins.*</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.client.plugins.compression.*</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.client.plugins.contentnegotiation.*</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.client.request.*</ID>
-    <ID>WildcardImport:HttpClientProvider.android.kt$import io.ktor.serialization.kotlinx.json.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import io.ktor.client.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import io.ktor.client.engine.darwin.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import io.ktor.client.plugins.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import io.ktor.client.plugins.compression.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import io.ktor.client.plugins.contentnegotiation.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import io.ktor.serialization.kotlinx.json.*</ID>
-    <ID>WildcardImport:HttpClientProvider.ios.kt$import platform.Foundation.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.client.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.client.engine.okhttp.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.client.plugins.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.client.plugins.compression.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.client.plugins.contentnegotiation.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.client.request.*</ID>
+    <ID>WildcardImport:HttpClientProvider.jvmCommon.kt$import io.ktor.serialization.kotlinx.json.*</ID>
     <ID>WildcardImport:HttpClientProvider.kt$import io.ktor.client.*</ID>
     <ID>WildcardImport:HttpDownloadWorker.kt$import io.ktor.client.*</ID>
     <ID>WildcardImport:HttpDownloadWorker.kt$import io.ktor.client.plugins.*</ID>

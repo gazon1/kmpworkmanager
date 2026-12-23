@@ -30,7 +30,7 @@ data class OneTime(
 **Parameters:**
 - `initialDelayMs`: Delay in milliseconds before execution (default: 0)
 
-**Platform Support:** ✅ Android, ✅ iOS
+**Platform Support:** ✅ Android
 
 **Example:**
 
@@ -53,7 +53,6 @@ TaskTrigger.OneTime(initialDelayMs = 60 * 60 * 1000)
 
 **Implementation:**
 - **Android**: `OneTimeWorkRequest` with initial delay
-- **iOS**: `BGAppRefreshTaskRequest` scheduled with `earliestBeginDate`
 
 ---
 
@@ -76,11 +75,10 @@ data class Periodic(
 - `initialDelayMs`: Delay before the very first execution in milliseconds (default: 0)
 - `runImmediately`: Whether to run on the first schedule (default: `true`). When `false` and `initialDelayMs == 0`, the first run is deferred by one full `intervalMs`. Setting `runImmediately = false` **and** `initialDelayMs > 0` is ambiguous and throws `IllegalArgumentException`.
 
-**Platform Support:** ✅ Android, ✅ iOS
+**Platform Support:** ✅ Android
 
 **Important:**
 - Minimum interval: **15 minutes** (enforced by Android WorkManager)
-- iOS: Task auto-reschedules after completion with drift correction anchored to the original schedule time
 - Android: WorkManager handles rescheduling automatically
 
 **Example:**
@@ -121,7 +119,6 @@ TaskTrigger.Periodic(intervalMs = 24 * 60 * 60 * 1000)
 
 **Implementation:**
 - **Android**: `PeriodicWorkRequest` with interval and flex time
-- **iOS**: `BGAppRefreshTaskRequest` that reschedules itself after completion
 
 **Flex Time (Android Only):**
 
@@ -151,21 +148,7 @@ data class Exact(
 **Parameters:**
 - `atEpochMillis`: Exact timestamp in epoch milliseconds
 
-**Platform Support:** ✅ Android (real exact alarm) · ⚠️ iOS (best-effort, see below — do not treat as equivalent)
-
-> **Claim vs. Reality (verified in code)**
->
-> *Claim a reader might assume from "✅ iOS":* an exact alarm on iOS wakes the app and runs
-> worker code at the requested time, like Android's `AlarmManager.setExactAndAllowWhileIdle`.
->
-> *Reality:* iOS has **no primitive** for "wake up at exactly time T and run this code" —
-> confirmed in the library's own KDoc at `NativeTaskScheduler.kt:1057-1109`. What actually
-> happens by default (`ExactAlarmIOSBehavior.SHOW_NOTIFICATION`) is a local notification is
-> shown at the requested time; **your worker code does not run unless the user taps it**.
-> `ATTEMPT_BACKGROUND_RUN` additionally tries an opportunistic `BGTaskScheduler` request, with
-> no timing guarantee. The only reliable way missed work gets caught up is a
-> `applicationDidBecomeActive` hook the host app must wire in — see
-> `docs/iOS-EXACT-ALARM-GUIDE.md` and `docs/IOS_BGTASK_LIMITS.md` §5 for the full breakdown.
+**Platform Support:** ✅ Android (real exact alarm)
 
 **Example:**
 
@@ -203,29 +186,16 @@ TaskTrigger.Exact(atEpochMillis = tomorrow8AM)
 - Appointment alerts
 - Event reminders
 
-**Use Cases — iOS (non-critical, opportunistic only):**
-- "Sync drafts when the app opens after 2 AM"
-- "Show a 'long time no see' nudge the next time the user opens the app"
-- Any trigger where missing the exact moment has zero cost — never alarm clocks, medication
-  reminders, trading/financial triggers, or expiring time-locked content.
-
 **Implementation:**
 - **Android**: `AlarmManager.setExactAndAllowWhileIdle()` — real OS-level exact alarm, fires
   even if the app is fully closed.
-- **iOS**: `UNUserNotificationCenter` local notification (`ExactAlarmIOSBehavior.SHOW_NOTIFICATION`,
-  the default) shows a banner only — worker code runs only if the user taps it, or via the
-  `applicationDidBecomeActive` catch-up path. `ATTEMPT_BACKGROUND_RUN` additionally requests an
-  opportunistic `BGTaskScheduler` run with no timing guarantee.
 
 **Permissions Required:**
 - **Android**: `SCHEDULE_EXACT_ALARM` permission (Android 12+)
-- **iOS**: Notification permission (required for `SHOW_NOTIFICATION` to have any effect at all)
 
 **Important Notes:**
 - **Android**: tasks run even in Doze mode, with precise execution (within seconds). Best for
   user-facing time-sensitive operations.
-- **iOS**: DO NOT use for anything where missing the time window has irreversible cost. See
-  `docs/iOS-EXACT-ALARM-GUIDE.md` for the full DO/DON'T list.
 
 ---
 
@@ -242,9 +212,9 @@ data class Windowed(
 
 **Parameters:**
 - `earliest`: Window start time in epoch milliseconds
-- `latest`: Window end time in epoch milliseconds. On iOS only `earliest` reaches the OS (via `earliestBeginDate`), so iOS still chooses when to run the task. `latest` is enforced by the library at execution time (since v3.4.0): a task whose window has already closed is **skipped instead of run late**. Treat it as "do not run after this", not "will run by this".
+- `latest`: Window end time in epoch milliseconds. It is enforced by the library at execution time (since v3.4.0): a task whose window has already closed is **skipped instead of run late**. Treat it as "do not run after this", not "will run by this".
 
-**Platform Support:** ✅ Android, ⚠️ iOS (start time is best-effort; `latest` IS enforced — the task is skipped if the window closed)
+**Platform Support:** ✅ Android
 
 **Example:**
 
@@ -276,7 +246,6 @@ TaskTrigger.Windowed(earliest = start, latest = end)
 
 **Implementation:**
 - **Android**: `OneTimeWorkRequest` with delay and flex time window
-- **iOS**: Not supported
 
 ---
 
@@ -295,7 +264,7 @@ data class ContentUri(
 - `uriString`: Content URI to observe
 - `triggerForDescendants`: Watch descendant URIs (default: true)
 
-**Platform Support:** ✅ Android, ❌ iOS (returns `REJECTED_OS_POLICY`)
+**Platform Support:** ✅ Android only (returns `REJECTED_OS_POLICY` on backends without it)
 
 **Example:**
 
@@ -332,7 +301,6 @@ TaskTrigger.ContentUri(
 
 **Implementation:**
 - **Android**: `OneTimeWorkRequest` with `ContentUriTrigger`
-- **iOS**: Not supported (iOS doesn't have content providers)
 
 **Important:**
 - Requires `READ_EXTERNAL_STORAGE` permission for MediaStore URIs
@@ -363,8 +331,8 @@ Constraints(systemConstraints = setOf(SystemConstraint.DEVICE_IDLE))
 
 | Old trigger | New `SystemConstraint` | Platform |
 |---|---|---|
-| `BatteryLow` | `ALLOW_LOW_BATTERY` | Android + iOS |
-| `BatteryOkay` | `REQUIRE_BATTERY_NOT_LOW` | Android + iOS |
+| `BatteryLow` | `ALLOW_LOW_BATTERY` | Android |
+| `BatteryOkay` | `REQUIRE_BATTERY_NOT_LOW` | Android |
 | `StorageLow` | `ALLOW_LOW_STORAGE` | Android only |
 | `DeviceIdle` | `DEVICE_IDLE` | Android only |
 
@@ -419,7 +387,7 @@ Whether the task requires any network connectivity.
 Constraints(requiresNetwork = true)
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS
+**Platform Support:** ✅ Android
 
 ---
 
@@ -440,9 +408,7 @@ in the current contract — an earlier draft of this doc showed one (`NOT_REQUIR
 Constraints(requiresNetwork = true, requiresUnmeteredNetwork = true)
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS — enforced for standalone tasks and chain steps alike
-(iOS: `StandaloneConstraintGuard`/`ChainExecutor`, checked at dispatch time since
-`BGTaskScheduler` has no native Wi-Fi-only flag).
+**Platform Support:** ✅ Android — enforced for standalone tasks and chain steps alike.
 
 **Use Cases:**
 - Large file downloads
@@ -468,12 +434,7 @@ Whether the device must be charging.
 Constraints(requiresCharging = true)
 ```
 
-**Platform Support:** ✅ Android, ⚠️ iOS — honored unconditionally (OS-level flag) for a task
-with a static Info.plist identifier, and for the dynamic queue when **every** currently-pending
-dynamic task requires charging. For a queue mixing charging and non-charging tasks, enforced
-only if the host app has separately opted in to `UIDevice.batteryMonitoringEnabled` — the
-library never toggles that flag itself (would race the host's own UI thread). See
-`docs/ROADMAP.md` for the tracked gap.
+**Platform Support:** ✅ Android
 
 **Use Cases:**
 - Video transcoding
@@ -510,9 +471,8 @@ Whether battery must be above the OS-defined "low" threshold. `ALLOW_LOW_BATTERY
 Constraints(systemConstraints = setOf(SystemConstraint.REQUIRE_BATTERY_NOT_LOW))
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS — via `NSProcessInfo.processInfo().lowPowerModeEnabled`
-on iOS, for both chain steps and standalone tasks. Independent of the separate
-`KmpWorkManagerRuntime.minBatteryLevelPercent` global runtime knob.
+**Platform Support:** ✅ Android — for both chain steps and standalone tasks. Independent of
+the separate `KmpWorkManagerRuntime.minBatteryLevelPercent` global runtime knob.
 
 **Use Cases:**
 - Background sync
@@ -531,8 +491,7 @@ Whether the task may run even with low device storage.
 Constraints(systemConstraints = setOf(SystemConstraint.ALLOW_LOW_STORAGE))
 ```
 
-**Platform Support:** ✅ Android, ❌ iOS — genuinely no storage-pressure constraint API on iOS,
-not merely unwired.
+**Platform Support:** ✅ Android
 
 **Use Cases:**
 - File downloads
@@ -552,7 +511,7 @@ Whether the task requires the device to be idle (Android Doze / App Standby).
 Constraints(systemConstraints = setOf(SystemConstraint.DEVICE_IDLE))
 ```
 
-**Platform Support:** ✅ Android, ❌ iOS — no Doze-equivalent OS state on iOS to require.
+**Platform Support:** ✅ Android — no Doze-equivalent OS state is required.
 
 **Use Cases:**
 - Database maintenance
@@ -576,7 +535,7 @@ Whether task can run in Doze mode (Android).
 Constraints(allowWhileIdle = true)
 ```
 
-**Platform Support:** ✅ Android, ❌ iOS
+**Platform Support:** ✅ Android
 
 **Use Cases:**
 - Critical sync tasks
@@ -603,11 +562,10 @@ Whether this is a long-running task (>10 minutes).
 Constraints(isHeavyTask = true)
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS
+**Platform Support:** ✅ Android
 
 **Implementation:**
 - **Android**: Uses `KmpHeavyWorker` with foreground service
-- **iOS**: Uses `BGProcessingTask` instead of `BGAppRefreshTask`
 
 **Use Cases:**
 - ML model training (hours)
@@ -617,7 +575,6 @@ Constraints(isHeavyTask = true)
 
 **Time Limits:**
 - Android: No hard limit (foreground service)
-- iOS: Several minutes (iOS decides)
 
 ---
 
@@ -638,9 +595,7 @@ TaskRequest(workerClassName = "SyncWorker", priority = TaskPriority.CRITICAL)
 ```
 
 **Platform Support:** `CRITICAL`/`HIGH` map to Android's `setExpedited()` (subject to
-delay/heavy/charging/unmetered checks — `NORMAL`/`LOW`, the default, are never expedited). iOS
-has no expedited-queue primitive; priority there only affects dynamic-queue sort order, not
-actual scheduling urgency.
+delay/heavy/charging/unmetered checks — `NORMAL`/`LOW`, the default, are never expedited).
 
 **Use Cases:**
 - User-initiated sync
@@ -678,10 +633,10 @@ Constraints(
 )
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS — iOS honors this for standalone-task retry timing
-**only when explicitly set**: the 30s/EXPONENTIAL default preserves the pre-3.4.0 "retry on
-the next opportunistic BGTask wake" behavior for callers who never touch these fields, rather
-than silently changing every existing caller's retry timing.
+**Platform Support:** ✅ Android — honored for standalone-task retry timing **only when
+explicitly set**: the 30s/EXPONENTIAL default preserves the previous behavior for callers
+who never touch these fields, rather than silently changing every existing caller's retry
+timing.
 
 ---
 
@@ -702,7 +657,7 @@ Constraints(
 )
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS (see the explicit-set caveat above)
+**Platform Support:** ✅ Android (see the explicit-set caveat above)
 
 ---
 
@@ -724,8 +679,6 @@ runs indefinitely by design, so a total-run ceiling is meaningless.
 The default `-1` means **use the platform default** (not a shared value):
 - **Android:** uncapped — WorkManager's own quota/backoff governs the upper bound (WorkManager
   has no native max-retry API, so `maxRetries` is enforced inside the worker).
-- **iOS:** falls back to the built-in defaults (5 attempts for single tasks; a budget of 3
-  whole-chain retries).
 
 **Example:**
 
@@ -741,7 +694,7 @@ Constraints(
 Constraints(maxRetries = 0)
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS *(one-time & chained tasks; ignored for periodic)*
+**Platform Support:** ✅ Android *(one-time & chained tasks; ignored for periodic)*
 
 ---
 
@@ -781,7 +734,7 @@ scheduler.enqueue(id = "sync", trigger = TaskTrigger.Periodic(900_000), workerCl
     policy = ExistingPolicy.UPDATE)
 ```
 
-**Platform Support:** ✅ Android, ✅ iOS — full parity, all three values.
+**Platform Support:** ✅ Android — full parity, all three values.
 
 > **Not supported: `APPEND`/`APPEND_OR_REPLACE`.** An earlier draft of this doc showed a
 > fictional `ExistingWorkPolicy` enum with these two values and an `existingWorkPolicy`
@@ -794,38 +747,18 @@ scheduler.enqueue(id = "sync", trigger = TaskTrigger.Periodic(900_000), workerCl
 
 ---
 
-### iOS Quality of Service
-
-#### qos
-
-```kotlin
-qos: Qos = Qos.Background
-```
-
-The type is `Qos`, not `QualityOfService`, and the values/default shown in an earlier draft
-of this doc (`HIGH`/`DEFAULT`/`LOW`) don't exist. **Currently a no-op on both platforms** —
-`NativeTaskScheduler` (iOS) only logs it ("iOS manages priority automatically"); nothing reads
-it to actually influence scheduling today. Accepted for forward API compatibility; don't rely
-on it to affect real task priority yet — use `TaskRequest.priority`/`isHeavyTask` instead,
-which do have real effect.
-
-**Values:** `Qos.UserInteractive`, `Qos.UserInitiated`, `Qos.Background` (default),
-`Qos.Utility`.
-
-**Platform Support:** — (no-op on both; see above)
-
 ---
 
 ## Platform Support Matrix
 
 ### Triggers
 
-| Trigger | Android | iOS | Notes |
+| Trigger | Android | JVM | Notes |
 |---------|---------|-----|-------|
 | `OneTime` | ✅ | ✅ | Full support |
-| `Periodic` | ✅ | ✅ | 15-min minimum; `runImmediately` + drift correction |
-| `Exact` | ✅ | ⚠️ | Android: AlarmManager. iOS: best-effort via UNNotification |
-| `Windowed` | ✅ | ⚠️ | iOS: OS picks the start time; `latest` enforced as a deadline — stale work is skipped |
+| `Periodic` | ✅ | ✅ | 15-min minimum on Android; fixed interval on the JVM |
+| `Exact` | ✅ | ⚠️ | Android: AlarmManager. JVM: best effort — nothing wakes the process |
+| `Windowed` | ✅ | ✅ | The window end is enforced as a deadline on both |
 | `ContentUri` | ✅ | ❌ | Android only |
 | `BatteryLow` | ❌ | ❌ | **Removed** — use `SystemConstraint.ALLOW_LOW_BATTERY` |
 | `BatteryOkay` | ❌ | ❌ | **Removed** — use `SystemConstraint.REQUIRE_BATTERY_NOT_LOW` |
@@ -841,20 +774,22 @@ pre-refactor shape (`networkType`, `requiresBatteryNotLow`, `requiresStorageNotL
 2026-09-02; none of those fields exist. They were superseded by `SystemConstraint`,
 `TaskRequest.priority`, and the separate `ExistingPolicy` parameter respectively.
 
-| Constraint | Android | iOS | Notes |
+| Constraint | Android | JVM | Notes |
 |------------|---------|-----|-------|
-| requiresNetwork | ✅ | ✅ | Full support |
-| requiresUnmeteredNetwork | ✅ | ✅ | iOS: enforced for chain steps and standalone tasks alike |
-| requiresCharging | ✅ | ⚠️ | iOS: honored unconditionally (OS-level flag) for tasks with a static Info.plist identifier + `isHeavyTask=true`, and for dynamic-queue tasks when **every** task currently pending in the queue requires charging. For a queue mixing charging and non-charging tasks, enforced only if the host app has opted in to `UIDevice.batteryMonitoringEnabled` — the library never toggles that flag itself. Hosts that don't opt in see the mixed-queue case silently unenforced — tracked gap, see `docs/ROADMAP.md` |
-| `systemConstraints`: `REQUIRE_BATTERY_NOT_LOW` / `ALLOW_LOW_BATTERY` | ✅ | ✅ | iOS: via `NSProcessInfo.processInfo().lowPowerModeEnabled`, for both chain steps and standalone tasks |
-| `systemConstraints`: `ALLOW_LOW_STORAGE` | ✅ | ❌ | iOS has no storage-pressure constraint API — structurally not supported |
-| `systemConstraints`: `DEVICE_IDLE` | ✅ | ❌ | iOS has no Doze-equivalent — structurally not supported |
-| allowWhileIdle | ✅ | ❌ | Android only — no Doze-equivalent on iOS to bypass |
-| isHeavyTask | ✅ | ✅ | Full support |
-| backoffPolicy / backoffDelayMs | ✅ | ✅ | iOS: wired into standalone-task retry timing when explicitly set (default behavior unchanged — retry on the next opportunistic wake) |
+| requiresNetwork | ✅ | ❌ | The JVM backend declares no OS-level network constraint |
+| requiresUnmeteredNetwork | ✅ | ❌ | The JVM backend declares no OS-level network constraint |
+| requiresCharging | ✅ | ❌ | The JVM backend declares no OS-level charging constraint |
+| `systemConstraints`: `REQUIRE_BATTERY_NOT_LOW` / `ALLOW_LOW_BATTERY` | ✅ | ❌ | The JVM backend declares no OS-level battery constraint |
+| `systemConstraints`: `ALLOW_LOW_STORAGE` | ✅ | ❌ | The JVM backend declares no OS-level storage constraint |
+| `systemConstraints`: `DEVICE_IDLE` | ✅ | ❌ | The JVM backend declares no OS-level idle constraint |
+| allowWhileIdle | ✅ | ❌ | Android only |
+| isHeavyTask | ✅ | ❌ | Android only — the JVM backend has no foreground-service mode |
+| backoffPolicy / backoffDelayMs | ✅ | ✅ | Full support |
 | maxRetries | ✅ | ✅ | Full support |
-| qos | — | ⚠️ | Logged only on iOS ("iOS manages priority automatically"); currently a no-op on both platforms |
-| exactAlarmIOSBehavior | N/A | ✅ | iOS-only field, ignored on Android |
+
+The JVM column mirrors the capability table of the JVM backend - a backend that declares a
+capability must be able to satisfy it, and one that does not is rejected with an explicit
+unsupported result. See [`docs/jvm-backend.md`](jvm-backend.md).
 
 ---
 
@@ -964,38 +899,29 @@ TaskRequest(
 
 ### 3. Respect Platform Limitations
 
-**iOS BGAppRefreshTask - 25 seconds max:**
+**Android:**
 ```kotlin
-// Keep workers fast
-class QuickSyncWorker : IosWorker {
-    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
-        withTimeout(20_000) {
-            // Complete within 20 seconds
-        }
-        return WorkerResult.Success()
-    }
-}
-```
-
-**For longer work, use heavy task mode:**
-```kotlin
+// Keep workers fast, or run them as a foreground service
 scheduler.enqueue(
     id = "long-task",
     trigger = TaskTrigger.OneTime(),
     workerClassName = "LongWorker",
-    constraints = Constraints(
-        isHeavyTask = true // iOS: BGProcessingTask
-    )
+    constraints = Constraints(isHeavyTask = true)
 )
 ```
+
+**JVM:**
+the JVM backend runs the work in the consumer's own process, so a long-running worker
+delays every other task. Keep the workers short, or give the application its own
+executor.
 
 ---
 
 ### 4. Test on Both Platforms
 
 Different behavior:
-- Android: Predictable, testable with ADB commands
-- iOS: Opportunistic, best tested on physical devices
+- Android: OS-managed, testable with ADB commands
+- JVM: In-process, testable with a plain unit test
 
 ---
 

@@ -53,7 +53,6 @@ class WorkerProcessorDuplicateKeyTest {
         WorkerInfo(
             name = name,
             className = ClassName("dev.brewkits.test", className),
-            bgTaskId = "",
             aliases = aliases
         )
 

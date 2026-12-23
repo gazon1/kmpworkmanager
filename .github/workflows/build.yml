@@ -16,7 +16,7 @@ on:
       - '.mailmap'
   workflow_dispatch:
 
-# Cancel superseded runs from the same branch — saves macOS minutes.
+# Cancel superseded runs from the same branch — saves runner minutes.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -57,6 +57,88 @@ jobs:
             kmpworker-ksp/build/reports/tests/
             kmpworker-ksp/build/test-results/
           retention-days: 7
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # HTTP module on the JVM. The Android engine is covered by the Robolectric
+  # job below; this one pins the JVM (OkHttp) engine behaviour: streaming,
+  # cancellation, timeouts, TLS/error mapping and partial-file cleanup.
+  # ───────────────────────────────────────────────────────────────────────────
+  http-jvm-tests:
+    name: HTTP JVM tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: chmod +x gradlew
+      - name: HTTP JVM tests
+        run: ./gradlew :kmpworker-http:jvmTest
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-jvm-test-results
+          path: |
+            kmpworker-http/build/reports/tests/jvmTest/
+            kmpworker-http/build/test-results/jvmTest/
+          retention-days: 7
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # KSP consumer compilation. Builds a standalone consumer project against the
+  # *published* KSP processor, for both supported targets (JVM and Android),
+  # and asserts that the generated worker factories resolve the workers.
+  # ───────────────────────────────────────────────────────────────────────────
+  ksp-consumer:
+    name: KSP consumer compilation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run the KSP consumer against the publication
+        run: scripts/test-ksp-consumer.sh
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Compose Desktop sample. The Android sample is assembled by the demo-builds
+  # job below; this one pins the desktop (JVM backend) target.
+  # ───────────────────────────────────────────────────────────────────────────
+  compose-desktop:
+    name: Compose Desktop build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: chmod +x gradlew
+      - name: Compile the Compose Desktop target
+        run: ./gradlew :composeApp:compileKotlinJvm
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Platform boundary guard. Fails when an Apple / Kotlin-Native dependency
+  # leaks into the platform-neutral Core or the supported Android/JVM modules.
+  # ───────────────────────────────────────────────────────────────────────────
+  platform-boundary:
+    name: Platform dependency boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: chmod +x gradlew
+      - name: Verify no Apple dependencies leak into the supported artifacts
+        run: ./gradlew verifySupportedPlatforms
 
   external-backend:
     name: Published Core backend sample
@@ -127,6 +209,19 @@ jobs:
       - name: Verify published Android facade and Core boundary
         run: ./gradlew testAndroidFacadePublicationVerification
 
+  # Release tooling. scripts/release-version.sh decides which version the release
+  # workflow writes into gradle.properties, the README coordinates, the changelog and
+  # the git tag, so its rules (strict MAJOR.MINOR.PATCH, the major release after 3.x,
+  # no downgrade, no re-publish) are asserted here rather than discovered while a
+  # release is being cut.
+  release-tooling:
+    name: Release version rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Release version calculation tests
+        run: scripts/test-release-version.sh
+
   # ───────────────────────────────────────────────────────────────────────────
   # Android unit tests (Robolectric). Cheap — runs on every commit.
   # ───────────────────────────────────────────────────────────────────────────
@@ -174,16 +269,13 @@ jobs:
   #   30 — Android 11 (scoped storage, background restrictions)
   #   33 — Android 13 (notification permission)
   #   35 — Android 15 (FGS type enforcement, exact-alarm policy)
-  # macOS runners are used because they have nested-virt enabled for the
-  # x86_64 emulator. KVM enablement (Linux) is kept as a no-op safety net in
-  # case the matrix is moved later.
+  # Linux x86_64 runners run the x86_64 system images natively via KVM.
+  # KVM enablement is a no-op safety net in case the matrix is moved later.
   # ───────────────────────────────────────────────────────────────────────────
   android-instrumented-tests:
     name: Android instrumented (API ${{ matrix.api-level }})
-    # Ubuntu (x86_64) + KVM hardware acceleration. GitHub's macos-latest runners
-    # moved to Apple Silicon (aarch64), where an x86_64 AVD can't boot
-    # ("Avd's CPU Architecture 'x86_64' is not supported ... on aarch64 host").
-    # Linux x86_64 hosts run x86_64 system images natively and faster via KVM.
+    # Ubuntu (x86_64) + KVM hardware acceleration: Linux x86_64 hosts run the
+    # x86_64 system images natively and faster via KVM.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

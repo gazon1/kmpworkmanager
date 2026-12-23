@@ -4,7 +4,7 @@ package dev.brewkits.kmpworkmanager.sample
  * Interface representing the current operating platform.
  */
 interface Platform {
-    /** The name and version of the operating system (e.g., "Android 14", "iOS 17.0"). */
+    /** The name and version of the operating system (e.g., "Android 14"). */
     val name: String
 }
 
