@@ -209,6 +209,19 @@ jobs:
       - name: Verify published Android facade and Core boundary
         run: ./gradlew testAndroidFacadePublicationVerification
 
+  # Release tooling. scripts/release-version.sh decides which version the release
+  # workflow writes into gradle.properties, the README coordinates, the changelog and
+  # the git tag, so its rules (strict MAJOR.MINOR.PATCH, the major release after 3.x,
+  # no downgrade, no re-publish) are asserted here rather than discovered while a
+  # release is being cut.
+  release-tooling:
+    name: Release version rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Release version calculation tests
+        run: scripts/test-release-version.sh
+
   # ───────────────────────────────────────────────────────────────────────────
   # Android unit tests (Robolectric). Cheap — runs on every commit.
   # ───────────────────────────────────────────────────────────────────────────

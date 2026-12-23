@@ -50,36 +50,24 @@ jobs:
       # ── 3. Compute new version ────────────────────────────────────────────────
       - name: Compute new version
         id: version
+        # The dispatch inputs reach the shell through the environment, never through
+        # `${{ }}` interpolation into the script body. scripts/release-version.sh then
+        # validates them against a strict MAJOR.MINOR.PATCH pattern and against the
+        # release policy (major release after 3.x, no downgrade, no re-publish) before a
+        # single character of them reaches gradle.properties, the README, the changelog
+        # or the git tag.
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          CURRENT=$(grep '^VERSION_NAME=' gradle.properties | cut -d= -f2)
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-          if [[ -n "${{ inputs.version }}" ]]; then
-            # An explicit version wins over the computed bump. It still has to respect the
-            # major-release rule: the first release after the 3.x line is a major one.
-            NEW="${{ inputs.version }}"
-            IFS='.' read -r NEW_MAJOR _ _ <<< "$NEW"
-            if [[ "$NEW_MAJOR" -lt 4 && "$MAJOR" -lt 4 ]]; then
-              echo "::error::The Core extraction and the iOS removal require a major release for the first release after 3.x."
-              exit 1
-            fi
-          else
-            # The Core split changes the public Constraints/BackendConfiguration ABI.
-            # Require the first release after the 3.x line to be a major release.
-            if [[ "$MAJOR" -lt 4 && "${{ inputs.bump_type }}" != "major" ]]; then
-              echo "::error::The Core extraction and the iOS removal require bump_type=major for the first release after 3.x."
-              exit 1
-            fi
-            case "${{ inputs.bump_type }}" in
-              major) NEW="$((MAJOR + 1)).0.0" ;;
-              minor) NEW="${MAJOR}.$((MINOR + 1)).0" ;;
-              patch) NEW="${MAJOR}.${MINOR}.$((PATCH + 1))" ;;
-            esac
-          fi
+          set -euo pipefail
+          CURRENT=$(sed -n 's/^VERSION_NAME=//p' gradle.properties | tr -d '[:space:]')
+          NEW=$(CURRENT_VERSION="$CURRENT" scripts/release-version.sh)
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "new=$NEW"         >> "$GITHUB_OUTPUT"
           echo "tag=v${NEW}"      >> "$GITHUB_OUTPUT"
-          echo "bump_type=${{ inputs.bump_type }}" >> "$GITHUB_OUTPUT"
-          echo "Bumping $CURRENT → $NEW (${{ inputs.bump_type }})"
+          echo "bump_type=$BUMP_TYPE" >> "$GITHUB_OUTPUT"
+          echo "Bumping $CURRENT -> $NEW ($BUMP_TYPE)"
 
       # ── 4. Bump version in gradle.properties + README ────────────────────────
       #
@@ -94,10 +82,13 @@ jobs:
       # newest version, telling Ktor 2 users to pin the one release they cannot use. If
       # you widen this pattern, re-check that line first.
       - name: Bump version
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new }}
         run: |
-          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${{ steps.version.outputs.new }}/" gradle.properties
+          set -euo pipefail
+          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=$NEW_VERSION/" gradle.properties
           sed -i -E \
-            "s#(implementation\(\"dev\.brewkits:kmpworkmanager(-core|-http|-testing|-jvm)?:)[0-9]+\.[0-9]+\.[0-9]+#\1${{ steps.version.outputs.new }}#g" \
+            "s#(implementation\(\"dev\.brewkits:kmpworkmanager(-core|-http|-testing|-jvm)?:)[0-9]+\.[0-9]+\.[0-9]+#\1$NEW_VERSION#g" \
             README.md kmpworker-core/README.md kmpworker-jvm/README.md
           echo "gradle.properties now contains:"
           grep VERSION_NAME gradle.properties
@@ -131,10 +122,12 @@ jobs:
       # something adjacent to what was intended, and produces plausible-looking output while
       # doing it, so nothing fails and nobody notices.
       - name: Generate CHANGELOG
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           git-cliff \
             --config cliff.toml \
-            --tag "${{ steps.version.outputs.tag }}" \
+            --tag "$RELEASE_TAG" \
             --unreleased \
             --prepend CHANGELOG.md
           echo "--- CHANGELOG preview (first 60 lines) ---"
@@ -150,17 +143,20 @@ jobs:
       # "everything since the last real tag", which is exactly this release's commits,
       # and --tag still supplies the version heading/timestamp to print on them.
       - name: Build release notes
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          git-cliff --config cliff.toml --tag "${{ steps.version.outputs.tag }}" --unreleased --strip all > release_notes_body.md
+          git-cliff --config cliff.toml --tag "$RELEASE_TAG" --unreleased --strip all > release_notes_body.md
           {
             echo ""
             echo "## Install"
             echo ""
             echo '```kotlin'
-            echo 'implementation("dev.brewkits:kmpworkmanager:${{ steps.version.outputs.new }}")          // core engine (no Ktor)'
-            echo 'implementation("dev.brewkits:kmpworkmanager-core:${{ steps.version.outputs.new }}")     // Core SPI for JVM backends'
-            echo 'implementation("dev.brewkits:kmpworkmanager-jvm:${{ steps.version.outputs.new }}")     // in-process JVM Desktop backend'
-            echo 'implementation("dev.brewkits:kmpworkmanager-http:${{ steps.version.outputs.new }}")     // optional — Ktor 3 HTTP workers'
+            echo 'implementation("dev.brewkits:kmpworkmanager:'"$NEW_VERSION"'")          // core engine (no Ktor)'
+            echo 'implementation("dev.brewkits:kmpworkmanager-core:'"$NEW_VERSION"'")     // Core SPI for JVM backends'
+            echo 'implementation("dev.brewkits:kmpworkmanager-jvm:'"$NEW_VERSION"'")     // in-process JVM Desktop backend'
+            echo 'implementation("dev.brewkits:kmpworkmanager-http:'"$NEW_VERSION"'")     // optional — Ktor 3 HTTP workers'
             echo '```'
           } >> release_notes_body.md
           echo "--- release notes body ---"
@@ -216,9 +212,11 @@ jobs:
       # ── 8. Verify bundle structure and locate the ZIP ────────────────────────
       - name: Verify bundle
         id: bundle
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.version.outputs.new }}"
+          VERSION="$NEW_VERSION"
           STAGING_DIR="build/maven-central-staging"
           BUNDLE_NAME="kmpworkmanager-maven-central-${VERSION}.zip"
           BUNDLE_PATH="build/distributions/${BUNDLE_NAME}"

@@ -155,8 +155,12 @@ The supported matrix is verified on Linux:
 ```
 
 `verifySupportedPlatforms` runs the platform boundary guard: it fails the build when an
-Apple or Kotlin/Native dependency leaks into the supported artifacts, and it carries its
-own negative and positive regression fixtures.
+Apple or Kotlin/Native dependency leaks into the supported artifacts, when a JVM classpath
+resolves an Android artifact or the Android facade, or when the desktop sample resolves the
+Android engine. Every published artifact of the matrix - Core, the Android facade, the JVM
+backend, the HTTP workers, the annotations, the KSP processor, the test doubles and the
+desktop sample - has its resolved runtime classpath checked. The guard carries its own
+negative and positive regression fixtures.
 
 ---
 

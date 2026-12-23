@@ -325,8 +325,12 @@ Ktor engine; the common worker semantics (streaming, checksums, cancellation, pa
 policy) are unchanged.
 
 **A platform boundary guard.** `./gradlew verifySupportedPlatforms` fails the build when an
-Apple or Kotlin/Native dependency leaks into the supported artifacts, and carries its own
-negative and positive regression fixtures.
+Apple or Kotlin/Native dependency leaks into the supported artifacts. It inspects the
+resolved runtime classpath of every published artifact of the matrix - Core, the Android
+facade, the JVM backend, the HTTP workers, the annotations, the KSP processor, the test
+doubles and the desktop sample - so a JVM classpath that pulls in AndroidX or the Android
+facade fails the build too. The guard carries its own negative and positive regression
+fixtures.
 
 ## Previous releases
 
