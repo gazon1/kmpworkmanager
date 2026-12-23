@@ -1,11 +1,14 @@
 name: CI
 
 on:
-  # main only, and only for changes that can actually affect the build.
+  # main only for pushes, and every pull request targeting main.
   #
-  # Verification occurs on main or when manually dispatched on a topic branch.
+  # A pull request is always verified: the branch protection on main requires the
+  # `PR gate (all checks)` status, so the workflow has to run for pull requests even
+  # when the change is documentation only - `paths-ignore` is deliberately not applied
+  # there, otherwise the required status would never be reported.
   #
-  # Run it by hand on a branch with workflow_dispatch when you want it before merging.
+  # On a topic branch the workflow can still be started by hand with workflow_dispatch.
   push:
     branches: [ main ]
     paths-ignore:
@@ -14,6 +17,8 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - '.mailmap'
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 # Cancel superseded runs from the same branch — saves macOS minutes.
@@ -260,3 +265,49 @@ jobs:
           path: |
             composeApp/build/outputs/apk/**/*.apk
           retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # PR gate (all checks) — the status the branch protection on main requires.
+  #
+  # It aggregates every job of this workflow: it runs even when one of them failed
+  # (`always()`), and it only succeeds when all of them actually succeeded. A failed,
+  # cancelled or unexpectedly skipped job makes the gate fail, so the required status
+  # is always reported and never reports success for a broken build.
+  # ───────────────────────────────────────────────────────────────────────────
+  pr-gate:
+    name: PR gate (all checks)
+    runs-on: ubuntu-latest
+    needs:
+      - common-tests
+      - external-backend
+      - db-scheduler-spike
+      - static-analysis
+      - android-unit-tests
+      - android-instrumented-tests
+      - demo-builds
+    if: always()
+    steps:
+      - name: Verify every required job succeeded
+        env:
+          COMMON_TESTS: ${{ needs.common-tests.result }}
+          EXTERNAL_BACKEND: ${{ needs.external-backend.result }}
+          DB_SCHEDULER_SPIKE: ${{ needs.db-scheduler-spike.result }}
+          STATIC_ANALYSIS: ${{ needs.static-analysis.result }}
+          ANDROID_UNIT_TESTS: ${{ needs.android-unit-tests.result }}
+          ANDROID_INSTRUMENTED_TESTS: ${{ needs.android-instrumented-tests.result }}
+          DEMO_BUILDS: ${{ needs.demo-builds.result }}
+        run: |
+          failed=0
+          for job in COMMON_TESTS EXTERNAL_BACKEND DB_SCHEDULER_SPIKE STATIC_ANALYSIS \
+                     ANDROID_UNIT_TESTS ANDROID_INSTRUMENTED_TESTS DEMO_BUILDS; do
+            result="${!job}"
+            if [ "$result" != "success" ]; then
+              echo "::error::$job did not succeed (result: $result)"
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::not every required check passed"
+            exit 1
+          fi
+          echo "every required check passed"
