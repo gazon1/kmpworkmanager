@@ -11,6 +11,7 @@ import java.time.Clock
 import java.time.Instant as JavaInstant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -25,6 +26,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 
 /**
@@ -73,6 +75,32 @@ class JvmRecurrenceTest {
         ): WorkerResult {
             runs++
             return onRun(runs)
+        }
+    }
+
+    /**
+     * A worker that waits for a gate before it finishes - a run that is still in flight.
+     *
+     * The gate is released by the test, so the run can be held open for as long as the test
+     * needs it: no sleeping, no guessing how long a worker takes.
+     */
+    private class GateRunner(private val gate: CompletableDeferred<Unit>, private val clock: Clock) : JvmTaskRunner {
+        var runs: Int = 0
+            private set
+
+        var lastRunAtMs: Long = 0
+            private set
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs++
+            lastRunAtMs = clock.millis()
+            gate.await()
+            return WorkerResult.Success()
         }
     }
 
@@ -401,5 +429,121 @@ class JvmRecurrenceTest {
 
         val armed = engine.query(emptySet(), emptySet(), setOf(TaskState.Kind.ENQUEUED))
         assertEquals(listOf("job"), armed.map { it.id }, "the recurrence is no longer armed")
+    }
+
+    @Test
+    fun `the next occurrence is not lost while the worker is still running`() = runTest {
+        // The successor is derived after the run - but a run that is still in flight must not
+        // cost the task its next occurrence either. The worker is held open across the
+        // boundary it was started at, and the next boundary still comes.
+        val gate = CompletableDeferred<Unit>()
+        val clock = VirtualClock(testScheduler)
+        val runner = GateRunner(gate, clock)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run at its boundary")
+        assertEquals(epochMs("1970-01-01T03:00:00Z"), runner.lastRunAtMs)
+
+        // The worker is still running. Nothing else may start, and nothing may be lost.
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "a second execution started while the worker was running")
+
+        gate.complete(Unit)
+        runCurrent()
+
+        // The next boundary is the next 03:00 - a day later, not an interval after the run
+        // and not a lost occurrence.
+        val boundary = epochMs("1970-01-02T03:00:00Z")
+        advanceTimeBy((boundary - clock.millis() - 1).milliseconds)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task ran before its next boundary")
+
+        advanceTimeBy(2.milliseconds)
+        runCurrent()
+        assertEquals(2, runner.runs, "the next occurrence was lost while the worker was running")
+    }
+
+    @Test
+    fun `a keep arriving while the worker is running keeps the next occurrence`() = runTest {
+        // The successor scheduling has to cooperate with the arming policy: a KEEP that
+        // arrives while the worker is still running must not take the loop - and with it the
+        // next occurrence - away.
+        val gate = CompletableDeferred<Unit>()
+        val clock = VirtualClock(testScheduler)
+        val runner = GateRunner(gate, clock)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run at its boundary")
+
+        // A second arming under KEEP, with another rule, while the worker is still running.
+        engine.schedule(
+            plan(rule = RecurrenceRule.Daily(5, 0), zone = utc, policy = ExistingPolicy.KEEP)
+        )
+        runCurrent()
+        assertEquals(1, runner.runs, "the kept task ran at the other rule's boundary")
+
+        gate.complete(Unit)
+        runCurrent()
+
+        // The original boundary is still the one that comes next.
+        val boundary = epochMs("1970-01-02T03:00:00Z")
+        advanceTimeBy((boundary - clock.millis() - 1).milliseconds)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task ran before its next boundary")
+
+        advanceTimeBy(2.milliseconds)
+        runCurrent()
+        assertEquals(2, runner.runs, "the next occurrence was lost by the keep")
+    }
+
+    @Test
+    fun `a periodic task keeps its interval instead of moving to a wall-clock boundary`() = runTest {
+        // The two schedules are two different intentions. A periodic task counts elapsed time:
+        // armed at 09:07 it runs a day later at 09:07, and it never drifts to a "daily at
+        // 03:00" boundary - the calendar calculator is never asked about it at all.
+        val clock = VirtualClock(testScheduler, baseMs = epochMs("2026-10-06T09:07:00Z"))
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(
+            JvmSinglePlan(
+                id = "job",
+                workerKey = "worker",
+                inputJson = null,
+                schedule = JvmSchedule.Periodic(
+                    intervalMs = 24.hours.inWholeMilliseconds,
+                    runImmediately = false
+                ),
+                constraints = Constraints(),
+                tags = emptySet(),
+                deadlineEpochMillis = null,
+                policy = ExistingPolicy.REPLACE
+            )
+        )
+        runCurrent()
+
+        advanceTimeBy(23.hours + 59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs, "the periodic task ran before its interval")
+
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the periodic task did not run after its interval")
+        assertEquals(
+            epochMs("2026-10-07T09:07:00Z"),
+            clock.millis(),
+            "the periodic task moved to a calendar boundary"
+        )
     }
 }
