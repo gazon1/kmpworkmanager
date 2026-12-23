@@ -59,6 +59,7 @@ table: an absent capability means the operation is rejected with
 | `TASK_QUERY` | `GUARANTEED` | In-memory registry, valid for the lifetime of the process. |
 | `EXECUTION_HISTORY` | `BEST_EFFORT` | In-memory history; it is gone when the process exits. |
 | `TASK_CHAINS` | `BEST_EFFORT` | Steps run in order, the workers of one step run in parallel; a worker that asks for a retry is retried on its own, the chain is not run again. |
+| `CALENDAR_RECURRENCE` | `BEST_EFFORT` | Runs at a wall-clock boundary, in-process: the boundary comes from Core's `RecurrenceCalculator`, the wait is a coroutine timer. No exact wall-clock guarantee while the process sleeps or the system clock is changed - missed boundaries are not replayed and a timer that was already pending may fire late. See [Calendar recurrence](#calendar-recurrence). |
 
 ### Not supported
 

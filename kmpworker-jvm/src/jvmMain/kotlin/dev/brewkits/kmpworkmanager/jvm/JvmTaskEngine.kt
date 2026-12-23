@@ -998,6 +998,11 @@ internal class JvmTaskEngine(
             val skipped = stage.size - runnable.size
             val outcomes = runStage(plan, runnable, previousOutput)
             retries += outcomes.sumOf { it.retries }
+            if (outcomes.any { it.deadlineExceeded }) {
+                // A worker of this stage got past its deadline while it was retrying: it is
+                // skipped, not failed, and the stages that depend on it do not run either.
+                return deadlineOutcome(index, retries)
+            }
             val failure = outcomes.firstOrNull { it.result is WorkerResult.Failure }
             if (failure != null) {
                 val failed = failure.result as WorkerResult.Failure
@@ -1014,13 +1019,7 @@ internal class JvmTaskEngine(
             if (skipped > 0) {
                 // A worker of this stage was past its deadline: the stage did not complete,
                 // and the steps that depend on it must not run either.
-                return RunOutcome(
-                    WorkerResult.Failure("Deadline exceeded"),
-                    status = ExecutionStatus.SKIPPED,
-                    completedSteps = index,
-                    errorMessage = "Deadline exceeded",
-                    retries = retries
-                )
+                return deadlineOutcome(index, retries)
             }
             previousOutput = outcomes
                 .mapNotNull { (it.result as? WorkerResult.Success)?.data }
@@ -1032,6 +1031,20 @@ internal class JvmTaskEngine(
             retries = retries
         )
     }
+
+    /**
+     * The outcome of a chain that stops at a deadline.
+     *
+     * A worker that was past its deadline is skipped, not failed: the chain ends with
+     * [ExecutionStatus.SKIPPED], and the steps that depend on it do not run.
+     */
+    private fun deadlineOutcome(index: Int, retries: Int) = RunOutcome(
+        WorkerResult.Failure("Deadline exceeded"),
+        status = ExecutionStatus.SKIPPED,
+        completedSteps = index,
+        errorMessage = "Deadline exceeded",
+        retries = retries
+    )
 
     /** Runs the workers of one stage in parallel and returns their outcomes. */
     private suspend fun runStage(
@@ -1068,6 +1081,11 @@ internal class JvmTaskEngine(
             // A cancelled chain starts no further attempt - not even when the worker
             // swallowed the cancellation and asked for a retry.
             currentCoroutineContext().ensureActive()
+            // The deadline belongs to this worker, and it is checked before every attempt:
+            // a backoff that ends after the deadline must not produce a stale run.
+            if (isExpired(step.deadlineMs)) {
+                return WorkerOutcome(WorkerResult.Failure("Deadline exceeded"), attempt, deadlineExceeded = true)
+            }
             val result = try {
                 runner.run(chainId, step.workerKey, input, attempt)
             } catch (cause: CancellationException) {
@@ -1262,7 +1280,14 @@ private data class RunOutcome(
 /** The outcome of one chain worker: its result and the retries it needed. */
 private data class WorkerOutcome(
     val result: WorkerResult,
-    val retries: Int
+    val retries: Int,
+    /**
+     * Whether the worker was skipped because its own deadline had passed.
+     *
+     * A skip is not a failure: the chain reports it as [ExecutionStatus.SKIPPED], and the
+     * stages that depend on it do not run.
+     */
+    val deadlineExceeded: Boolean = false
 )
 
 /** The outcome of an immediate run request. */

@@ -392,14 +392,24 @@ class JvmBackend(
      * This is the counterpart of a recurring schedule: "something changed locally, deliver it
      * now". A recurring task can be armed *and* run immediately.
      *
-     * A call made while an execution of the task is already in flight - the recurring loop's
-     * or an earlier run-now's - is **coalesced** into that execution: no second execution
-     * starts, and the running one satisfies the request. A task id is therefore never
-     * executed twice at the same time, and several run-nows during one execution all end up
-     * in that single execution.
+     * A task id is never executed twice at the same time. What a run-now does with an
+     * execution that is already in flight depends on that execution:
+     *
+     * - An **immediate** run in flight - an earlier run-now - satisfies the request: no
+     *   second execution starts, and the request is coalesced into the running one.
+     * - A **recurring** execution in flight cannot satisfy it: the worker may already have
+     *   read its data. The run is **queued** and starts as soon as that execution is over.
+     *   Several run-nows during one recurring execution are coalesced into that single
+     *   queued run, and it never runs next to the execution it was queued behind.
+     *
+     * A queued run is dropped by a cancel, a replace and a close.
      *
      * A run-now asked for while the task is only waiting for its next period starts an
      * execution at once; the recurring schedule is not touched.
+     *
+     * The deadline of the request applies here as well: a task whose deadline has passed is
+     * not started by a run-now either - the run is refused with
+     * [RejectionReason.DEADLINE_ALREADY_PASSED].
      */
     fun runNow(taskId: String): BackendResult<Unit> {
         notReady()?.let { return it }

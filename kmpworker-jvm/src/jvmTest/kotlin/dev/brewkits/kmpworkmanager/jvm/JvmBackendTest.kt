@@ -22,6 +22,7 @@ import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import java.io.File
 import java.time.Clock
 import java.time.Instant as JavaInstant
 import java.time.ZoneId
@@ -45,6 +46,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -456,8 +458,14 @@ class JvmBackendTest {
 
     @Test
     fun `a task whose deadline passed is skipped`() = runTest {
+        // The deadline is a wall-clock moment, so the test owns the clock: the task is
+        // expired from the start, without asking the system what time it is.
+        val clock = MovableClock(baseMs = 1_000_000)
         val worker = RecordingWorker { WorkerResult.Success() }
-        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        val runtime = BackendRuntime.create(
+            JvmBackend(clock = clock, scope = backgroundScope),
+            factoryOf(worker)
+        )
         try {
             assertIs<BackendResult.Success<ScheduleReceipt>>(
                 runtime.operations.enqueue(
@@ -465,7 +473,7 @@ class JvmBackendTest {
                         "expired",
                         TaskTrigger.OneTime(),
                         "Echo",
-                        deadlineEpochMillis = System.currentTimeMillis() - 1_000
+                        deadlineEpochMillis = 999_000
                     )
                 )
             )
@@ -600,7 +608,9 @@ class JvmBackendTest {
     @Test
     fun `a chain step past its deadline is skipped and the dependent steps do not run`() = runTest {
         val ran = mutableListOf<String>()
-        val backend = JvmBackend(scope = backgroundScope)
+        // The deadline is measured against the clock the backend was given: the step is
+        // expired from the start, without asking the system what time it is.
+        val backend = JvmBackend(clock = MovableClock(baseMs = 1_000_000), scope = backgroundScope)
         val runtime = BackendRuntime.create(
             backend,
             KeyedFactory { key ->
@@ -615,7 +625,7 @@ class JvmBackendTest {
                         "chain",
                         listOf(
                             listOf(TaskRequest("First")),
-                            listOf(TaskRequest("Second", deadlineMs = System.currentTimeMillis() - 1_000)),
+                            listOf(TaskRequest("Second", deadlineMs = 999_000)),
                             listOf(TaskRequest("Third"))
                         )
                     )
@@ -963,7 +973,7 @@ class JvmBackendTest {
     @Test
     fun `a run-now of a task whose deadline passed is refused`() = runTest {
         val worker = RecordingWorker { WorkerResult.Success() }
-        val backend = JvmBackend(scope = backgroundScope)
+        val backend = JvmBackend(clock = MovableClock(baseMs = 1_000_000), scope = backgroundScope)
         val runtime = BackendRuntime.create(backend, factoryOf(worker))
         try {
             assertIs<BackendResult.Success<ScheduleReceipt>>(
@@ -972,7 +982,7 @@ class JvmBackendTest {
                         "stale",
                         TaskTrigger.OneTime(),
                         "Echo",
-                        deadlineEpochMillis = System.currentTimeMillis() - 1_000
+                        deadlineEpochMillis = 999_000
                     )
                 )
             )
@@ -996,7 +1006,7 @@ class JvmBackendTest {
     @Test
     fun `a run-now of a recurring task whose deadline passed is refused`() = runTest {
         val worker = RecordingWorker { WorkerResult.Success() }
-        val backend = JvmBackend(scope = backgroundScope)
+        val backend = JvmBackend(clock = MovableClock(baseMs = 1_000_000), scope = backgroundScope)
         val runtime = BackendRuntime.create(backend, factoryOf(worker))
         try {
             assertIs<BackendResult.Success<ScheduleReceipt>>(
@@ -1006,7 +1016,7 @@ class JvmBackendTest {
                         rule = RecurrenceRule.Daily(3, 0),
                         zone = TimeZone.UTC,
                         workerKey = "Echo",
-                        deadlineEpochMillis = System.currentTimeMillis() - 1_000
+                        deadlineEpochMillis = 999_000
                     )
                 )
             )
@@ -1027,7 +1037,7 @@ class JvmBackendTest {
     @Test
     fun `a run-now of a task whose deadline is still ahead runs the worker`() = runTest {
         val worker = RecordingWorker { WorkerResult.Success() }
-        val backend = JvmBackend(scope = backgroundScope)
+        val backend = JvmBackend(clock = MovableClock(baseMs = 1_000_000), scope = backgroundScope)
         val runtime = BackendRuntime.create(backend, factoryOf(worker))
         try {
             assertIs<BackendResult.Success<ScheduleReceipt>>(
@@ -1037,7 +1047,7 @@ class JvmBackendTest {
                         // The task waits an hour: only the run-now may run the worker.
                         TaskTrigger.OneTime(initialDelayMs = 3_600_000),
                         "Echo",
-                        deadlineEpochMillis = System.currentTimeMillis() + 3_600_000
+                        deadlineEpochMillis = 1_000_000 + 3_600_000
                     )
                 )
             )
@@ -1294,4 +1304,42 @@ class JvmBackendTest {
             runtime.close()
         }
     }
+
+    // ── The documentation and the declared capabilities agree ────────────────────
+
+    @Test
+    fun `the capability table of the documentation lists every declared capability`() {
+        val documentation = documentationText()
+        val supported = documentation.substringAfter("### Supported").substringBefore("### Not supported")
+        val unsupported = documentation.substringAfter("### Not supported").substringBefore("\n## ")
+
+        val declared = jvmBackendCapabilities.supported
+        assertTrue(declared.isNotEmpty(), "the backend declares no capability at all")
+
+        declared.forEach { support ->
+            val name = support.capability.name
+            val row = assertNotNull(
+                supported.lines().firstOrNull { it.contains("`" + name + "`") },
+                "the capability table does not list " + name
+            )
+            assertTrue(
+                row.contains("`" + support.guarantee.name + "`"),
+                "the capability table promises another guarantee for " + name
+            )
+            assertTrue(
+                !unsupported.contains("`" + name + "`"),
+                name + " is declared as supported and listed as unsupported"
+            )
+        }
+    }
+
+    /** The backend documentation, found next to the module or above it. */
+    private fun documentationText(): String {
+        val start = File(".").absoluteFile
+        val file = generateSequence(start) { it.parentFile }
+            .map { File(it, "docs/jvm-backend.md") }
+            .firstOrNull { it.isFile }
+        return requireNotNull(file) { "docs/jvm-backend.md was not found below " + start.path }.readText()
+    }
+
 }

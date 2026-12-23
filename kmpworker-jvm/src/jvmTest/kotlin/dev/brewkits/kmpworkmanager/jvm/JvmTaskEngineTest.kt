@@ -6,6 +6,9 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
+import java.time.Instant as JavaInstant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
@@ -100,6 +103,62 @@ class JvmTaskEngineTest {
     )
 
     private val hourly = JvmSchedule.Periodic(intervalMs = 3_600_000, initialDelayMs = 3_600_000)
+
+    /**
+     * A clock the test moves by hand.
+     *
+     * A deadline is measured against the clock the backend was given, not against the wall
+     * clock of the machine the test runs on: a test that leans on the wall clock fails on a
+     * slow machine and passes on a fast one.
+     */
+    private class MovableClock(private val baseMs: Long) : Clock() {
+        @Volatile
+        var offsetMs: Long = 0L
+
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+
+        override fun withZone(zone: ZoneId): Clock = this
+
+        override fun instant(): JavaInstant = JavaInstant.ofEpochMilli(millis())
+
+        override fun millis(): Long = baseMs + offsetMs
+    }
+
+    /** A runner that records which worker ran, so a chain can be watched step by step. */
+    private class ChainRunner(private val onRun: suspend (String, Int) -> WorkerResult) : JvmTaskRunner {
+        val runs: MutableList<String> = mutableListOf()
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs += workerKey
+            return onRun(workerKey, attempt)
+        }
+    }
+
+    /**
+     * The chain under test: three stages, each one depending on the one before it.
+     *
+     * The stage in the middle is the worker under test - the one whose deadline may pass
+     * while it waits in its backoff. The stage behind it must not run any more then.
+     */
+    private fun chainPlan(
+        first: JvmChainStep = JvmChainStep("first"),
+        second: JvmChainStep = JvmChainStep("second"),
+        third: JvmChainStep = JvmChainStep("third")
+    ) = JvmChainPlan(
+        id = "chain",
+        steps = listOf(listOf(first), listOf(second), listOf(third)),
+        tags = emptySet(),
+        deadlineEpochMillis = null,
+        policy = ExistingPolicy.KEEP
+    )
+
+    /** The wall clock of the chain tests: an arbitrary, fixed point in time. */
+    private val chainBase = 1_000_000L
 
     @Test
     fun `scheduling the same task twice runs one loop, not two`() = runTest {
@@ -523,4 +582,131 @@ class JvmTaskEngineTest {
         runCurrent()
         assertEquals(0, runner.runs, "a run-now started a task past its deadline")
     }
+
+    @Test
+    fun `a chain worker whose retry backoff crosses its deadline is not run again`() = runTest {
+        val clock = MovableClock(chainBase)
+        val runner = ChainRunner { key, _ ->
+            if (key == "second") WorkerResult.Retry(reason = "later", delayMs = 5_000) else WorkerResult.Success()
+        }
+        val engine = engineFor(this, runner, clock)
+        engine.schedule(
+            chainPlan(second = JvmChainStep("second", deadlineMs = chainBase + 10_000))
+        )
+
+        advanceTimeBy(1.seconds)
+        runCurrent()
+        assertEquals(listOf("first", "second"), runner.runs, "the first attempt did not run")
+
+        // The deadline passes while the worker waits in its backoff.
+        clock.offsetMs = 20_000
+        advanceTimeBy(10.seconds)
+        runCurrent()
+
+        assertEquals(
+            listOf("first", "second"),
+            runner.runs,
+            "the expired chain worker was run again, or a stage behind it ran"
+        )
+        val record = engine.history(10).single()
+        assertEquals(ExecutionStatus.SKIPPED, record.status)
+        assertEquals(null, record.failedStep, "a skipped step is not a failed step")
+        assertEquals(1, record.completedSteps, "the history counts the wrong number of completed steps")
+        assertEquals(3, record.totalSteps)
+    }
+
+    @Test
+    fun `a chain worker whose retryable failure crosses its deadline is not run again`() = runTest {
+        val clock = MovableClock(chainBase)
+        val runner = ChainRunner { key, _ ->
+            if (key == "second") {
+                WorkerResult.Failure("boom", shouldRetry = true)
+            } else {
+                WorkerResult.Success()
+            }
+        }
+        val engine = engineFor(this, runner, clock)
+        engine.schedule(
+            chainPlan(second = JvmChainStep("second", deadlineMs = chainBase + 10_000))
+        )
+
+        advanceTimeBy(1.seconds)
+        runCurrent()
+        assertEquals(listOf("first", "second"), runner.runs, "the first attempt did not run")
+
+        clock.offsetMs = 20_000
+        advanceTimeBy(60.seconds)
+        runCurrent()
+
+        assertEquals(
+            listOf("first", "second"),
+            runner.runs,
+            "the expired chain worker was run again, or a stage behind it ran"
+        )
+        assertEquals(ExecutionStatus.SKIPPED, engine.history(10).single().status)
+    }
+
+    @Test
+    fun `a chain worker is not run again when the deadline is reached exactly`() = runTest {
+        val clock = MovableClock(chainBase)
+        val runner = ChainRunner { key, _ ->
+            if (key == "second") WorkerResult.Retry(reason = "later", delayMs = 5_000) else WorkerResult.Success()
+        }
+        val engine = engineFor(this, runner, clock)
+        engine.schedule(
+            chainPlan(second = JvmChainStep("second", deadlineMs = chainBase + 10_000))
+        )
+
+        advanceTimeBy(1.seconds)
+        runCurrent()
+
+        // now == deadline is already too late: the work would be stale.
+        clock.offsetMs = 10_000
+        advanceTimeBy(10.seconds)
+        runCurrent()
+
+        assertEquals(listOf("first", "second"), runner.runs, "the expired chain worker was run again")
+    }
+
+    @Test
+    fun `a chain whose retries finish before the deadline completes`() = runTest {
+        val clock = MovableClock(chainBase)
+        val runner = ChainRunner { key, attempt ->
+            if (key == "second" && attempt == 0) {
+                WorkerResult.Retry(reason = "later", delayMs = 5_000, attemptCap = 2)
+            } else {
+                WorkerResult.Success()
+            }
+        }
+        val engine = engineFor(this, runner, clock)
+        engine.schedule(
+            chainPlan(second = JvmChainStep("second", deadlineMs = chainBase + 600_000))
+        )
+
+        advanceTimeBy(10.seconds)
+        runCurrent()
+
+        assertEquals(listOf("first", "second", "second", "third"), runner.runs)
+        val record = engine.history(10).single()
+        assertEquals(ExecutionStatus.SUCCESS, record.status)
+        assertEquals(3, record.completedSteps)
+        assertEquals(null, record.failedStep)
+    }
+
+    @Test
+    fun `the deadline of a chain step is not the deadline of the whole chain`() = runTest {
+        val clock = MovableClock(chainBase)
+        val runner = ChainRunner { _, _ -> WorkerResult.Success() }
+        val engine = engineFor(this, runner, clock)
+        engine.schedule(
+            chainPlan(second = JvmChainStep("second", deadlineMs = chainBase + 600_000))
+        )
+
+        advanceTimeBy(1.seconds)
+        runCurrent()
+
+        assertEquals(listOf("first", "second", "third"), runner.runs, "the chain stopped at the step deadline")
+        assertEquals(ExecutionStatus.SUCCESS, engine.history(10).single().status)
+    }
+
 }
