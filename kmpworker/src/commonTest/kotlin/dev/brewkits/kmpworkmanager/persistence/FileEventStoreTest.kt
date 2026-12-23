@@ -78,7 +78,7 @@ class FileEventStoreTest {
         file.lines.add("")
         val truncated = "{\"id\":\"truncated\""
         file.lines.add(truncated)
-        seedEvent(id = "good-2", taskName = "Good2", timestamp = 2_000L)
+        val good2Line = seedEvent(id = "good-2", taskName = "Good2", timestamp = 2_000L)
 
         val eventStore = createStore()
 
@@ -91,6 +91,7 @@ class FileEventStoreTest {
         assertEquals(4, file.lines.size)
         assertEquals(broken, file.lines[1])
         assertEquals(truncated, file.lines[2])
+        assertEquals(good2Line, file.lines[3])
 
         val good1 = json.decodeFromString<StoredEvent>(file.lines[0])
         val good2 = json.decodeFromString<StoredEvent>(file.lines[3])
@@ -355,6 +356,123 @@ class FileEventStoreTest {
         assertEquals(2, eventStore.getUnconsumedEvents().size)
     }
 
+    @Test
+    fun cancellationDuringUnconsumedRead_propagatesToCaller() = runTest {
+        seedEvent(id = "e1", taskName = "E1", timestamp = 1_000L)
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        file.readEntered = entered
+        file.readGate = gate
+        val eventStore = createStore()
+
+        val deferred = async { eventStore.getUnconsumedEvents() }
+        entered.await()
+        deferred.cancel()
+
+        assertFailsWith<CancellationException> { deferred.await() }
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun cancellationDuringCountRead_propagatesToCaller() = runTest {
+        seedEvent(id = "e1", taskName = "E1", timestamp = 1_000L)
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        file.readEntered = entered
+        file.readGate = gate
+        val eventStore = createStore()
+
+        val deferred = async { eventStore.getEventCount() }
+        entered.await()
+        deferred.cancel()
+
+        assertFailsWith<CancellationException> { deferred.await() }
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun cancellationDuringMarkReplace_propagatesToCaller() = runTest {
+        seedEvent(id = "e1", taskName = "E1", timestamp = 1_000L)
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        file.replaceEntered = entered
+        file.replaceGate = gate
+        val eventStore = createStore()
+
+        val deferred = async { eventStore.markEventConsumed("e1") }
+        entered.await()
+        deferred.cancel()
+
+        assertFailsWith<CancellationException> { deferred.await() }
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun cancellationDuringClearOldReplace_propagatesToCaller() = runTest {
+        nowMs = 10_000L
+        seedEvent(id = "old", taskName = "Old", timestamp = nowMs - 2_000L)
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        file.replaceEntered = entered
+        file.replaceGate = gate
+        val eventStore = createStore()
+
+        val deferred = async { eventStore.clearOldEvents(olderThanMs = 1_000L) }
+        entered.await()
+        deferred.cancel()
+
+        assertFailsWith<CancellationException> { deferred.await() }
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun cancellationDuringClearAll_propagatesToCaller() = runTest {
+        seedEvent(id = "e1", taskName = "E1", timestamp = 1_000L)
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        file.clearEntered = entered
+        file.clearGate = gate
+        val eventStore = createStore()
+
+        val deferred = async { eventStore.clearAll() }
+        entered.await()
+        deferred.cancel()
+
+        assertFailsWith<CancellationException> { deferred.await() }
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun successfulCleanupUpdatesTimestampAndSkipsNextRunBeforeInterval() = runTest {
+        nowMs = 1_000_000_000_000L
+        val config = EventStoreConfig(
+            maxEvents = 100,
+            consumedEventRetentionMs = 1_000L,
+            unconsumedEventRetentionMs = Long.MAX_VALUE,
+            autoCleanup = true,
+            cleanupIntervalMs = 60_000L
+        )
+        seedEvent(id = "old-consumed", taskName = "Old", timestamp = nowMs - 2_000L, consumed = true)
+        val eventStore = createStore(config)
+
+        val firstId = eventStore.saveEvent(TaskCompletionEvent("New1", true, "new1"))
+        assertEquals(1, file.replaceCount)
+        val readsAfterFirstCleanup = file.readCount
+
+        nowMs += 1_000L
+        val secondId = eventStore.saveEvent(TaskCompletionEvent("New2", true, "new2"))
+        assertEquals(1, file.replaceCount)
+        assertEquals(readsAfterFirstCleanup, file.readCount)
+
+        nowMs += 61_000L
+        val thirdId = eventStore.saveEvent(TaskCompletionEvent("New3", true, "new3"))
+        assertEquals(readsAfterFirstCleanup + 1, file.readCount)
+        assertEquals(1, file.replaceCount)
+
+        val stored = file.lines.map { json.decodeFromString<StoredEvent>(it) }
+        assertEquals(setOf(firstId, secondId, thirdId), stored.map { it.id }.toSet())
+    }
+
     private fun createStore(
         config: EventStoreConfig = EventStoreConfig(autoCleanup = false)
     ): FileEventStore {
@@ -393,10 +511,18 @@ class FileEventStoreTest {
         var replaceEntered: CompletableDeferred<Unit>? = null
         var replaceGate: CompletableDeferred<Unit>? = null
         var replaceError: Throwable? = null
+        var readCount = 0
+        var readEntered: CompletableDeferred<Unit>? = null
+        var readGate: CompletableDeferred<Unit>? = null
+        var clearEntered: CompletableDeferred<Unit>? = null
+        var clearGate: CompletableDeferred<Unit>? = null
 
         override suspend fun sizeBytes(): Long = lines.sumOf { it.length.toLong() + 1L }
 
         override suspend fun forEachNonBlankLine(action: (String) -> Unit) {
+            readCount += 1
+            readEntered?.complete(Unit)
+            readGate?.await()
             lines.filter { it.isNotBlank() }.forEach(action)
         }
 
@@ -419,6 +545,8 @@ class FileEventStoreTest {
 
         override suspend fun clear() {
             clearCount++
+            clearEntered?.complete(Unit)
+            clearGate?.await()
             lines.clear()
         }
     }
