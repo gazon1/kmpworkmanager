@@ -100,7 +100,7 @@ class EnvelopeSerializationTest {
                     "(task_name, task_instance, task_data, execution_time, picked, version) " +
                     "values (?, ?, ?, ?, 0, 1)"
             ).use { statement ->
-                statement.setString(1, DurableSpikeBackend.ONE_TIME_TASK)
+                statement.setString(1, DurableSpikeBackend.WORK_TASK)
                 statement.setString(2, instanceId)
                 statement.setBytes(3, payload.toByteArray(Charsets.UTF_8))
                 statement.setTimestamp(4, java.sql.Timestamp.from(java.time.Instant.now()))

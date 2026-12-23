@@ -1,8 +1,5 @@
 package dev.brewkits.kmpworkmanager.spike.dbscheduler
 
-import com.github.kagkarlsson.scheduler.task.schedule.FixedDelay
-import com.github.kagkarlsson.scheduler.task.schedule.Schedule
-import com.github.kagkarlsson.scheduler.task.helper.ScheduleAndData
 import kotlinx.serialization.Serializable
 
 /**
@@ -13,10 +10,12 @@ import kotlinx.serialization.Serializable
  * versioned JSON (see [EnvelopeCodec]) so that no Java object graph, Kotlin object graph or lambda
  * ever reaches the database.
  *
- * [ScheduleAndData] is implemented because db-scheduler needs a per-instance schedule for
- * recurring work items. That interface extends `java.io.Serializable`, but the spike never uses
- * Java serialization: the bytes in `task_data` are produced by [EnvelopeSerializer] (JSON) and
- * `EnvelopeSerializationTest` asserts the raw column content is UTF-8 JSON.
+ * The payload is deliberately **not** `java.io.Serializable`: the only bytes that ever reach the
+ * database are produced by [EnvelopeSerializer] (UTF-8 JSON), and `EnvelopeSerializationTest`
+ * asserts the raw column content. The repetition of a periodic item travels *inside* the payload
+ * ([intervalMillis]), so it survives a restart just like the rest of the registration - the same
+ * idea as db-scheduler's "persistent schedule", but without coupling the payload to an engine
+ * interface.
  */
 @Serializable
 data class WorkEnvelope(
@@ -28,12 +27,17 @@ data class WorkEnvelope(
     val dueAtEpochMillis: Long? = null,
     val intervalMillis: Long? = null,
     val attempt: Int = 0,
-) : ScheduleAndData {
+) {
 
-    override fun getSchedule(): Schedule =
-        FixedDelay.ofMillis(intervalMillis ?: DEFAULT_INTERVAL_MILLIS)
+    /** True when the registration repeats itself instead of running once. */
+    fun isPeriodic(): Boolean = triggerKind == TRIGGER_PERIODIC
 
-    override fun getData(): Any = this
+    /** True when the registration runs exactly once and is removed afterwards. */
+    fun isOneTime(): Boolean = triggerKind == TRIGGER_ONE_TIME
+
+    /** The repetition of this registration; null for a one-time item. */
+    fun repetitionMillis(): Long? =
+        if (isPeriodic()) intervalMillis ?: DEFAULT_INTERVAL_MILLIS else null
 
     companion object {
         const val CURRENT_SCHEMA_VERSION: Int = 1

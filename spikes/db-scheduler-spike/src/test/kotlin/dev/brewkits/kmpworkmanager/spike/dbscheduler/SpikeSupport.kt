@@ -6,6 +6,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.sql.DataSource
 
 /** Shared fixtures for the spike tests. */
 object SpikeSupport {
@@ -29,6 +30,40 @@ object SpikeSupport {
             Thread.sleep(25)
         }
         return condition()
+    }
+
+    /**
+     * Inserts a scheduler row directly, bypassing the engine.
+     *
+     * The spike asserts on real SQLite rows, never on mocks. This helper creates the state the
+     * adapter does not own: a row under a foreign task name, or the same instance id registered
+     * under two task names.
+     */
+    fun insertRawRow(
+        dataSource: DataSource,
+        tableName: String = SqliteSchema.TABLE_NAME,
+        taskName: String,
+        taskInstance: String,
+        payload: WorkEnvelope = WorkEnvelope(
+            workId = taskInstance,
+            workerKey = "worker",
+            triggerKind = WorkEnvelope.TRIGGER_ONE_TIME,
+        ),
+        executionTimeMillis: Long = System.currentTimeMillis(),
+    ) {
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "insert into " + tableName +
+                    " (task_name, task_instance, task_data, execution_time, picked, version)" +
+                    " values (?, ?, ?, ?, 0, 1)"
+            ).use { statement ->
+                statement.setString(1, taskName)
+                statement.setString(2, taskInstance)
+                statement.setBytes(3, EnvelopeCodec.encode(payload).toByteArray(Charsets.UTF_8))
+                statement.setTimestamp(4, java.sql.Timestamp.from(java.time.Instant.ofEpochMilli(executionTimeMillis)))
+                statement.executeUpdate()
+            }
+        }
     }
 
     fun testClasspath(): String =

@@ -3,6 +3,9 @@ package dev.brewkits.kmpworkmanager.spike.dbscheduler
 import com.github.kagkarlsson.scheduler.Scheduler
 import com.github.kagkarlsson.scheduler.exceptions.TaskInstanceCurrentlyExecutingException
 import com.github.kagkarlsson.scheduler.exceptions.TaskInstanceNotFoundException
+import com.github.kagkarlsson.scheduler.task.CompletionHandler
+import com.github.kagkarlsson.scheduler.task.ExecutionComplete
+import com.github.kagkarlsson.scheduler.task.ExecutionOperations
 import com.github.kagkarlsson.scheduler.task.TaskInstance
 import com.github.kagkarlsson.scheduler.task.TaskInstanceId
 import com.github.kagkarlsson.scheduler.task.helper.Tasks
@@ -27,19 +30,21 @@ data class EnqueueOutcome(
     val keptExisting: Boolean = false,
     val replaced: Boolean = false,
     val updated: Boolean = false,
+    /** Why the request was refused, see [DurableSpikeBackend]. */
     val rejection: String? = null,
 )
 
 /**
  * Result of a cancel request.
  *
- * The SPI's `cancel(id)` addresses one *user* id, while the engine identifies a row by
- * `(task_name, task_instance)`. When the same user id is registered under more than one scheduler
- * task name the outcome says so explicitly instead of silently picking one of the registrations.
+ * The SPI's `cancel(id)` addresses one *user* id and carries no trigger, while the engine
+ * identifies a row by `(task_name, task_instance)`. The spike registers every id under one task
+ * name, so the id and the row coincide; a second row under a different task name can only come
+ * from another writer, and is reported explicitly instead of being ignored.
  */
 data class CancelOutcome(
     val cancelled: Boolean = false,
-    /** `NOT_FOUND` or `WORK_ITEM_CURRENTLY_EXECUTING`, see [DurableSpikeBackend]. */
+    /** `NOT_FOUND`, `WORK_ITEM_CURRENTLY_EXECUTING` or `AMBIGUOUS_IDENTITY`, see [DurableSpikeBackend]. */
     val rejection: String? = null,
     /** True when the id was registered under more than one scheduler task name. */
     val multipleRegistrations: Boolean = false,
@@ -78,8 +83,20 @@ class DurableSpikeBackend(
 ) : AutoCloseable {
 
     companion object {
-        const val ONE_TIME_TASK: String = "kmp-one-time"
-        const val PERIODIC_TASK: String = "kmp-periodic"
+        /**
+         * The one and only scheduler task name.
+         *
+         * db-scheduler identifies a row by `(task_name, task_instance)`, while the SPI identifies a
+         * work item by `BackendTaskRequest.id` alone and `cancel(id)` carries no trigger. With a
+         * single task name the engine's primary key *is* the SPI contract: one id, one row,
+         * whatever the trigger kind is.
+         *
+         * The task is a custom task whose completion handler is chosen per instance from the
+         * persisted payload: a one-time item is removed after a successful run, a periodic item is
+         * rescheduled with a fixed delay relative to the completion. Both are db-scheduler 17.3.0
+         * public API (`Tasks.custom`, `CompletionHandler`, `ExecutionOperations`).
+         */
+        const val WORK_TASK: String = "kmp-work"
 
         /** Rejection reason: nothing is registered under the given id. */
         const val REJECTION_NOT_FOUND: String = "NOT_FOUND"
@@ -87,25 +104,48 @@ class DurableSpikeBackend(
         /** Rejection reason: the execution is running and cannot be cancelled. */
         const val REJECTION_CURRENTLY_EXECUTING: String = "WORK_ITEM_CURRENTLY_EXECUTING"
 
-        /** Every scheduler task name the adapter maps a user id onto. */
-        val SUPPORTED_TASK_NAMES: List<String> = listOf(ONE_TIME_TASK, PERIODIC_TASK)
+        /** Rejection reason: the id is registered more than once, so no single row can be chosen. */
+        const val REJECTION_AMBIGUOUS_IDENTITY: String = "AMBIGUOUS_IDENTITY"
+
+        /** Rejection reason: the id is registered under a task name this adapter does not own. */
+        const val REJECTION_FOREIGN_REGISTRATION: String = "FOREIGN_REGISTRATION"
+
+        /** Fault-injection label: the registration write has not happened yet. */
+        const val FAULT_BEFORE_WRITE: String = "beforeWrite"
+
+        /** Fault-injection label: the registration write has been committed. */
+        const val FAULT_AFTER_WRITE: String = "afterWrite"
     }
 
     private val bridgeJob: Job = SupervisorJob()
     private val observed = ConcurrentLinkedQueue<ExecutionOutcome>()
     private val scheduler: Scheduler
 
+    /**
+     * Deterministic failure injection point, used by the spike tests only.
+     *
+     * The tests abort an operation at a labelled point and then inspect the real SQLite state, so
+     * that a crash scenario is deterministic instead of a race that has to be caught by luck. The
+     * labels are [FAULT_BEFORE_WRITE] and [FAULT_AFTER_WRITE].
+     */
+    internal var faultInjector: ((String) -> Unit)? = null
+
     init {
         // The schema belongs to the application and must live in the very table the engine is
         // configured with, otherwise the engine would look for a table that does not exist.
         SqliteSchema.initialize(dataSource, config.tableName)
-        val oneTime = Tasks.oneTime<WorkEnvelope>(ONE_TIME_TASK, WorkEnvelope::class.java)
-            .execute { instance, _ -> runWork(instance.data) }
-        val periodic =
-            Tasks.recurringWithPersistentSchedule<WorkEnvelope>(PERIODIC_TASK, WorkEnvelope::class.java)
-                .execute { instance, _ -> runWork(instance.data) }
 
-        scheduler = Scheduler.create(dataSource, listOf(oneTime, periodic))
+        // One task, both trigger kinds. db-scheduler's own one-time and recurring task classes
+        // differ exactly in the completion handler they return, and a custom task may return a
+        // per-instance handler - so the payload decides what happens after a successful run.
+        val work = Tasks.custom<WorkEnvelope>(WORK_TASK, WorkEnvelope::class.java)
+            .onFailure { complete, operations -> onFailure(complete, operations) }
+            .execute { instance, _ ->
+                runWork(instance.data)
+                completionFor(instance.data)
+            }
+
+        scheduler = Scheduler.create(dataSource, listOf(work))
             .serializer(EnvelopeSerializer())
             .tableName(config.tableName)
             .threads(config.threads)
@@ -126,53 +166,32 @@ class DurableSpikeBackend(
     /** Enqueues a work item using the shipped SPI request/policy types. */
     fun enqueue(request: BackendTaskRequest): EnqueueOutcome {
         val envelope = envelopeFor(request)
-        val taskName = taskNameFor(request.trigger)
-        val instance = TaskInstance(taskName, request.id, envelope)
         val executionTime = executionTimeFor(request.trigger)
 
-        // The engine identifies a row by (task_name, task_instance). One user id must not end up as
-        // two independent registrations, so the adapter resolves the id to a single registration
-        // instead of treating the two scheduler task names as two user identities.
-        val foreign = foreignRegistrations(taskName, request.id)
-        if (foreign.isNotEmpty()) {
-            return when (request.policy) {
-                ExistingPolicy.KEEP -> {
-                    // "There is already one of these, do nothing": the existing registration wins,
-                    // even though it was created for a different trigger kind.
-                    EnqueueOutcome(scheduled = false, keptExisting = true)
-                }
-
-                ExistingPolicy.REPLACE, ExistingPolicy.UPDATE -> {
-                    // The trigger kind is part of the schedule, so the previous registration cannot
-                    // keep its schedule across a trigger change. The registration is therefore
-                    // replaced - also for UPDATE, whose "preserve the schedule" promise cannot be
-                    // kept when the schedule kind itself changes.
-                    //
-                    // Removing the old row and writing the new one are two statements on the
-                    // engine's own connections, so this is not atomic: the old registration can
-                    // still start in between. The limitation is recorded in the ADR.
-                    val rejection = foreign.firstNotNullOfOrNull { cancelRegistration(it, request.id) }
-                    if (rejection != null) {
-                        EnqueueOutcome(scheduled = false, rejection = rejection)
-                    } else {
-                        register(instance, taskName, executionTime, request.policy)
-                            .copy(replaced = true, updated = false)
-                    }
-                }
-            }
+        // One user id, one registration. Because every id is registered under the same task name,
+        // the engine's primary key enforces this. The checks below only cover rows this adapter
+        // does not own (the same instance id under a different task name): those are reported,
+        // never guessed and never silently merged.
+        val registrations = registrationsOf(request.id)
+        if (registrations.size > 1) {
+            return EnqueueOutcome(scheduled = false, rejection = REJECTION_AMBIGUOUS_IDENTITY)
+        }
+        if (registrations.any { it != WORK_TASK }) {
+            return EnqueueOutcome(scheduled = false, rejection = REJECTION_FOREIGN_REGISTRATION)
         }
 
-        return register(instance, taskName, executionTime, request.policy)
+        return register(TaskInstance(WORK_TASK, request.id, envelope), executionTime, request.policy)
     }
 
     /** Engine-level registration for one scheduler task name. */
     private fun register(
         instance: TaskInstance<WorkEnvelope>,
-        taskName: String,
         executionTime: Instant,
         policy: ExistingPolicy,
     ): EnqueueOutcome = when (policy) {
         ExistingPolicy.KEEP -> {
+            // "There is already one of these, do nothing": the existing row is not touched at all,
+            // so neither its payload nor its schedule can change.
             val created = scheduler.scheduleIfNotExists(instance, executionTime)
             EnqueueOutcome(scheduled = created, keptExisting = !created)
         }
@@ -182,67 +201,106 @@ class DurableSpikeBackend(
             if (created) {
                 EnqueueOutcome(scheduled = true)
             } else {
-                try {
-                    // Single atomic `update` of the existing row: new data, new execution time.
-                    scheduler.reschedule(TaskInstanceId.of(taskName, instance.id), executionTime, instance.data)
-                    EnqueueOutcome(scheduled = true, replaced = true)
-                } catch (notFound: TaskInstanceNotFoundException) {
-                    // The item was executed and removed between the two statements.
-                    val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
-                    EnqueueOutcome(scheduled = recreated, replaced = recreated)
-                } catch (running: TaskInstanceCurrentlyExecutingException) {
-                    EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
-                }
+                replaceExisting(instance, executionTime)
             }
         }
 
         ExistingPolicy.UPDATE -> {
-            val existing = scheduler.getScheduledExecution(TaskInstanceId.of(taskName, instance.id))
+            val existing = scheduler.getScheduledExecution(TaskInstanceId.of(WORK_TASK, instance.id))
             if (existing.isEmpty) {
                 val created = scheduler.scheduleIfNotExists(instance, executionTime)
                 EnqueueOutcome(scheduled = created)
             } else {
-                try {
-                    // Timer is preserved: only the payload is replaced.
-                    scheduler.reschedule(
-                        TaskInstanceId.of(taskName, instance.id),
-                        existing.get().executionTime,
-                        instance.data,
-                    )
-                    EnqueueOutcome(scheduled = true, updated = true)
-                } catch (notFound: TaskInstanceNotFoundException) {
-                    val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
-                    EnqueueOutcome(scheduled = recreated)
-                } catch (running: TaskInstanceCurrentlyExecutingException) {
-                    EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
+                val current = existing.get().data as WorkEnvelope
+                if (current.isOneTime()) {
+                    // The SPI ignores UPDATE for one-time tasks: it is treated as a replacement.
+                    replaceExisting(instance, executionTime)
+                } else {
+                    updateExisting(instance, existing.get().executionTime, current)
                 }
             }
         }
+    }
+
+    /**
+     * Replaces an existing registration with one atomic `UPDATE`.
+     *
+     * The row is never removed and never re-created, so the id stays registered throughout: there
+     * is no window in which the work item is lost. db-scheduler implements the replacement as a
+     * single statement (`update ... set task_data = ?, execution_time = ?, version = version + 1
+     * where task_name = ? and task_instance = ? and picked = 0`), so a crash either leaves the old
+     * registration or the new one - never nothing.
+     */
+    private fun replaceExisting(
+        instance: TaskInstance<WorkEnvelope>,
+        executionTime: Instant,
+    ): EnqueueOutcome = try {
+        faultInjector?.invoke(FAULT_BEFORE_WRITE)
+        scheduler.reschedule(
+            TaskInstanceId.of(WORK_TASK, instance.id),
+            executionTime,
+            instance.data,
+        )
+        faultInjector?.invoke(FAULT_AFTER_WRITE)
+        EnqueueOutcome(scheduled = true, replaced = true)
+    } catch (notFound: TaskInstanceNotFoundException) {
+        // The item was executed and removed between the two statements.
+        val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
+        EnqueueOutcome(scheduled = recreated, replaced = recreated)
+    } catch (running: TaskInstanceCurrentlyExecutingException) {
+        EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
+    }
+
+    /**
+     * Updates the payload of an existing registration without touching its schedule.
+     *
+     * The next execution time, the trigger kind and the repetition of the existing registration are
+     * preserved, so a request that changes the trigger kind cannot silently re-schedule the work
+     * item. The attempt counter is preserved as well: an update is not a new attempt.
+     */
+    private fun updateExisting(
+        instance: TaskInstance<WorkEnvelope>,
+        existingExecutionTime: Instant,
+        current: WorkEnvelope,
+    ): EnqueueOutcome = try {
+        val preserved = instance.data.copy(
+            triggerKind = current.triggerKind,
+            intervalMillis = current.intervalMillis,
+            dueAtEpochMillis = current.dueAtEpochMillis,
+            attempt = current.attempt,
+        )
+        faultInjector?.invoke(FAULT_BEFORE_WRITE)
+        scheduler.reschedule(
+            TaskInstanceId.of(WORK_TASK, instance.id),
+            existingExecutionTime,
+            preserved,
+        )
+        faultInjector?.invoke(FAULT_AFTER_WRITE)
+        EnqueueOutcome(scheduled = true, updated = true)
+    } catch (notFound: TaskInstanceNotFoundException) {
+        val recreated = scheduler.scheduleIfNotExists(instance, existingExecutionTime)
+        EnqueueOutcome(scheduled = recreated)
+    } catch (running: TaskInstanceCurrentlyExecutingException) {
+        EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
     }
 
     /**
      * Schedules a raw envelope. The spike uses this for engine-level scenarios that the SPI
      * trigger types cannot express (sub-15-minute intervals, deliberately corrupt payloads).
      */
-    fun enqueueEnvelope(envelope: WorkEnvelope, executionTime: Instant): Boolean {
-        val taskName = if (envelope.triggerKind == WorkEnvelope.TRIGGER_PERIODIC) {
-            PERIODIC_TASK
-        } else {
-            ONE_TIME_TASK
-        }
-        return scheduler.scheduleIfNotExists(TaskInstance(taskName, envelope.workId, envelope), executionTime)
-    }
+    fun enqueueEnvelope(envelope: WorkEnvelope, executionTime: Instant): Boolean =
+        scheduler.scheduleIfNotExists(TaskInstance(WORK_TASK, envelope.workId, envelope), executionTime)
 
     /**
      * Cancels a scheduled work item by its stable id.
      *
-     * The user id may be registered under any of the supported scheduler task names, so all of them
-     * are checked. The result is verified against the table instead of assumed: the engine works on
-     * its own connections, and a cancel is only successful when nothing is registered under the id
-     * any more.
+     * The SPI cancels by id and carries no trigger. Every registration of the id is cancelled -
+     * including a row under a task name this adapter does not own - and the result is verified
+     * against the table instead of assumed: the engine works on its own connections, and a cancel
+     * is only successful when nothing is registered under the id any more.
      */
     fun cancel(workId: String): CancelOutcome {
-        val registered = SUPPORTED_TASK_NAMES.filter { isRegistered(it, workId) }
+        val registered = registrationsOf(workId)
         if (registered.isEmpty()) {
             return CancelOutcome(cancelled = false, rejection = REJECTION_NOT_FOUND)
         }
@@ -254,7 +312,7 @@ class DurableSpikeBackend(
             }
         }
 
-        val remaining = SUPPORTED_TASK_NAMES.filter { isRegistered(it, workId) }
+        val remaining = registrationsOf(workId)
         val cancelled = remaining.isEmpty()
         return CancelOutcome(
             cancelled = cancelled,
@@ -263,19 +321,19 @@ class DurableSpikeBackend(
         )
     }
 
-    /** Registrations of the same user id under a different scheduler task name. */
-    private fun foreignRegistrations(taskName: String, workId: String): List<String> =
-        SUPPORTED_TASK_NAMES.filter { it != taskName }.filter { isRegistered(it, workId) }
-
-    /** True when the user id is registered under [taskName]. Read straight from the table. */
-    private fun isRegistered(taskName: String, workId: String): Boolean =
+    /** The task names under which the user id is registered. Read straight from the table. */
+    private fun registrationsOf(workId: String): List<String> =
         dataSource.connection.use { connection ->
             connection.prepareStatement(
-                "select 1 from " + config.tableName + " where task_name = ? and task_instance = ?"
+                "select task_name from " + config.tableName +
+                    " where task_instance = ? order by task_name"
             ).use { statement ->
-                statement.setString(1, taskName)
-                statement.setString(2, workId)
-                statement.executeQuery().use { rs -> rs.next() }
+                statement.setString(1, workId)
+                statement.executeQuery().use { rs ->
+                    val names = mutableListOf<String>()
+                    while (rs.next()) names += rs.getString(1)
+                    names
+                }
             }
         }
 
@@ -297,8 +355,8 @@ class DurableSpikeBackend(
     fun rawRows(): List<RawRow> = dataSource.connection.use { connection ->
         connection.createStatement().use { statement ->
             statement.executeQuery(
-                "select task_name, task_instance, task_data, execution_time, picked, version, " +
-                    "last_success, last_failure, consecutive_failures " +
+                "select task_name, task_instance, task_data, execution_time, picked, " +
+                    "version, last_success, last_failure, consecutive_failures " +
                     "from " + config.tableName + " order by task_name, task_instance"
             ).use { rs ->
                 val rows = mutableListOf<RawRow>()
@@ -320,9 +378,18 @@ class DurableSpikeBackend(
         }
     }
 
-    /** Resolves a scheduled item's payload through the engine's own deserialization path. */
+    /**
+     * Resolves a scheduled item's payload through the engine's own deserialization path.
+     *
+     * An id that is registered more than once is an identity conflict, not a question of which row
+     * to read: the method fails loudly instead of returning an arbitrary payload.
+     */
     fun payloadOf(workId: String): WorkEnvelope? {
-        val row = rawRows().firstOrNull { it.taskInstance == workId } ?: return null
+        val rows = rawRows().filter { it.taskInstance == workId }
+        if (rows.size > 1) {
+            throw AmbiguousRegistrationException(workId, rows.map { it.taskName })
+        }
+        val row = rows.singleOrNull() ?: return null
         return EnvelopeCodec.decode(String(row.taskData, Charsets.UTF_8))
     }
 
@@ -332,6 +399,43 @@ class DurableSpikeBackend(
         bridgeJob.cancel()
         scheduler.stop()
     }
+
+    /**
+     * The completion behaviour of one registration, decided by its persisted payload.
+     *
+     * db-scheduler's own task classes differ exactly here: `OneTimeTask` returns
+     * `OnCompleteRemove` (the row is deleted), `RecurringTask` reschedules with its schedule. A
+     * custom task may return a per-instance completion handler, which is what lets a single task
+     * name serve both kinds.
+     */
+    private fun completionFor(envelope: WorkEnvelope): CompletionHandler<WorkEnvelope> =
+        if (envelope.isPeriodic()) {
+            CompletionHandler<WorkEnvelope> { complete, operations ->
+                // Fixed delay: the next run is one interval after the *completion*.
+                operations.reschedule(complete, nextExecution(complete, envelope))
+            }
+        } else {
+            CompletionHandler.OnCompleteRemove<WorkEnvelope>()
+        }
+
+    /**
+     * The failure behaviour of one registration, decided by its persisted payload.
+     *
+     * A periodic item keeps its own cadence (one interval after the failure); a one-time item is
+     * retried later, like db-scheduler's default one-time failure handler.
+     */
+    private fun onFailure(complete: ExecutionComplete, operations: ExecutionOperations<WorkEnvelope>) {
+        val envelope = complete.execution.taskInstance.data as WorkEnvelope
+        if (envelope.isPeriodic()) {
+            operations.reschedule(complete, nextExecution(complete, envelope))
+        } else {
+            operations.reschedule(complete, complete.timeDone.plus(Tasks.DEFAULT_RETRY_INTERVAL))
+        }
+    }
+
+    /** The next execution time of a periodic registration: one interval after the completion. */
+    private fun nextExecution(complete: ExecutionComplete, envelope: WorkEnvelope): Instant =
+        complete.timeDone.plusMillis(envelope.repetitionMillis() ?: WorkEnvelope.DEFAULT_INTERVAL_MILLIS)
 
     private fun runWork(envelope: WorkEnvelope) {
         val request = BackendExecutionRequest(
@@ -397,11 +501,6 @@ class DurableSpikeBackend(
         else -> throw IllegalArgumentException("Unsupported trigger in spike: " + trigger)
     }
 
-    private fun taskNameFor(trigger: TaskTrigger): String = when (trigger) {
-        is TaskTrigger.Periodic -> PERIODIC_TASK
-        else -> ONE_TIME_TASK
-    }
-
     private fun executionTimeFor(trigger: TaskTrigger): Instant = when (trigger) {
         is TaskTrigger.OneTime -> Instant.now().plusMillis(trigger.initialDelayMs)
         is TaskTrigger.Exact -> Instant.ofEpochMilli(trigger.atEpochMillis)
@@ -409,6 +508,15 @@ class DurableSpikeBackend(
         else -> Instant.now()
     }
 }
+
+/** Raised when one user id is registered more than once, so no single registration can be named. */
+class AmbiguousRegistrationException(
+    val workId: String,
+    val taskNames: List<String>,
+) : IllegalStateException(
+    "Work id '" + workId + "' is registered under several task names (" +
+        taskNames.joinToString(", ") + "). The identity of the work item is ambiguous."
+)
 
 data class RawRow(
     val taskName: String,

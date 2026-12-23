@@ -33,7 +33,7 @@ class SchedulingPolicyTest {
 
             val row = backend.rawRows().single()
             assertEquals("stable-1", row.taskInstance)
-            assertEquals(DurableSpikeBackend.ONE_TIME_TASK, row.taskName)
+            assertEquals(DurableSpikeBackend.WORK_TASK, row.taskName)
             assertEquals("{\"v\":1}", backend.payloadOf("stable-1")?.inputJson)
         } finally {
             backend.close()
@@ -86,7 +86,9 @@ class SchedulingPolicyTest {
     }
 
     @Test
-    fun `UPDATE swaps the payload but preserves the schedule`() {
+    fun `UPDATE on a one-time item is treated as a replacement`() {
+        // The SPI ignores UPDATE for one-time tasks: it is treated as a replacement, so the new
+        // schedule applies and the row is updated in place instead of being removed and re-created.
         val dir = SpikeSupport.freshDir("policy-update")
         val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
         try {
@@ -96,13 +98,60 @@ class SchedulingPolicyTest {
             val outcome = backend.enqueue(oneTime("update-1", "{\"v\":2}", ExistingPolicy.UPDATE, delayMs = 1_000))
 
             assertTrue(outcome.scheduled)
+            assertTrue(outcome.replaced, "UPDATE on a one-time item is a replacement")
+            assertFalse(outcome.updated)
+            val after = backend.rawRows().single()
+            assertEquals(1, backend.rawRows().size, "the row must be updated in place")
+            assertEquals("{\"v\":2}", backend.payloadOf("update-1")?.inputJson)
+            assertTrue(
+                after.executionTimeMillis < before.executionTimeMillis,
+                "the new trigger must move the execution time",
+            )
+            assertTrue(after.version > before.version, "the row must not be deleted and re-created")
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `UPDATE on a periodic item preserves the execution time and the interval`() {
+        val dir = SpikeSupport.freshDir("policy-update-periodic")
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
+        try {
+            backend.enqueue(
+                BackendTaskRequest(
+                    id = "update-periodic-1",
+                    trigger = TaskTrigger.Periodic(intervalMs = 15 * 60 * 1000L, initialDelayMs = 60_000),
+                    workerKey = "worker",
+                    inputJson = """{"v":1}""",
+                    policy = ExistingPolicy.REPLACE,
+                )
+            )
+            val before = backend.rawRows().single()
+
+            val outcome = backend.enqueue(
+                BackendTaskRequest(
+                    id = "update-periodic-1",
+                    trigger = TaskTrigger.Periodic(intervalMs = 30 * 60 * 1000L, initialDelayMs = 5_000),
+                    workerKey = "worker",
+                    inputJson = """{"v":2}""",
+                    policy = ExistingPolicy.UPDATE,
+                )
+            )
+
+            assertTrue(outcome.scheduled)
             assertTrue(outcome.updated)
             val after = backend.rawRows().single()
-            assertEquals("{\"v\":2}", backend.payloadOf("update-1")?.inputJson)
+            assertEquals("""{"v":2}""", backend.payloadOf("update-periodic-1")?.inputJson)
             assertEquals(
                 before.executionTimeMillis,
                 after.executionTimeMillis,
-                "UPDATE must preserve the existing execution time",
+                "UPDATE must preserve the next execution time",
+            )
+            assertEquals(
+                15 * 60 * 1000L,
+                backend.payloadOf("update-periodic-1")?.intervalMillis,
+                "UPDATE must preserve the repetition of the existing registration",
             )
         } finally {
             backend.close()

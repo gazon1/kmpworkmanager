@@ -16,6 +16,7 @@ import java.io.File
  * Usage:
  *   enqueue <dbFile> <workId> <workerKey> <delayMillis>
  *   run     <dbFile> <workId> <markerFile> <holdMillis>
+ *   replace <dbFile> <workId> <delayMillis>
  */
 object CrashHarness {
 
@@ -24,6 +25,7 @@ object CrashHarness {
         when (args.firstOrNull()) {
             "enqueue" -> enqueue(args)
             "run" -> run(args)
+            "replace" -> replace(args)
             else -> error("Unknown mode: ${args.firstOrNull()}")
         }
     }
@@ -71,6 +73,51 @@ object CrashHarness {
         System.out.flush()
         // Stay alive until the parent kills us.
         Thread.sleep(Long.MAX_VALUE)
+    }
+
+    /**
+     * Registers a one-time item and then replaces it with a periodic one, crashing exactly at the
+     * point where the replacement write is about to happen.
+     *
+     * This is the scenario the old design could not survive: the work item was removed first and
+     * created afterwards, so a crash in between lost it. With one task name the replacement is a
+     * single UPDATE, and the item is still registered when the process dies.
+     */
+    private fun replace(args: Array<String>) {
+        val dbFile = File(args[1])
+        val workId = args[2]
+        val delayMillis = args[3].toLong()
+
+        val dataSource = SqliteDataSource(dbFile)
+        val backend = DurableSpikeBackend(dataSource, failingHost())
+        backend.enqueue(
+            BackendTaskRequest(
+                id = workId,
+                trigger = TaskTrigger.OneTime(initialDelayMs = delayMillis),
+                workerKey = "worker",
+                inputJson = "{\"spike\":true}",
+            )
+        )
+        println("registered=$workId")
+        System.out.flush()
+
+        backend.faultInjector = { label ->
+            if (label == DurableSpikeBackend.FAULT_BEFORE_WRITE) {
+                println("crash-at=$label")
+                System.out.flush()
+                Runtime.getRuntime().halt(9)
+            }
+        }
+        backend.enqueue(
+            BackendTaskRequest(
+                id = workId,
+                trigger = TaskTrigger.Periodic(intervalMs = 15 * 60 * 1000L, initialDelayMs = delayMillis),
+                workerKey = "worker",
+                inputJson = "{\"spike\":true}",
+            )
+        )
+        // The replacement must have been interrupted by the fault injector.
+        error("the replacement was expected to crash before the write")
     }
 
     private fun holdingHost(workId: String, markerFile: File, holdMillis: Long) =

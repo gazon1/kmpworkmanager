@@ -3,7 +3,6 @@ package dev.brewkits.kmpworkmanager.spike.dbscheduler
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
-import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,10 +13,10 @@ import kotlin.test.assertTrue
 /**
  * Cancellation by the user id.
  *
- * The SPI cancels by id (`PlatformBackend.cancel(id)`), which carries no trigger. The engine, on
- * the other hand, identifies a row by `(task_name, task_instance)`, so the adapter has to look at
- * every scheduler task name it maps onto - and it may only report a cancel as successful when
- * nothing is registered under the id any more.
+ * The SPI cancels by id (`PlatformBackend.cancel(id)`), which carries no trigger. The adapter
+ * therefore cancels every registration of the id - including a row under a task name it does not
+ * own - and may only report a cancel as successful when nothing is registered under the id any
+ * more.
  */
 class CancellationTest {
 
@@ -66,7 +65,7 @@ class CancellationTest {
         val backend = backendFor("cancel-periodic")
         try {
             backend.enqueue(periodic("cancel-2"))
-            assertEquals(DurableSpikeBackend.PERIODIC_TASK, backend.rawRows().single().taskName)
+            assertEquals(DurableSpikeBackend.WORK_TASK, backend.rawRows().single().taskName)
 
             val outcome = backend.cancel("cancel-2")
 
@@ -137,28 +136,16 @@ class CancellationTest {
     }
 
     @Test
-    fun `cancelling an id registered under both task names reports the identity conflict`() {
-        val backend = backendFor("cancel-ambiguous")
+    fun `cancelling an id registered under two task names reports the identity conflict`() {
+        // The adapter registers every id under one task name, so it cannot produce this state.
+        // Another writer (or an older revision of the spike) can - and then the cancel must not
+        // silently pick one of the rows.
+        val dir = SpikeSupport.freshDir("cancel-ambiguous")
+        val dataSource = SqliteDataSource(SpikeSupport.dbFile(dir))
+        val backend = DurableSpikeBackend(dataSource, RecordingWorker())
         try {
-            // Two registrations for one user id: the state an older adapter (or another writer)
-            // can leave behind. The cancel must not silently pick one of them.
-            val now = Instant.now()
-            backend.enqueueEnvelope(
-                WorkEnvelope(
-                    workId = "ambiguous-1",
-                    workerKey = "worker",
-                    triggerKind = WorkEnvelope.TRIGGER_ONE_TIME,
-                ),
-                now,
-            )
-            backend.enqueueEnvelope(
-                WorkEnvelope(
-                    workId = "ambiguous-1",
-                    workerKey = "worker",
-                    triggerKind = WorkEnvelope.TRIGGER_PERIODIC,
-                ),
-                now,
-            )
+            SpikeSupport.insertRawRow(dataSource, taskName = "foreign-a", taskInstance = "ambiguous-1")
+            SpikeSupport.insertRawRow(dataSource, taskName = "foreign-b", taskInstance = "ambiguous-1")
             assertEquals(2, backend.rawRows().count { it.taskInstance == "ambiguous-1" })
 
             val outcome = backend.cancel("ambiguous-1")
@@ -170,6 +157,24 @@ class CancellationTest {
                 backend.rawRows().count { it.taskInstance == "ambiguous-1" },
                 "every registration of the id must be gone",
             )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling removes a registration under a task name the adapter does not own`() {
+        val dir = SpikeSupport.freshDir("cancel-foreign")
+        val dataSource = SqliteDataSource(SpikeSupport.dbFile(dir))
+        val backend = DurableSpikeBackend(dataSource, RecordingWorker())
+        try {
+            SpikeSupport.insertRawRow(dataSource, taskName = "foreign-a", taskInstance = "foreign-1")
+
+            val outcome = backend.cancel("foreign-1")
+
+            assertTrue(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertFalse(outcome.multipleRegistrations)
+            assertTrue(backend.rawRows().none { it.taskInstance == "foreign-1" })
         } finally {
             backend.close()
         }

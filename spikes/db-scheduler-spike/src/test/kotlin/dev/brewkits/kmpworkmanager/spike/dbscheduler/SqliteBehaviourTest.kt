@@ -66,7 +66,7 @@ class SqliteBehaviourTest {
                 "insert into " + SqliteSchema.TABLE_NAME +
                     " (task_name, task_instance, execution_time, picked, version) values (?, ?, ?, 0, 1)"
             ).use {
-                it.setString(1, "kmp-one-time")
+                it.setString(1, DurableSpikeBackend.WORK_TASK)
                 it.setString(2, "uncommitted")
                 it.setTimestamp(3, java.sql.Timestamp.from(java.time.Instant.now()))
                 it.executeUpdate()
@@ -99,7 +99,7 @@ class SqliteBehaviourTest {
                 "insert into " + SqliteSchema.TABLE_NAME +
                     " (task_name, task_instance, execution_time, picked, version) values (?, ?, ?, 0, 1)"
             ).use {
-                it.setString(1, "kmp-one-time")
+                it.setString(1, DurableSpikeBackend.WORK_TASK)
                 it.setString(2, "locking")
                 it.setTimestamp(3, java.sql.Timestamp.from(java.time.Instant.now()))
                 it.executeUpdate()
