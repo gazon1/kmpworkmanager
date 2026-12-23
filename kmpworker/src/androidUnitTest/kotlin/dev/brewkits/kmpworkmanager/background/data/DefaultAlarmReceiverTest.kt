@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import dev.brewkits.kmpworkmanager.KmpWorkManager
 import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
+import dev.brewkits.kmpworkmanager.awaitWorkManagerStartup
 import dev.brewkits.kmpworkmanager.background.domain.AndroidWorker
 import dev.brewkits.kmpworkmanager.background.domain.AndroidWorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
@@ -61,9 +62,13 @@ class DefaultAlarmReceiverTest {
 
     @After
     fun tearDown() {
-        KmpWorkManager.shutdown()
-        TaskEventManager.resetForTest()
-        KmpWorkManagerRuntime.reset()
+        try {
+            awaitWorkManagerStartup(context)
+        } finally {
+            KmpWorkManager.shutdown()
+            TaskEventManager.resetForTest()
+            KmpWorkManagerRuntime.reset()
+        }
     }
 
     @Test

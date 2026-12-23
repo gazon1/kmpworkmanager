@@ -1,0 +1,1309 @@
+public final class dev/brewkits/kmpworkmanager/backend/BackendCapabilities {
+	public fun <init> (Ljava/util/Set;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSupported ()Ljava/util/Set;
+	public fun hashCode ()I
+	public final fun supportFor (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;)Ldev/brewkits/kmpworkmanager/backend/CapabilitySupport;
+	public final fun supports (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;)Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendCapability : java/lang/Enum {
+	public static final field ALLOW_WHILE_IDLE Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field ALL_TASK_CANCELLATION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field BATTERY_CONSTRAINTS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field BOOT_RECOVERY Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field CHAIN_PROGRESS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field CHARGING_CONSTRAINT Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field CONTENT_URI Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field DEVICE_IDLE Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field EXACT_TIME Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field EXECUTION_HISTORY Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field IMMEDIATE_EXECUTION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field NETWORK_CONSTRAINTS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field ONE_TIME Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field PERIODIC Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field PERIODIC_FLEX Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field PERSISTENT_SCHEDULE Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field PROCESS_DEATH_RECOVERY Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field STORAGE_CONSTRAINTS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TAG_CANCELLATION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TASK_CANCELLATION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TASK_CHAINS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TASK_DEADLINE Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TASK_QUERY Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TASK_STATE_OBSERVATION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field TASK_TAGS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field UNMETERED_NETWORK_CONSTRAINT Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field WINDOWED Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field WORKER_TYPE_CANCELLATION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendChainRequest {
+	public fun <init> (Ljava/lang/String;Ljava/util/List;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/util/List;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/util/List;
+	public final fun component3 ()Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public final fun copy (Ljava/lang/String;Ljava/util/List;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;)Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Ljava/lang/String;Ljava/util/List;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getPolicy ()Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public final fun getSteps ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendConfiguration {
+	public fun <init> ()V
+	public fun <init> (I)V
+	public synthetic fun <init> (IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()I
+	public final fun copy (I)Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;IILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMinBatteryLevelPercent ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendContext {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendExecutionHost;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;)V
+	public final fun component1 ()Ldev/brewkits/kmpworkmanager/backend/BackendExecutionHost;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/backend/BackendLogger;
+	public final fun component3 ()Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;
+	public final fun copy (Ldev/brewkits/kmpworkmanager/backend/BackendExecutionHost;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;)Ldev/brewkits/kmpworkmanager/backend/BackendContext;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendContext;Ldev/brewkits/kmpworkmanager/backend/BackendExecutionHost;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendContext;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConfiguration ()Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;
+	public final fun getExecutionHost ()Ldev/brewkits/kmpworkmanager/backend/BackendExecutionHost;
+	public final fun getLogger ()Ldev/brewkits/kmpworkmanager/backend/BackendLogger;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendDescriptor {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-qhdt4C8 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()I
+	public final fun component4 ()Ljava/lang/String;
+	public final fun copy-M80PLdc (Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public static synthetic fun copy-M80PLdc$default (Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDisplayName ()Ljava/lang/String;
+	public final fun getId-qhdt4C8 ()Ljava/lang/String;
+	public final fun getImplementationVersion ()Ljava/lang/String;
+	public final fun getSpiMajor ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/backend/BackendExecutionHost {
+	public abstract fun execute (Ldev/brewkits/kmpworkmanager/backend/BackendExecutionRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendExecutionRequest {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILdev/brewkits/kmpworkmanager/background/domain/ProgressListener;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILdev/brewkits/kmpworkmanager/background/domain/ProgressListener;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()I
+	public final fun component5 ()Ldev/brewkits/kmpworkmanager/background/domain/ProgressListener;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILdev/brewkits/kmpworkmanager/background/domain/ProgressListener;)Ldev/brewkits/kmpworkmanager/backend/BackendExecutionRequest;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendExecutionRequest;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILdev/brewkits/kmpworkmanager/background/domain/ProgressListener;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendExecutionRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAttempt ()I
+	public final fun getInputJson ()Ljava/lang/String;
+	public final fun getProgressListener ()Ldev/brewkits/kmpworkmanager/background/domain/ProgressListener;
+	public final fun getTaskId ()Ljava/lang/String;
+	public final fun getWorkerKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/backend/BackendLogger {
+	public abstract fun log (Ldev/brewkits/kmpworkmanager/utils/Logger$Level;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendModelsKt {
+	public static final field BACKEND_SPI_MAJOR I
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/backend/BackendOperations {
+	public abstract fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public abstract fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public abstract fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public abstract fun cancelByWorkerKey (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public abstract fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun enqueue (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun flushPendingProgress ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public abstract fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public abstract fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendOperations$DefaultImpls {
+	public static fun cancel (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun cancelAll (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun cancelByTag (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun cancelByWorkerKey (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun clearExecutionHistory (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static fun flushPendingProgress (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun getExecutionHistory (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static fun observeTaskState (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendRejectedException : java/lang/IllegalStateException {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/RejectionReason;Ljava/lang/String;)V
+	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/backend/RejectionReason;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getReason ()Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/backend/BackendResult {
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendResult$Failure : dev/brewkits/kmpworkmanager/backend/BackendResult {
+	public fun <init> (Ljava/lang/Throwable;Z)V
+	public synthetic fun <init> (Ljava/lang/Throwable;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/Throwable;
+	public final fun component2 ()Z
+	public final fun copy (Ljava/lang/Throwable;Z)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Failure;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendResult$Failure;Ljava/lang/Throwable;ZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Failure;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCause ()Ljava/lang/Throwable;
+	public final fun getRetryable ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendResult$Rejected : dev/brewkits/kmpworkmanager/backend/BackendResult {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/RejectionReason;Ljava/lang/String;)V
+	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/backend/RejectionReason;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ldev/brewkits/kmpworkmanager/backend/RejectionReason;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Rejected;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendResult$Rejected;Ldev/brewkits/kmpworkmanager/backend/RejectionReason;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMessage ()Ljava/lang/String;
+	public final fun getReason ()Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendResult$Success : dev/brewkits/kmpworkmanager/backend/BackendResult {
+	public fun <init> (Ljava/lang/Object;)V
+	public final fun component1 ()Ljava/lang/Object;
+	public final fun copy (Ljava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Success;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendResult$Success;Ljava/lang/Object;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Success;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Ljava/lang/Object;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendResult$Unsupported : dev/brewkits/kmpworkmanager/backend/BackendResult {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ljava/lang/String;)V
+	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Unsupported;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendResult$Unsupported;Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendResult$Unsupported;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCapability ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public final fun getMessage ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/backend/BackendRuntime {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/backend/BackendRuntime$Companion;
+	public abstract fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getBackendCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public abstract fun getBackendDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public abstract fun getCompletionEvents ()Lkotlinx/coroutines/flow/SharedFlow;
+	public abstract fun getOperations ()Ldev/brewkits/kmpworkmanager/backend/BackendOperations;
+	public abstract fun getProgressEvents ()Lkotlinx/coroutines/flow/SharedFlow;
+	public abstract fun syncEvents (Ldev/brewkits/kmpworkmanager/persistence/EventStore;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendRuntime$Companion {
+	public final fun create (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/persistence/EventStore;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun create$default (Ldev/brewkits/kmpworkmanager/backend/BackendRuntime$Companion;Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/persistence/EventStore;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendTaskQuery {
+	public fun <init> ()V
+	public fun <init> (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;)V
+	public synthetic fun <init> (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/util/Set;
+	public final fun component2 ()Ljava/util/Set;
+	public final fun component3 ()Ljava/util/Set;
+	public final fun copy (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;)Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getStates ()Ljava/util/Set;
+	public final fun getTags ()Ljava/util/Set;
+	public final fun getWorkerKeys ()Ljava/util/Set;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendTaskRequest {
+	public fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;)V
+	public synthetic fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public final fun component6 ()Ljava/util/Set;
+	public final fun component7 ()Ljava/lang/Long;
+	public final fun component8 ()Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public final fun copy (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;)Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConstraints ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public final fun getDeadlineEpochMillis ()Ljava/lang/Long;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getInputJson ()Ljava/lang/String;
+	public final fun getPolicy ()Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public final fun getTags ()Ljava/util/Set;
+	public final fun getTrigger ()Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public final fun getWorkerKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/CapabilitySupport {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/backend/Guarantee;Ljava/lang/String;)V
+	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/backend/Guarantee;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/backend/Guarantee;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/backend/Guarantee;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/CapabilitySupport;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/CapabilitySupport;Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/backend/Guarantee;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/CapabilitySupport;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCapability ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public final fun getGuarantee ()Ldev/brewkits/kmpworkmanager/backend/Guarantee;
+	public final fun getNote ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/Guarantee : java/lang/Enum {
+	public static final field BEST_EFFORT Ldev/brewkits/kmpworkmanager/backend/Guarantee;
+	public static final field GUARANTEED Ldev/brewkits/kmpworkmanager/backend/Guarantee;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/Guarantee;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/backend/Guarantee;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/backend/PlatformBackend : dev/brewkits/kmpworkmanager/backend/BackendOperations {
+	public abstract fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public abstract fun getDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public abstract fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/PlatformBackend$DefaultImpls {
+	public static fun cancel (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun cancelAll (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun cancelByTag (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun cancelByWorkerKey (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun clearExecutionHistory (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static fun flushPendingProgress (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun getExecutionHistory (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static fun observeTaskState (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public static fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/RejectionReason : java/lang/Enum {
+	public static final field BACKEND_NOT_READY Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static final field DEADLINE_ALREADY_PASSED Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static final field INVALID_REQUEST Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static final field OS_POLICY Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static final field QUOTA Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static final field STORAGE_UNAVAILABLE Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/backend/RejectionReason;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/ScheduleReceipt {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/ScheduleReceipt;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/ScheduleReceipt;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/ScheduleReceipt;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getTaskId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/UnsupportedBackendCapabilityException : java/lang/UnsupportedOperationException {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ljava/lang/String;)V
+	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getCapability ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/BackoffPolicy : java/lang/Enum {
+	public static final field EXPONENTIAL Ldev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;
+	public static final field LINEAR Ldev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/Constraints {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/Constraints$Companion;
+	public fun <init> ()V
+	public fun <init> (ZZZZLdev/brewkits/kmpworkmanager/background/domain/Qos;ZLdev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;JILjava/util/Set;Ljava/util/Map;)V
+	public synthetic fun <init> (ZZZZLdev/brewkits/kmpworkmanager/background/domain/Qos;ZLdev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;JILjava/util/Set;Ljava/util/Map;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Z
+	public final fun component10 ()Ljava/util/Set;
+	public final fun component11 ()Ljava/util/Map;
+	public final fun component2 ()Z
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public final fun component6 ()Z
+	public final fun component7 ()Ldev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;
+	public final fun component8 ()J
+	public final fun component9 ()I
+	public final fun copy (ZZZZLdev/brewkits/kmpworkmanager/background/domain/Qos;ZLdev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;JILjava/util/Set;Ljava/util/Map;)Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/Constraints;ZZZZLdev/brewkits/kmpworkmanager/background/domain/Qos;ZLdev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;JILjava/util/Set;Ljava/util/Map;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAllowWhileIdle ()Z
+	public final fun getBackoffDelayMs ()J
+	public final fun getBackoffPolicy ()Ldev/brewkits/kmpworkmanager/background/domain/BackoffPolicy;
+	public final fun getExtras ()Ljava/util/Map;
+	public final fun getMaxRetries ()I
+	public final fun getQos ()Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public final fun getRequiresCharging ()Z
+	public final fun getRequiresNetwork ()Z
+	public final fun getRequiresUnmeteredNetwork ()Z
+	public final fun getSystemConstraints ()Ljava/util/Set;
+	public fun hashCode ()I
+	public final fun isHeavyTask ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/background/domain/Constraints$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/Constraints$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/Constraints$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/DelegatingWorkerFactory : dev/brewkits/kmpworkmanager/background/domain/WorkerFactory {
+	public fun <init> (Ljava/util/List;)V
+	public fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/EventSyncManager {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/EventSyncManager;
+	public final fun clearOldEvents (Ldev/brewkits/kmpworkmanager/persistence/EventStore;JLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun syncEvents (Ldev/brewkits/kmpworkmanager/persistence/EventStore;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/ExecutionRecord {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;JJJIILjava/lang/Integer;Ljava/lang/String;ILjava/lang/String;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;JJJIILjava/lang/Integer;Ljava/lang/String;ILjava/lang/String;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()Ljava/lang/String;
+	public final fun component11 ()I
+	public final fun component12 ()Ljava/lang/String;
+	public final fun component13 ()Ljava/util/List;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public final fun component4 ()J
+	public final fun component5 ()J
+	public final fun component6 ()J
+	public final fun component7 ()I
+	public final fun component8 ()I
+	public final fun component9 ()Ljava/lang/Integer;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;JJJIILjava/lang/Integer;Ljava/lang/String;ILjava/lang/String;Ljava/util/List;)Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;JJJIILjava/lang/Integer;Ljava/lang/String;ILjava/lang/String;Ljava/util/List;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getCompletedSteps ()I
+	public final fun getDurationMs ()J
+	public final fun getEndedAtMs ()J
+	public final fun getErrorMessage ()Ljava/lang/String;
+	public final fun getFailedStep ()Ljava/lang/Integer;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getRetryCount ()I
+	public final fun getStartedAtMs ()J
+	public final fun getStatus ()Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public final fun getTotalSteps ()I
+	public final fun getWorkerClassNames ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/background/domain/ExecutionRecord$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionRecord;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/ExecutionRecord$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/ExecutionStatus : java/lang/Enum {
+	public static final field ABANDONED Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus$Companion;
+	public static final field FAILURE Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public static final field SKIPPED Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public static final field SUCCESS Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public static final field TIMEOUT Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/ExecutionStatus;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/ExecutionStatus$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/ExistingPolicy : java/lang/Enum {
+	public static final field KEEP Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public static final field REPLACE Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public static final field UPDATE Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+}
+
+public abstract interface annotation class dev/brewkits/kmpworkmanager/background/domain/InternalKmpWorkManagerApi : java/lang/annotation/Annotation {
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/ProgressListener {
+	public abstract fun onProgressUpdate (Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/Qos : java/lang/Enum {
+	public static final field Background Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public static final field UserInitiated Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public static final field UserInteractive Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public static final field Utility Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/Qos;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/QueriedTask {
+	public fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskState;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/background/domain/TaskState;
+	public final fun copy (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskState;)Ldev/brewkits/kmpworkmanager/background/domain/QueriedTask;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/QueriedTask;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskState;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/QueriedTask;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getState ()Ldev/brewkits/kmpworkmanager/background/domain/TaskState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/SchedulerStatus {
+	public fun <init> (ZIILjava/lang/String;J)V
+	public final fun component1 ()Z
+	public final fun component2 ()I
+	public final fun component3 ()I
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()J
+	public final fun copy (ZIILjava/lang/String;J)Ldev/brewkits/kmpworkmanager/background/domain/SchedulerStatus;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/SchedulerStatus;ZIILjava/lang/String;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/SchedulerStatus;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getQueueSize ()I
+	public final fun getTimestamp ()J
+	public final fun getTotalPendingTasks ()I
+	public fun hashCode ()I
+	public final fun isReady ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/SystemConstraint : java/lang/Enum {
+	public static final field ALLOW_LOW_BATTERY Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint;
+	public static final field ALLOW_LOW_STORAGE Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint;
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint$Companion;
+	public static final field DEVICE_IDLE Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint;
+	public static final field REQUIRE_BATTERY_NOT_LOW Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/SystemConstraint;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/SystemConstraint$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/SystemHealthReport {
+	public fun <init> (JIZZJZZZ)V
+	public final fun component1 ()J
+	public final fun component2 ()I
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()J
+	public final fun component6 ()Z
+	public final fun component7 ()Z
+	public final fun component8 ()Z
+	public final fun copy (JIZZJZZZ)Ldev/brewkits/kmpworkmanager/background/domain/SystemHealthReport;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/SystemHealthReport;JIZZJZZZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/SystemHealthReport;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBatteryLevel ()I
+	public final fun getDeviceInDozeMode ()Z
+	public final fun getNetworkAvailable ()Z
+	public final fun getStorageAvailable ()J
+	public final fun getTimestamp ()J
+	public fun hashCode ()I
+	public final fun isCharging ()Z
+	public final fun isLowPowerMode ()Z
+	public final fun isStorageLow ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent$Companion;
+	public fun <init> (Ljava/lang/String;ZLjava/lang/String;Lkotlinx/serialization/json/JsonObject;)V
+	public synthetic fun <init> (Ljava/lang/String;ZLjava/lang/String;Lkotlinx/serialization/json/JsonObject;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Z
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun copy (Ljava/lang/String;ZLjava/lang/String;Lkotlinx/serialization/json/JsonObject;)Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;Ljava/lang/String;ZLjava/lang/String;Lkotlinx/serialization/json/JsonObject;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMessage ()Ljava/lang/String;
+	public final fun getOutputData ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getSuccess ()Z
+	public final fun getTaskName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskEventBus {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskEventBus;
+	public final fun emit (Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;)V
+	public final fun getEvents ()Lkotlinx/coroutines/flow/SharedFlow;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskEventManager {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskEventManager;
+	public final fun emit (Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun initialize (Ldev/brewkits/kmpworkmanager/persistence/EventStore;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskPriority : java/lang/Enum {
+	public static final field CRITICAL Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority$Companion;
+	public static final field HIGH Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public static final field LOW Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public static final field NORMAL Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskPriority$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskProgressBus {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressBus;
+	public final fun clearThrottle (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun emit (Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun getEvents ()Lkotlinx/coroutines/flow/SharedFlow;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;)Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getProgress ()Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public final fun getTaskId ()Ljava/lang/String;
+	public final fun getTaskName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskProgressEvent$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskRequest {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;ZLjava/util/Set;Ljava/lang/Long;Z)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;ZLjava/util/Set;Ljava/lang/Long;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public final fun component4 ()Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public final fun component5 ()Z
+	public final fun component6 ()Ljava/util/Set;
+	public final fun component7 ()Ljava/lang/Long;
+	public final fun component8 ()Z
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;ZLjava/util/Set;Ljava/lang/Long;Z)Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;ZLjava/util/Set;Ljava/lang/Long;ZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConstraints ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public final fun getDeadlineMs ()Ljava/lang/Long;
+	public final fun getInputJson ()Ljava/lang/String;
+	public final fun getMergeOutputFromPreviousStep ()Z
+	public final fun getPriority ()Ldev/brewkits/kmpworkmanager/background/domain/TaskPriority;
+	public final fun getTags ()Ljava/util/Set;
+	public final fun getWorkerClassName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun isIdempotent ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/background/domain/TaskRequest$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskRequest$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public abstract class dev/brewkits/kmpworkmanager/background/domain/TaskState {
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Cancelled : dev/brewkits/kmpworkmanager/background/domain/TaskState {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Cancelled;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Enqueued : dev/brewkits/kmpworkmanager/background/domain/TaskState {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Enqueued;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Failed : dev/brewkits/kmpworkmanager/background/domain/TaskState {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Failed;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Failed;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Failed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMessage ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Kind : java/lang/Enum {
+	public static final field CANCELLED Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static final field ENQUEUED Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static final field FAILED Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static final field RUNNING Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static final field SUCCEEDED Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static final field UNKNOWN Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Running : dev/brewkits/kmpworkmanager/background/domain/TaskState {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Running;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Succeeded : dev/brewkits/kmpworkmanager/background/domain/TaskState {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Succeeded;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Succeeded;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Succeeded;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMessage ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskState$Unknown : dev/brewkits/kmpworkmanager/background/domain/TaskState {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Unknown;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskStateKt {
+	public static final fun getKind (Ldev/brewkits/kmpworkmanager/background/domain/TaskState;)Ldev/brewkits/kmpworkmanager/background/domain/TaskState$Kind;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskStatusDetail {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Long;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()I
+	public final fun component5 ()Ljava/lang/Long;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Long;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TaskStatusDetail;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskStatusDetail;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Long;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskStatusDetail;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getLastError ()Ljava/lang/String;
+	public final fun getLastExecutionTime ()Ljava/lang/Long;
+	public final fun getRetryCount ()I
+	public final fun getState ()Ljava/lang/String;
+	public final fun getTaskId ()Ljava/lang/String;
+	public final fun getWorkerClassName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger {
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger$ContentUri : dev/brewkits/kmpworkmanager/background/domain/TaskTrigger {
+	public fun <init> (Ljava/lang/String;Z)V
+	public synthetic fun <init> (Ljava/lang/String;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Z
+	public final fun copy (Ljava/lang/String;Z)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$ContentUri;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$ContentUri;Ljava/lang/String;ZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$ContentUri;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getTriggerForDescendants ()Z
+	public final fun getUriString ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Exact : dev/brewkits/kmpworkmanager/background/domain/TaskTrigger {
+	public fun <init> (J)V
+	public final fun component1 ()J
+	public final fun copy (J)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Exact;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Exact;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Exact;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAtEpochMillis ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger$OneTime : dev/brewkits/kmpworkmanager/background/domain/TaskTrigger {
+	public fun <init> ()V
+	public fun <init> (J)V
+	public synthetic fun <init> (JILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()J
+	public final fun copy (J)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$OneTime;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$OneTime;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$OneTime;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getInitialDelayMs ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Periodic : dev/brewkits/kmpworkmanager/background/domain/TaskTrigger {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Periodic$Companion;
+	public static final field MIN_INTERVAL_MS J
+	public fun <init> (JLjava/lang/Long;JZ)V
+	public synthetic fun <init> (JLjava/lang/Long;JZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()J
+	public final fun component2 ()Ljava/lang/Long;
+	public final fun component3 ()J
+	public final fun component4 ()Z
+	public final fun copy (JLjava/lang/Long;JZ)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Periodic;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Periodic;JLjava/lang/Long;JZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Periodic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFlexMs ()Ljava/lang/Long;
+	public final fun getInitialDelayMs ()J
+	public final fun getIntervalMs ()J
+	public final fun getRunImmediately ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Periodic$Companion {
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Windowed : dev/brewkits/kmpworkmanager/background/domain/TaskTrigger {
+	public fun <init> (JJ)V
+	public final fun component1 ()J
+	public final fun component2 ()J
+	public final fun copy (JJ)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Windowed;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Windowed;JJILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger$Windowed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEarliest ()J
+	public final fun getLatest ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TaskTriggerHelperKt {
+	public static final fun createConstraints ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public static final fun createTaskTriggerOneTime (J)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public static final fun createTaskTriggerOneTimeSeconds (D)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public static final fun createTaskTriggerPeriodic (JLjava/lang/Long;JZ)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public static synthetic fun createTaskTriggerPeriodic$default (JLjava/lang/Long;JZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public static final fun createTaskTriggerPeriodicSeconds (DDZ)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+	public static synthetic fun createTaskTriggerPeriodicSeconds$default (DDZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook {
+	public abstract fun onChainCompleted (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainCompletedEvent;)V
+	public abstract fun onChainFailed (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainFailedEvent;)V
+	public abstract fun onChainSkipped (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainSkippedEvent;)V
+	public abstract fun onTaskCompleted (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskCompletedEvent;)V
+	public abstract fun onTaskFailed (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskFailedEvent;)V
+	public abstract fun onTaskScheduled (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskScheduledEvent;)V
+	public abstract fun onTaskStarted (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskStartedEvent;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainCompletedEvent {
+	public fun <init> (Ljava/lang/String;ILjava/lang/String;J)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()J
+	public final fun copy (Ljava/lang/String;ILjava/lang/String;J)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainCompletedEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainCompletedEvent;Ljava/lang/String;ILjava/lang/String;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainCompletedEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getDurationMs ()J
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getTotalSteps ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainFailedEvent {
+	public fun <init> (Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;IZ)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()I
+	public final fun component6 ()Z
+	public final fun copy (Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;IZ)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainFailedEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainFailedEvent;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;IZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainFailedEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getError ()Ljava/lang/String;
+	public final fun getFailedStep ()I
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getRetryCount ()I
+	public final fun getWillRetry ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainSkippedEvent {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainSkippedEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainSkippedEvent;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainSkippedEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getReason ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$DefaultImpls {
+	public static fun onChainCompleted (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainCompletedEvent;)V
+	public static fun onChainFailed (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainFailedEvent;)V
+	public static fun onChainSkipped (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$ChainSkippedEvent;)V
+	public static fun onTaskCompleted (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskCompletedEvent;)V
+	public static fun onTaskFailed (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskFailedEvent;)V
+	public static fun onTaskScheduled (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskScheduledEvent;)V
+	public static fun onTaskStarted (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskStartedEvent;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskCompletedEvent {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;ZJLjava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;ZJLjava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Z
+	public final fun component6 ()J
+	public final fun component7 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;ZJLjava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskCompletedEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskCompletedEvent;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;ZJLjava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskCompletedEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getDurationMs ()J
+	public final fun getErrorMessage ()Ljava/lang/String;
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getStepIndex ()Ljava/lang/Integer;
+	public final fun getSuccess ()Z
+	public final fun getTaskName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskFailedEvent {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/String;JI)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/String;JIILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()J
+	public final fun component7 ()I
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/String;JI)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskFailedEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskFailedEvent;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/String;JIILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskFailedEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getDurationMs ()J
+	public final fun getError ()Ljava/lang/String;
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getRetryCount ()I
+	public final fun getStepIndex ()Ljava/lang/Integer;
+	public final fun getTaskName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskScheduledEvent {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()J
+	public final fun component5 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskScheduledEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskScheduledEvent;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskScheduledEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getInitialDelayMs ()J
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getTaskId ()Ljava/lang/String;
+	public final fun getTaskName ()Ljava/lang/String;
+	public final fun getTriggerType ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskStartedEvent {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;J)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;JILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()J
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;J)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskStartedEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskStartedEvent;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook$TaskStartedEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChainId ()Ljava/lang/String;
+	public final fun getPlatform ()Ljava/lang/String;
+	public final fun getStartedAtMs ()J
+	public final fun getStepIndex ()Ljava/lang/Integer;
+	public final fun getTaskName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/Worker {
+	public abstract fun close ()V
+	public abstract fun doWork (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/WorkerEnvironment;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/Worker$DefaultImpls {
+	public static fun close (Ldev/brewkits/kmpworkmanager/background/domain/Worker;)V
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/WorkerDiagnostics {
+	public abstract fun getSchedulerStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getSystemHealth (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getTaskStatus (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/WorkerEnvironment {
+	public fun <init> ()V
+	public fun <init> (Ldev/brewkits/kmpworkmanager/background/domain/ProgressListener;Lkotlin/jvm/functions/Function0;)V
+	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/background/domain/ProgressListener;Lkotlin/jvm/functions/Function0;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getProgressListener ()Ldev/brewkits/kmpworkmanager/background/domain/ProgressListener;
+	public final fun isCancelled ()Lkotlin/jvm/functions/Function0;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/WorkerFactory {
+	public abstract fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/WorkerProgress {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress$Companion;
+	public fun <init> (ILjava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;)V
+	public synthetic fun <init> (ILjava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()I
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/Integer;
+	public final fun copy (ILjava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;ILjava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCurrentStep ()Ljava/lang/Integer;
+	public final fun getMessage ()Ljava/lang/String;
+	public final fun getProgress ()I
+	public final fun getTotalSteps ()Ljava/lang/Integer;
+	public fun hashCode ()I
+	public final fun toDisplayString ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/background/domain/WorkerProgress$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/WorkerProgress$Companion {
+	public final fun forStep (IILjava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public static synthetic fun forStep$default (Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress$Companion;IILjava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerProgress;
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public abstract class dev/brewkits/kmpworkmanager/background/domain/WorkerResult {
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/WorkerResult$Failure : dev/brewkits/kmpworkmanager/background/domain/WorkerResult {
+	public fun <init> (Ljava/lang/String;Z)V
+	public synthetic fun <init> (Ljava/lang/String;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Z
+	public final fun copy (Ljava/lang/String;Z)Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Failure;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Failure;Ljava/lang/String;ZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Failure;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMessage ()Ljava/lang/String;
+	public final fun getShouldRetry ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/WorkerResult$Retry : dev/brewkits/kmpworkmanager/background/domain/WorkerResult {
+	public fun <init> (Ljava/lang/String;Ljava/lang/Long;Ljava/lang/Integer;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Long;Ljava/lang/Integer;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/Long;
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun copy (Ljava/lang/String;Ljava/lang/Long;Ljava/lang/Integer;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Retry;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Retry;Ljava/lang/String;Ljava/lang/Long;Ljava/lang/Integer;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Retry;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAttemptCap ()Ljava/lang/Integer;
+	public final fun getDelayMs ()Ljava/lang/Long;
+	public final fun getReason ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/WorkerResult$Success : dev/brewkits/kmpworkmanager/background/domain/WorkerResult {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;)V
+	public synthetic fun <init> (Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun copy (Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Success;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Success;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/WorkerResult$Success;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getData ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getMessage ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/persistence/EventStore {
+	public abstract fun clearAll (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun clearOldEvents (JLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getEventCount (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getUnconsumedEvents (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun markEventConsumed (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun saveEvent (Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/persistence/EventStoreConfig {
+	public fun <init> ()V
+	public fun <init> (IJJZJJ)V
+	public synthetic fun <init> (IJJZJJILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()I
+	public final fun component2 ()J
+	public final fun component3 ()J
+	public final fun component4 ()Z
+	public final fun component5 ()J
+	public final fun component6 ()J
+	public final fun copy (IJJZJJ)Ldev/brewkits/kmpworkmanager/persistence/EventStoreConfig;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/persistence/EventStoreConfig;IJJZJJILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/persistence/EventStoreConfig;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAutoCleanup ()Z
+	public final fun getCleanupFileSizeThresholdBytes ()J
+	public final fun getCleanupIntervalMs ()J
+	public final fun getConsumedEventRetentionMs ()J
+	public final fun getMaxEvents ()I
+	public final fun getUnconsumedEventRetentionMs ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/persistence/StoredEvent {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/persistence/StoredEvent$Companion;
+	public fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;JZ)V
+	public synthetic fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;JZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;
+	public final fun component3 ()J
+	public final fun component4 ()Z
+	public final fun copy (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;JZ)Ldev/brewkits/kmpworkmanager/persistence/StoredEvent;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/persistence/StoredEvent;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;JZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/persistence/StoredEvent;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConsumed ()Z
+	public final fun getEvent ()Ldev/brewkits/kmpworkmanager/background/domain/TaskCompletionEvent;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getTimestamp ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/persistence/StoredEvent$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/persistence/StoredEvent$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/persistence/StoredEvent;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/persistence/StoredEvent;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/persistence/StoredEvent$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/utils/CustomLogger {
+	public abstract fun log (Ldev/brewkits/kmpworkmanager/utils/Logger$Level;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/utils/LogTags {
+	public static final field ALARM Ljava/lang/String;
+	public static final field CHAIN Ljava/lang/String;
+	public static final field ERROR Ljava/lang/String;
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/utils/LogTags;
+	public static final field PERMISSION Ljava/lang/String;
+	public static final field PUSH Ljava/lang/String;
+	public static final field QUEUE Ljava/lang/String;
+	public static final field SCHEDULER Ljava/lang/String;
+	public static final field TAG_DEBUG Ljava/lang/String;
+	public static final field WORKER Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/utils/Logger {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/utils/Logger;
+	public final fun d (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public final fun d (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;)V
+	public static synthetic fun d$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILjava/lang/Object;)V
+	public static synthetic fun d$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)V
+	public final fun e (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public final fun e (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;)V
+	public static synthetic fun e$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILjava/lang/Object;)V
+	public static synthetic fun e$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)V
+	public final fun i (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public final fun i (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;)V
+	public static synthetic fun i$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILjava/lang/Object;)V
+	public static synthetic fun i$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)V
+	public final fun setCustomLogger (Ldev/brewkits/kmpworkmanager/utils/CustomLogger;)V
+	public final fun setMinLevel (Ldev/brewkits/kmpworkmanager/utils/Logger$Level;)V
+	public final fun v (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public final fun v (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;)V
+	public static synthetic fun v$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILjava/lang/Object;)V
+	public static synthetic fun v$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)V
+	public final fun w (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V
+	public final fun w (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;)V
+	public static synthetic fun w$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;ILjava/lang/Object;)V
+	public static synthetic fun w$default (Ldev/brewkits/kmpworkmanager/utils/Logger;Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/utils/Logger$Level : java/lang/Enum {
+	public static final field DEBUG_LEVEL Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+	public static final field ERROR Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+	public static final field INFO Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+	public static final field VERBOSE Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+	public static final field WARN Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/utils/Logger$Level;
+}
+

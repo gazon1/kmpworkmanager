@@ -24,29 +24,9 @@ kotlin {
         }
     }
     
-    listOf(
-        iosX64(),
-        iosArm64(),
-        iosSimulatorArm64()
-    ).forEach { iosTarget ->
-        iosTarget.binaries.all {
-            freeCompilerArgs += listOf("-Xoverride-konan-properties=min_ios_version=15.0")
-        }
-        iosTarget.binaries.framework {
-            baseName = "ComposeApp"
-            isStatic = true
+    // Legacy iOS sources are retained pending #27–#29. Supported builds use
+    // Android and the JVM Core dependency, which intentionally has no Native variant.
 
-            // Add bundle ID to fix compilation error
-            binaryOption("bundleId", "dev.brewkits.kmpworkmanager.sample.ComposeApp")
-
-            linkerOpts.add("-framework")
-            linkerOpts.add("UserNotifications")
-            
-            // Export the kmpworker project so its classes (like IosBackgroundTaskHandler)
-            // are visible to Swift when importing ComposeApp.
-            export(project(":kmpworker"))
-        }
-    }
     
     sourceSets {
         androidMain.dependencies {

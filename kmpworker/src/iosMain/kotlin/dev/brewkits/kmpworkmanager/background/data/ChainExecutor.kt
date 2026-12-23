@@ -89,6 +89,8 @@ class ChainExecutor(
     internal val networkStateProvider: IosNetworkStateProvider = DefaultIosNetworkStateProvider()
 ) {
 
+    internal var callbackScope: CoroutineScope? = null
+
     // AtomicInt for lock-free isClosed check in synchronous close().
     // compareAndSet(0, 1) ensures only one caller wins the race, avoiding double-flush.
     private val closedFlag = AtomicInt(0)

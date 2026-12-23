@@ -57,7 +57,13 @@ class V330AndroidRegistryHardeningTest {
     fun setUp() = reset()
 
     @After
-    fun tearDown() = reset()
+    fun tearDown() {
+        try {
+            awaitWorkManagerStartup(context)
+        } finally {
+            reset()
+        }
+    }
 
     private fun reset() {
         KmpWorkManager.shutdown()

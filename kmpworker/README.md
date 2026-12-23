@@ -1,11 +1,18 @@
-# KMP WorkManager
+# KMP WorkManager Android Facade
 
 [![Maven Central](https://img.shields.io/maven-central/v/dev.brewkits/kmpworkmanager?label=Maven%20Central)](https://central.sonatype.com/artifact/dev.brewkits/kmpworkmanager)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Kotlin](https://img.shields.io/badge/kotlin-2.1.21-blue.svg?logo=kotlin)](http://kotlinlang.org)
-[![Platform](https://img.shields.io/badge/platform-android%20|%20ios-lightgrey)](https://kotlinlang.org/docs/multiplatform.html)
+[![Platform](https://img.shields.io/badge/platform-android-lightgrey)](https://kotlinlang.org/docs/multiplatform.html)
 
-A robust, production-ready Kotlin Multiplatform library for scheduling and managing background tasks on **Android** and **iOS**.
+The Android compatibility artifact (`dev.brewkits:kmpworkmanager`) provides
+WorkManager and AlarmManager integration and exposes the portable
+[Core SPI and runtime](../kmpworker-core/README.md) transitively.
+Android and JVM Desktop are the supported first-party platforms; JVM backend
+authors consume Core directly.
+
+See the [root README](../README.md) for current installation instructions.
+The sections below document previous releases, including their historical iOS behavior.
 
 ---
 
@@ -392,9 +399,11 @@ Logger.setCustomLogger(null)                // restores Logcat / iOS unified log
 
 The original `Throwable` is passed through to `CustomLogger.log` (not a pre-stringified stack trace).
 
-**Platform output.** Android writes to Logcat; iOS writes to the unified logging system (`os_log`) via Kermit's Apple writer. Formatting and OS-level retention differ by platform and are not guaranteed to be identical. On iOS, log text is passed to `os_log` as a data argument rather than as a format string, so `%`, `%@`, and `%s` in caller-supplied messages are emitted literally and are never interpreted as conversion specifiers.
+**Platform output.** The facade is platform-neutral: it lives in Core (`dev.brewkits:kmpworkmanager-core`) and publishes every record to the sink supplied by the host artifact — `dev.brewkits.kmpworkmanager.utils.PlatformLogSink`, discovered through `java.util.ServiceLoader`. Core therefore pulls in no platform SDK, and the host decides where the text ends up.
 
-**Dependency/version note.** Kermit is pinned at `co.touchlab:kermit:2.0.6`. Newer releases (2.0.8/2.1.0 and 2.2.x) are compiled with Kotlin 2.2/2.3 metadata, which this project's Kotlin 2.1.21 toolchain cannot consume; 2.0.6 is the newest release built with compatible (Kotlin 2.0.x) metadata. The version is centralized in `gradle/libs.versions.toml`.
+On Android the facade registers a sink that writes to Logcat: the caller's tag becomes the Logcat tag, the message text is passed through unchanged, and the original `Throwable` is handed to `android.util.Log` as a throwable. `%`, `%@`, and `%s` in caller-supplied messages are therefore emitted literally and are never interpreted as format specifiers. When no host sink is present (Core used on its own, e.g. on the JVM), records go to stdout.
+
+**Dependency/version note.** Kermit is pinned at `co.touchlab:kermit:2.0.6` and is a Core dependency. Newer releases (2.0.8/2.1.0 and 2.2.x) are compiled with Kotlin 2.2/2.3 metadata, which this project's Kotlin 2.1.21 toolchain cannot consume; 2.0.6 is the newest release built with compatible (Kotlin 2.0.x) metadata. The version is centralized in `gradle/libs.versions.toml`.
 
 **Sample app sink.** The `composeApp` sample demonstrates an application-owned log sink: it configures its own Kermit logger with the platform writer plus a `LogStoreBridge` (a Kermit `LogWriter`) that forwards records into the in-app `LogStore`/log viewer through a bounded, ordered queue with an explicit coroutine scope and `shutdown()` lifecycle. That bridge and the `LogStore`/viewer remain sample-only code; nothing sample-specific is shipped in the library artifact.
 

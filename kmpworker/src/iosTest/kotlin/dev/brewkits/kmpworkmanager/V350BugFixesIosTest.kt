@@ -367,13 +367,13 @@ class V350BugFixesIosTest {
      * from the public API because a task id is caller-supplied and interpolated into log lines
      * verbatim.
      *
-     * The hand-rolled `LoggerPlatform` expect/actual was replaced by Kermit (issue #14). The
-     * default Apple writer is Kermit's `OSLogWriter`; its native cinterop wrapper calls
-     * `os_log_with_type(log, type, "%s", msg)` — a constant `%s` format with the message as the
-     * data argument — so specifiers inside the message are inert, and the Kotlin/Native
-     * C-variadic call lives inside compiled C rather than Kotlin. This test still drives the
-     * real public logger through that native writer; if message text were ever passed as the
-     * format string again, the hostile payloads below would fault and fail the suite.
+     * The logging facade itself was rewritten on top of Kermit (issue #14), but the platform
+     * sink did not move with it: Core is a platform-neutral artifact and publishes every record
+     * to the sink supplied by the host artifact, so the Apple sink is still the `NSLog`-based
+     * `LoggerPlatform` actual. That actual escapes the text before handing it to `NSLog` — every
+     * "%" is doubled — which is what makes the payloads below inert. This test drives the real
+     * public logger through that sink; if message text were ever passed as the format string
+     * again, the hostile payloads below would fault and fail the suite.
      */
     @Test
     fun formatSpecifiersInLogTextAreNotInterpretedAsAFormatString() {
@@ -386,13 +386,14 @@ class V350BugFixesIosTest {
             "100%",
         )
 
-        // Force the native platform writer (no custom logger) at the lowest threshold so every
-        // payload reaches os_log. Reset to the same clean default afterwards for other classes.
+        // Force the platform sink (no custom logger) at the lowest threshold so every
+        // payload reaches the platform writer. Reset to the same clean default afterwards for
+        // other classes.
         Logger.setMinLevel(Logger.Level.VERBOSE)
         Logger.setCustomLogger(null)
         try {
-            // Each call reaches the native writer. If message text were used as the format
-            // string, these read (and %n would write) memory that was never passed as an
+            // Each call reaches the platform writer. If message text were used as the
+            // format string, these read (and %n would write) memory that was never passed as an
             // argument; the process either faults or prints garbage.
             for (text in hostile) {
                 Logger.v(TAG_FORMAT, text)
@@ -405,13 +406,6 @@ class V350BugFixesIosTest {
             Logger.setCustomLogger(null)
             Logger.setMinLevel(Logger.Level.VERBOSE)
         }
-
-        // Surviving the loop is the assertion — a format-string fault aborts the process and
-        // takes the whole suite with it. Assert on the payloads too so the test cannot be
-        // mistaken for an empty one.
-        assertEquals(6, hostile.size)
-        assertTrue(hostile.all { it.contains("%") }, "every payload must carry a specifier")
-    }
 
         // Surviving the loop is the assertion — a format-string fault aborts the process and
         // takes the whole suite with it. Assert on the payloads too so the test cannot be

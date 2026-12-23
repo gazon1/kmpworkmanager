@@ -20,6 +20,24 @@ import dev.brewkits.kmpworkmanager.persistence.IosEventStore
 import dev.brewkits.kmpworkmanager.persistence.IosExecutionHistoryStore
 import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import dev.brewkits.kmpworkmanager.backend.BACKEND_SPI_MAJOR
+import dev.brewkits.kmpworkmanager.backend.BackendCapability
+import dev.brewkits.kmpworkmanager.backend.BackendDescriptor
+import dev.brewkits.kmpworkmanager.backend.BackendId
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.NativeSchedulerBackend
+import dev.brewkits.kmpworkmanager.backend.PlatformBackend
+import dev.brewkits.kmpworkmanager.backend.RuntimeImpl
+import dev.brewkits.kmpworkmanager.backend.iosBackendCapabilities
+import dev.brewkits.kmpworkmanager.backend.iosChainLimitation
+import dev.brewkits.kmpworkmanager.backend.iosTaskLimitation
+import dev.brewkits.kmpworkmanager.backend.KmpWorkManagerRuntime as BackendRuntime
 
 /**
  * iOS service registry — the Koin-free replacement for the old `kmpWorkerModule()`.
@@ -67,50 +85,100 @@ internal class IosServiceRegistry(
         )
     }
 
-    val singleTaskExecutor: SingleTaskExecutor by lazy {
-        SingleTaskExecutor(workerFactory = workerFactory)
-    }
+    private val stopped = atomic(false)
+    private val callbackJob = SupervisorJob()
+    private val callbackScope = CoroutineScope(callbackJob + Dispatchers.Default)
 
-    val chainExecutor: ChainExecutor by lazy {
-        sharedFileStorage?.let {
-            ChainExecutor(
-                workerFactory = workerFactory,
-                onContinuationNeeded = {
-                    IosBackgroundTaskHandler.triggerChainExecutorReschedule(chainExecutor)
-                },
-                fileStorage = it
-            )
-        } ?: ChainExecutor(
+    private val singleExecutor = lazy {
+        SingleTaskExecutor(workerFactory = workerFactory).also { it.callbackScope = callbackScope }
+    }
+    val singleTaskExecutor: SingleTaskExecutor get() = singleExecutor.value
+
+    private val chainStorage = lazy { sharedFileStorage ?: IosFileStorage() }
+    private val chain = lazy {
+        ChainExecutor(
             workerFactory = workerFactory,
-            // Resolved lazily inside the callback, exactly as the Koin module's `get()` did.
-            // The lambda runs at continuation time, long after this initializer completes.
             onContinuationNeeded = {
                 IosBackgroundTaskHandler.triggerChainExecutorReschedule(chainExecutor)
-            }
+            },
+            fileStorage = chainStorage.value
+        ).also { it.callbackScope = callbackScope }
+    }
+    val chainExecutor: ChainExecutor get() = chain.value
+
+    private val dispatcherStorage = lazy { sharedFileStorage ?: IosFileStorage() }
+    private val dispatcher = lazy {
+        DynamicTaskDispatcher(singleTaskExecutor = singleTaskExecutor, fileStorage = dispatcherStorage.value)
+            .also { it.callbackScope = callbackScope }
+    }
+    val dynamicTaskDispatcher: DynamicTaskDispatcher get() = dispatcher.value
+
+    private val schedulerStorage = lazy {
+        sharedFileStorage ?: IosFileStorage(
+            config = IosFileStorageConfig(diskSpaceBufferBytes = config.minFreeDiskSpaceBytes)
         )
     }
-
-    val dynamicTaskDispatcher: DynamicTaskDispatcher by lazy {
-        sharedFileStorage?.let {
-            DynamicTaskDispatcher(singleTaskExecutor = singleTaskExecutor, fileStorage = it)
-        } ?: DynamicTaskDispatcher(singleTaskExecutor = singleTaskExecutor)
-    }
-
-    val backgroundTaskScheduler: BackgroundTaskScheduler by lazy {
-        sharedFileStorage?.let {
-            NativeTaskScheduler(
-                additionalPermittedTaskIds = additionalTaskIds,
-                diskSpaceBufferBytes = config.minFreeDiskSpaceBytes,
-                singleTaskExecutor = singleTaskExecutor,
-                chainExecutor = chainExecutor,
-                fileStorage = it
-            )
-        } ?: NativeTaskScheduler(
+    private val nativeScheduler = lazy {
+        NativeTaskScheduler(
             additionalPermittedTaskIds = additionalTaskIds,
             diskSpaceBufferBytes = config.minFreeDiskSpaceBytes,
             singleTaskExecutor = singleTaskExecutor,
-            chainExecutor = chainExecutor
+            chainExecutor = chainExecutor,
+            fileStorage = schedulerStorage.value,
+            scope = callbackScope
         )
+    }
+    private val backend = NativeSchedulerBackend(
+        descriptor = BackendDescriptor(BackendId("ios"), "iOS BGTaskScheduler / persisted queue", BACKEND_SPI_MAJOR),
+        capabilities = iosBackendCapabilities,
+        schedulerProvider = { nativeScheduler.value },
+        onClose = {
+            try {
+                closeServices()
+            } finally {
+                KmpWorkManager.release(this)
+            }
+        },
+        taskLimitation = { request -> iosTaskLimitation(request, InfoPlistReader.isTaskIdPermitted(request.id)) },
+        chainLimitation = ::iosChainLimitation,
+        cancelLimitation = { id ->
+            if (schedulerStorage.value.chainExists(id)) {
+                BackendResult.Unsupported(
+                    BackendCapability.TASK_CANCELLATION, "Cancel iOS chains by tag or worker key"
+                )
+            } else null
+        },
+        flushProgress = { if (chain.isInitialized()) chainStorage.value.flushAllPendingProgress() }
+    )
+    val runtime = RuntimeImpl(backend, workerFactory, config, backend)
+    val backgroundTaskScheduler: BackgroundTaskScheduler get() = runtime.legacyScheduler
+
+    fun stop() {
+        if (!stopped.compareAndSet(false, true)) return
+        runtime.stopAccepting()
+        callbackJob.cancel()
+        if (singleExecutor.isInitialized()) singleExecutor.value.cleanup()
+    }
+
+    private suspend fun closeServices() {
+        stop()
+        callbackJob.join()
+        // The chain executor closes its own storage. Close every other initialized store,
+        // including a partially constructed chain's storage, once.
+        val chainOwnedStorage = chainStorage.takeIf { chain.isInitialized() }?.value
+        val otherStores = listOfNotNull(
+            sharedFileStorage,
+            chainStorage.takeIf { it.isInitialized() }?.value,
+            dispatcherStorage.takeIf { it.isInitialized() }?.value,
+            schedulerStorage.takeIf { it.isInitialized() }?.value
+        ).distinct().filter { it !== chainOwnedStorage }
+        try {
+            if (chain.isInitialized()) chain.value.close()
+        } finally {
+            for (store in otherStores) {
+                runCatching { store.close() }.onFailure { Logger.w("KmpWorkManager", "Storage close failed", it) }
+            }
+        }
     }
 
     val eventStore: EventStore by lazy { IosEventStore() }
@@ -137,6 +205,7 @@ internal class IosServiceRegistry(
     fun createEagerServices() {
         TaskEventManager.initialize(eventStore)
         KmpWorkManagerRuntime.setHistoryStore(executionHistoryStore)
+        runtime.start()
     }
 }
 
@@ -167,9 +236,18 @@ internal class IosServiceRegistry(
  * error rather than silently misbehaving at background-task time.
  */
 object KmpWorkManager {
+    /** Creates an independent runtime using a caller-supplied backend. */
+    suspend fun create(
+        backend: PlatformBackend,
+        workerFactory: WorkerFactory,
+        config: KmpWorkManagerConfig = KmpWorkManagerConfig(),
+        eventStore: EventStore? = null
+    ): BackendRuntime = BackendRuntime.create(backend, workerFactory, config, eventStore)
+
     // AtomicRef gives both visibility and atomicity for the check-then-set in initialize(),
     // matching the idiom already used by TaskEventManager.
     private val registryRef = atomic<IosServiceRegistry?>(null)
+    private val initLock = SynchronizedObject()
 
     /**
      * Initializes KMP WorkManager.
@@ -211,7 +289,7 @@ object KmpWorkManager {
         config: KmpWorkManagerConfig = KmpWorkManagerConfig(),
         iosTaskIds: Set<String> = emptySet(),
         appGroupIdentifier: String? = null
-    ) {
+    ) = synchronized(initLock) {
         if (registryRef.value != null) {
             Logger.w("KmpWorkManager", "Already initialized - ignoring duplicate call")
             return
@@ -277,13 +355,8 @@ object KmpWorkManager {
             additionalTaskIds = iosTaskIds,
             appGroupIdentifier = appGroupIdentifier
         )
-        // Publish first, then create the eager services, so a losing racer never runs the
-        // global registration side effects a second time.
-        if (!registryRef.compareAndSet(null, created)) {
-            Logger.w("KmpWorkManager", "Already initialized - ignoring duplicate call")
-            return
-        }
         created.createEagerServices()
+        registryRef.value = created
 
         Logger.i("KmpWorkManager", "✅ Initialized (no DI framework required)")
     }
@@ -302,13 +375,24 @@ object KmpWorkManager {
      * reinitializing with a different configuration.
      */
     fun shutdown() {
-        if (registryRef.getAndSet(null) == null) return
-        // Release the global side-channel registrations too. TaskEventManager.initialize()
-        // is first-call-wins, so leaving the claim in place would make a later
-        // initialize() silently keep this dead registry's store.
-        TaskEventManager.releaseStore()
-        KmpWorkManagerRuntime.clearHistoryStore()
-        Logger.i("KmpWorkManager", "✅ Shutdown complete")
+        val current = synchronized(initLock) {
+            registryRef.value?.also {
+                it.stop()
+                release(it)
+            }
+        } ?: return
+        // This compatibility method can be called on the iOS main thread. Drain the
+        // cancelled callbacks and flush progress asynchronously, so a worker's main-thread
+        // finally block can finish. The suspending runtime.close() awaits full cleanup.
+        CoroutineScope(Dispatchers.Default).launch { current.runtime.close() }
+    }
+
+    internal fun release(owner: IosServiceRegistry) = synchronized(initLock) {
+        if (registryRef.compareAndSet(owner, null)) {
+            TaskEventManager.releaseStore()
+            KmpWorkManagerRuntime.clearHistoryStore()
+            Logger.i("KmpWorkManager", "✅ Shutdown complete")
+        }
     }
 
     internal fun requireRegistry(): IosServiceRegistry = registryRef.value ?: error(
@@ -331,6 +415,8 @@ object KmpWorkManager {
  * `IosBackgroundTaskHandler` from its `BGTaskScheduler` registration closures.
  */
 class KmpWorkManagerInstance internal constructor(private val registry: IosServiceRegistry) {
+    /** Strict backend operations, capabilities and instance lifecycle. */
+    val runtime: BackendRuntime get() = registry.runtime
 
     /** Background task scheduler for enqueuing and managing tasks. */
     val backgroundTaskScheduler: BackgroundTaskScheduler get() = registry.backgroundTaskScheduler
