@@ -1,0 +1,177 @@
+package dev.brewkits.kmpworkmanager.spike.dbscheduler
+
+import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Cancellation by the user id.
+ *
+ * The SPI cancels by id (`PlatformBackend.cancel(id)`), which carries no trigger. The engine, on
+ * the other hand, identifies a row by `(task_name, task_instance)`, so the adapter has to look at
+ * every scheduler task name it maps onto - and it may only report a cancel as successful when
+ * nothing is registered under the id any more.
+ */
+class CancellationTest {
+
+    private fun oneTime(id: String, delayMs: Long = 600_000) = BackendTaskRequest(
+        id = id,
+        trigger = TaskTrigger.OneTime(initialDelayMs = delayMs),
+        workerKey = "worker",
+        policy = ExistingPolicy.REPLACE,
+    )
+
+    private fun periodic(id: String, delayMs: Long = 600_000) = BackendTaskRequest(
+        id = id,
+        trigger = TaskTrigger.Periodic(intervalMs = 15 * 60 * 1000L, initialDelayMs = delayMs),
+        workerKey = "worker",
+        policy = ExistingPolicy.REPLACE,
+    )
+
+    private fun backendFor(name: String, worker: RecordingWorker = RecordingWorker()): DurableSpikeBackend {
+        val dir = SpikeSupport.freshDir(name)
+        return DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), worker)
+    }
+
+    @Test
+    fun `cancelling a scheduled one time task removes it`() {
+        val backend = backendFor("cancel-one-time")
+        try {
+            backend.enqueue(oneTime("cancel-1"))
+            assertEquals(1, backend.rawRows().size)
+
+            val outcome = backend.cancel("cancel-1")
+
+            assertTrue(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertNull(outcome.rejection)
+            assertFalse(outcome.multipleRegistrations)
+            assertTrue(
+                backend.rawRows().none { it.taskInstance == "cancel-1" },
+                "no registration may be left behind after a successful cancel",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling a scheduled periodic task removes it`() {
+        val backend = backendFor("cancel-periodic")
+        try {
+            backend.enqueue(periodic("cancel-2"))
+            assertEquals(DurableSpikeBackend.PERIODIC_TASK, backend.rawRows().single().taskName)
+
+            val outcome = backend.cancel("cancel-2")
+
+            assertTrue(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertNull(outcome.rejection)
+            assertTrue(
+                backend.rawRows().none { it.taskInstance == "cancel-2" },
+                "no registration may be left behind after a successful cancel",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling an id that was never scheduled reports NOT_FOUND`() {
+        val backend = backendFor("cancel-missing")
+        try {
+            val outcome = backend.cancel("never-scheduled")
+
+            assertFalse(outcome.cancelled)
+            assertEquals(DurableSpikeBackend.REJECTION_NOT_FOUND, outcome.rejection)
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling a running task reports that it is currently executing`() {
+        val worker = RecordingWorker(blockMillis = 60_000)
+        val backend = backendFor("cancel-running", worker)
+        try {
+            backend.enqueue(oneTime("cancel-running", delayMs = 0))
+            backend.start()
+            assertTrue(
+                worker.started.await(20, TimeUnit.SECONDS),
+                "the worker must start before the cancel is attempted",
+            )
+
+            val outcome = backend.cancel("cancel-running")
+
+            assertFalse(outcome.cancelled, "a running execution cannot be cancelled")
+            assertEquals(DurableSpikeBackend.REJECTION_CURRENTLY_EXECUTING, outcome.rejection)
+            assertTrue(
+                backend.rawRows().any { it.taskInstance == "cancel-running" },
+                "the running registration must stay visible",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling twice reports NOT_FOUND the second time`() {
+        val backend = backendFor("cancel-twice")
+        try {
+            backend.enqueue(oneTime("cancel-twice"))
+
+            val first = backend.cancel("cancel-twice")
+            val second = backend.cancel("cancel-twice")
+
+            assertTrue(first.cancelled, "the first cancel must succeed")
+            assertFalse(second.cancelled, "the second cancel has nothing left to cancel")
+            assertEquals(DurableSpikeBackend.REJECTION_NOT_FOUND, second.rejection)
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling an id registered under both task names reports the identity conflict`() {
+        val backend = backendFor("cancel-ambiguous")
+        try {
+            // Two registrations for one user id: the state an older adapter (or another writer)
+            // can leave behind. The cancel must not silently pick one of them.
+            val now = Instant.now()
+            backend.enqueueEnvelope(
+                WorkEnvelope(
+                    workId = "ambiguous-1",
+                    workerKey = "worker",
+                    triggerKind = WorkEnvelope.TRIGGER_ONE_TIME,
+                ),
+                now,
+            )
+            backend.enqueueEnvelope(
+                WorkEnvelope(
+                    workId = "ambiguous-1",
+                    workerKey = "worker",
+                    triggerKind = WorkEnvelope.TRIGGER_PERIODIC,
+                ),
+                now,
+            )
+            assertEquals(2, backend.rawRows().count { it.taskInstance == "ambiguous-1" })
+
+            val outcome = backend.cancel("ambiguous-1")
+
+            assertTrue(outcome.multipleRegistrations, "the identity conflict must be reported")
+            assertTrue(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertEquals(
+                0,
+                backend.rawRows().count { it.taskInstance == "ambiguous-1" },
+                "every registration of the id must be gone",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+}

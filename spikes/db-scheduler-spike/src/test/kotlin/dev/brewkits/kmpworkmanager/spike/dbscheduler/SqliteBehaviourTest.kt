@@ -38,8 +38,16 @@ class SqliteBehaviourTest {
                 ).use { rs ->
                     val indexes = mutableListOf<String>()
                     while (rs.next()) indexes += rs.getString(1)
-                    assertTrue(indexes.contains("execution_time_idx"), "indexes: $indexes")
-                    assertTrue(indexes.contains("last_heartbeat_idx"), "indexes: $indexes")
+                    // The index names are derived from the table name: SQLite index names live in
+                    // the schema namespace, so a fixed name would collide with a second table.
+                    assertTrue(
+                        indexes.contains("${SqliteSchema.TABLE_NAME}_execution_time_idx"),
+                        "indexes: $indexes",
+                    )
+                    assertTrue(
+                        indexes.contains("${SqliteSchema.TABLE_NAME}_last_heartbeat_idx"),
+                        "indexes: $indexes",
+                    )
                 }
             }
         }

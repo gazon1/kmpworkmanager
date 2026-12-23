@@ -93,34 +93,77 @@ object SqliteSchema {
     const val TABLE_NAME: String = "scheduled_tasks"
 
     /**
+     * The scheduler table name ends up in DDL, so it is restricted to a plain SQL identifier.
+     * A configurable name must never be able to inject SQL into the schema statements.
+     */
+    private val TABLE_NAME_PATTERN: Regex = Regex("[A-Za-z_][A-Za-z0-9_]*")
+
+    /**
+     * Validates a scheduler table name and returns it. Fails fast on anything that is not a plain
+     * SQL identifier, so an invalid name can never reach a schema statement.
+     */
+    fun validateTableName(tableName: String): String {
+        require(TABLE_NAME_PATTERN.matches(tableName)) {
+            "Invalid scheduler table name '" + tableName + "': expected a plain SQL identifier " +
+                "(letters, digits and underscore, not starting with a digit)."
+        }
+        return tableName
+    }
+
+    /**
      * DDL for the db-scheduler table, adapted from db-scheduler's own SQLite test schema
      * (`db-scheduler/src/test/resources/sqlite_tables.sql`, Apache-2.0). db-scheduler ships no DDL
      * in its artifact, so the embedding application owns the schema.
      */
-    val DDL: String = """
-        create table if not exists $TABLE_NAME (
-            task_name varchar(100) not null,
-            task_instance varchar(100) not null,
-            task_data blob,
-            execution_time timestamp not null,
-            picked boolean not null,
-            picked_by varchar(50),
-            last_success timestamp,
-            last_failure timestamp,
-            consecutive_failures int,
-            last_heartbeat timestamp,
-            version bigint not null,
-            priority smallint,
-            primary key (task_name, task_instance)
+    fun ddlFor(tableName: String): String {
+        val table = validateTableName(tableName)
+        return """
+            create table if not exists $table (
+                task_name varchar(100) not null,
+                task_instance varchar(100) not null,
+                task_data blob,
+                execution_time timestamp not null,
+                picked boolean not null,
+                picked_by varchar(50),
+                last_success timestamp,
+                last_failure timestamp,
+                consecutive_failures int,
+                last_heartbeat timestamp,
+                version bigint not null,
+                priority smallint,
+                primary key (task_name, task_instance)
+            )
+        """.trimIndent()
+    }
+
+    /**
+     * Index names are derived from the table name: SQLite index names live in the schema namespace,
+     * so a fixed name would silently collide as soon as a second scheduler table exists in the
+     * same database file.
+     */
+    fun indexesFor(tableName: String): List<String> {
+        val table = validateTableName(tableName)
+        return listOf(
+            "create index if not exists ${table}_execution_time_idx on $table (execution_time)",
+            "create index if not exists ${table}_last_heartbeat_idx on $table (last_heartbeat)",
         )
-    """.trimIndent()
+    }
 
-    val INDEXES: List<String> = listOf(
-        "create index if not exists execution_time_idx on $TABLE_NAME (execution_time)",
-        "create index if not exists last_heartbeat_idx on $TABLE_NAME (last_heartbeat)",
-    )
+    /** DDL for the default table, kept for the spike's default configuration. */
+    val DDL: String = ddlFor(TABLE_NAME)
 
-    fun initialize(dataSource: DataSource) {
+    /** Indexes for the default table, kept for the spike's default configuration. */
+    val INDEXES: List<String> = indexesFor(TABLE_NAME)
+
+    /**
+     * Creates the scheduler table and its indexes if they do not exist yet.
+     *
+     * The table name is the one the engine is configured with, so the application-owned schema and
+     * the engine always agree on where the scheduler state lives.
+     */
+    fun initialize(dataSource: DataSource, tableName: String = TABLE_NAME) {
+        val ddl = ddlFor(tableName)
+        val indexes = indexesFor(tableName)
         dataSource.connection.use { connection ->
             // The schema belongs to the application, not to the engine: it is always committed,
             // even when the DataSource hands out connections with autocommit disabled.
@@ -128,8 +171,8 @@ object SqliteSchema {
             connection.autoCommit = true
             try {
                 connection.createStatement().use { statement ->
-                    statement.execute(DDL)
-                    INDEXES.forEach { statement.execute(it) }
+                    statement.execute(ddl)
+                    indexes.forEach { statement.execute(it) }
                 }
             } finally {
                 connection.autoCommit = originalAutoCommit
@@ -137,4 +180,3 @@ object SqliteSchema {
         }
     }
 }
-

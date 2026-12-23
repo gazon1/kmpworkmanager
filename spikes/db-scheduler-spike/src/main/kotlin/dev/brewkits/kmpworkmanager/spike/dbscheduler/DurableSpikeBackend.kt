@@ -30,6 +30,21 @@ data class EnqueueOutcome(
     val rejection: String? = null,
 )
 
+/**
+ * Result of a cancel request.
+ *
+ * The SPI's `cancel(id)` addresses one *user* id, while the engine identifies a row by
+ * `(task_name, task_instance)`. When the same user id is registered under more than one scheduler
+ * task name the outcome says so explicitly instead of silently picking one of the registrations.
+ */
+data class CancelOutcome(
+    val cancelled: Boolean = false,
+    /** `NOT_FOUND` or `WORK_ITEM_CURRENTLY_EXECUTING`, see [DurableSpikeBackend]. */
+    val rejection: String? = null,
+    /** True when the id was registered under more than one scheduler task name. */
+    val multipleRegistrations: Boolean = false,
+)
+
 /** Observed execution outcome, used by the spike assertions. */
 data class ExecutionOutcome(
     val workId: String,
@@ -65,6 +80,15 @@ class DurableSpikeBackend(
     companion object {
         const val ONE_TIME_TASK: String = "kmp-one-time"
         const val PERIODIC_TASK: String = "kmp-periodic"
+
+        /** Rejection reason: nothing is registered under the given id. */
+        const val REJECTION_NOT_FOUND: String = "NOT_FOUND"
+
+        /** Rejection reason: the execution is running and cannot be cancelled. */
+        const val REJECTION_CURRENTLY_EXECUTING: String = "WORK_ITEM_CURRENTLY_EXECUTING"
+
+        /** Every scheduler task name the adapter maps a user id onto. */
+        val SUPPORTED_TASK_NAMES: List<String> = listOf(ONE_TIME_TASK, PERIODIC_TASK)
     }
 
     private val bridgeJob: Job = SupervisorJob()
@@ -72,7 +96,9 @@ class DurableSpikeBackend(
     private val scheduler: Scheduler
 
     init {
-        SqliteSchema.initialize(dataSource)
+        // The schema belongs to the application and must live in the very table the engine is
+        // configured with, otherwise the engine would look for a table that does not exist.
+        SqliteSchema.initialize(dataSource, config.tableName)
         val oneTime = Tasks.oneTime<WorkEnvelope>(ONE_TIME_TASK, WorkEnvelope::class.java)
             .execute { instance, _ -> runWork(instance.data) }
         val periodic =
@@ -104,51 +130,91 @@ class DurableSpikeBackend(
         val instance = TaskInstance(taskName, request.id, envelope)
         val executionTime = executionTimeFor(request.trigger)
 
-        return when (request.policy) {
-            ExistingPolicy.KEEP -> {
-                val created = scheduler.scheduleIfNotExists(instance, executionTime)
-                EnqueueOutcome(scheduled = created, keptExisting = !created)
-            }
+        // The engine identifies a row by (task_name, task_instance). One user id must not end up as
+        // two independent registrations, so the adapter resolves the id to a single registration
+        // instead of treating the two scheduler task names as two user identities.
+        val foreign = foreignRegistrations(taskName, request.id)
+        if (foreign.isNotEmpty()) {
+            return when (request.policy) {
+                ExistingPolicy.KEEP -> {
+                    // "There is already one of these, do nothing": the existing registration wins,
+                    // even though it was created for a different trigger kind.
+                    EnqueueOutcome(scheduled = false, keptExisting = true)
+                }
 
-            ExistingPolicy.REPLACE -> {
-                val created = scheduler.scheduleIfNotExists(instance, executionTime)
-                if (created) {
-                    EnqueueOutcome(scheduled = true)
-                } else {
-                    try {
-                        // Single atomic `update` of the existing row: new data, new execution time.
-                        scheduler.reschedule(TaskInstanceId.of(taskName, request.id), executionTime, envelope)
-                        EnqueueOutcome(scheduled = true, replaced = true)
-                    } catch (notFound: TaskInstanceNotFoundException) {
-                        // The item was executed and removed between the two statements.
-                        val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
-                        EnqueueOutcome(scheduled = recreated, replaced = recreated)
-                    } catch (running: TaskInstanceCurrentlyExecutingException) {
-                        EnqueueOutcome(scheduled = false, rejection = "WORK_ITEM_CURRENTLY_EXECUTING")
+                ExistingPolicy.REPLACE, ExistingPolicy.UPDATE -> {
+                    // The trigger kind is part of the schedule, so the previous registration cannot
+                    // keep its schedule across a trigger change. The registration is therefore
+                    // replaced - also for UPDATE, whose "preserve the schedule" promise cannot be
+                    // kept when the schedule kind itself changes.
+                    //
+                    // Removing the old row and writing the new one are two statements on the
+                    // engine's own connections, so this is not atomic: the old registration can
+                    // still start in between. The limitation is recorded in the ADR.
+                    val rejection = foreign.firstNotNullOfOrNull { cancelRegistration(it, request.id) }
+                    if (rejection != null) {
+                        EnqueueOutcome(scheduled = false, rejection = rejection)
+                    } else {
+                        register(instance, taskName, executionTime, request.policy)
+                            .copy(replaced = true, updated = false)
                     }
                 }
             }
+        }
 
-            ExistingPolicy.UPDATE -> {
-                val existing = scheduler.getScheduledExecution(TaskInstanceId.of(taskName, request.id))
-                if (existing.isEmpty) {
-                    val created = scheduler.scheduleIfNotExists(instance, executionTime)
-                    EnqueueOutcome(scheduled = created)
-                } else {
-                    try {
-                        // Timer is preserved: only the payload is replaced.
-                        scheduler.reschedule(
-                            TaskInstanceId.of(taskName, request.id),
-                            existing.get().executionTime,
-                            envelope,
-                        )
-                        EnqueueOutcome(scheduled = true, updated = true)
-                    } catch (notFound: TaskInstanceNotFoundException) {
-                        val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
-                        EnqueueOutcome(scheduled = recreated)
-                    } catch (running: TaskInstanceCurrentlyExecutingException) {
-                        EnqueueOutcome(scheduled = false, rejection = "WORK_ITEM_CURRENTLY_EXECUTING")
-                    }
+        return register(instance, taskName, executionTime, request.policy)
+    }
+
+    /** Engine-level registration for one scheduler task name. */
+    private fun register(
+        instance: TaskInstance<WorkEnvelope>,
+        taskName: String,
+        executionTime: Instant,
+        policy: ExistingPolicy,
+    ): EnqueueOutcome = when (policy) {
+        ExistingPolicy.KEEP -> {
+            val created = scheduler.scheduleIfNotExists(instance, executionTime)
+            EnqueueOutcome(scheduled = created, keptExisting = !created)
+        }
+
+        ExistingPolicy.REPLACE -> {
+            val created = scheduler.scheduleIfNotExists(instance, executionTime)
+            if (created) {
+                EnqueueOutcome(scheduled = true)
+            } else {
+                try {
+                    // Single atomic `update` of the existing row: new data, new execution time.
+                    scheduler.reschedule(TaskInstanceId.of(taskName, instance.id), executionTime, instance.data)
+                    EnqueueOutcome(scheduled = true, replaced = true)
+                } catch (notFound: TaskInstanceNotFoundException) {
+                    // The item was executed and removed between the two statements.
+                    val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
+                    EnqueueOutcome(scheduled = recreated, replaced = recreated)
+                } catch (running: TaskInstanceCurrentlyExecutingException) {
+                    EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
+                }
+            }
+        }
+
+        ExistingPolicy.UPDATE -> {
+            val existing = scheduler.getScheduledExecution(TaskInstanceId.of(taskName, instance.id))
+            if (existing.isEmpty) {
+                val created = scheduler.scheduleIfNotExists(instance, executionTime)
+                EnqueueOutcome(scheduled = created)
+            } else {
+                try {
+                    // Timer is preserved: only the payload is replaced.
+                    scheduler.reschedule(
+                        TaskInstanceId.of(taskName, instance.id),
+                        existing.get().executionTime,
+                        instance.data,
+                    )
+                    EnqueueOutcome(scheduled = true, updated = true)
+                } catch (notFound: TaskInstanceNotFoundException) {
+                    val recreated = scheduler.scheduleIfNotExists(instance, executionTime)
+                    EnqueueOutcome(scheduled = recreated)
+                } catch (running: TaskInstanceCurrentlyExecutingException) {
+                    EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
                 }
             }
         }
@@ -167,14 +233,64 @@ class DurableSpikeBackend(
         return scheduler.scheduleIfNotExists(TaskInstance(taskName, envelope.workId, envelope), executionTime)
     }
 
-    /** Cancels a scheduled work item by its stable id. */
-    fun cancel(workId: String): EnqueueOutcome = try {
-        scheduler.cancel(TaskInstanceId.of(ONE_TIME_TASK, workId))
-        EnqueueOutcome(scheduled = false)
+    /**
+     * Cancels a scheduled work item by its stable id.
+     *
+     * The user id may be registered under any of the supported scheduler task names, so all of them
+     * are checked. The result is verified against the table instead of assumed: the engine works on
+     * its own connections, and a cancel is only successful when nothing is registered under the id
+     * any more.
+     */
+    fun cancel(workId: String): CancelOutcome {
+        val registered = SUPPORTED_TASK_NAMES.filter { isRegistered(it, workId) }
+        if (registered.isEmpty()) {
+            return CancelOutcome(cancelled = false, rejection = REJECTION_NOT_FOUND)
+        }
+
+        var currentlyExecuting = false
+        registered.forEach { taskName ->
+            if (cancelRegistration(taskName, workId) == REJECTION_CURRENTLY_EXECUTING) {
+                currentlyExecuting = true
+            }
+        }
+
+        val remaining = SUPPORTED_TASK_NAMES.filter { isRegistered(it, workId) }
+        val cancelled = remaining.isEmpty()
+        return CancelOutcome(
+            cancelled = cancelled,
+            rejection = if (!cancelled && currentlyExecuting) REJECTION_CURRENTLY_EXECUTING else null,
+            multipleRegistrations = registered.size > 1,
+        )
+    }
+
+    /** Registrations of the same user id under a different scheduler task name. */
+    private fun foreignRegistrations(taskName: String, workId: String): List<String> =
+        SUPPORTED_TASK_NAMES.filter { it != taskName }.filter { isRegistered(it, workId) }
+
+    /** True when the user id is registered under [taskName]. Read straight from the table. */
+    private fun isRegistered(taskName: String, workId: String): Boolean =
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "select 1 from " + config.tableName + " where task_name = ? and task_instance = ?"
+            ).use { statement ->
+                statement.setString(1, taskName)
+                statement.setString(2, workId)
+                statement.executeQuery().use { rs -> rs.next() }
+            }
+        }
+
+    /**
+     * Removes one registration through the engine. Returns a rejection reason, or null on success.
+     * Unexpected engine failures are not swallowed.
+     */
+    private fun cancelRegistration(taskName: String, workId: String): String? = try {
+        scheduler.cancel(TaskInstanceId.of(taskName, workId))
+        null
     } catch (notFound: TaskInstanceNotFoundException) {
-        EnqueueOutcome(scheduled = false, rejection = "NOT_FOUND")
+        // Removed concurrently: there is nothing left to remove.
+        null
     } catch (running: TaskInstanceCurrentlyExecutingException) {
-        EnqueueOutcome(scheduled = false, rejection = "WORK_ITEM_CURRENTLY_EXECUTING")
+        REJECTION_CURRENTLY_EXECUTING
     }
 
     /** Reads the raw scheduler rows, bypassing the engine API, for spike assertions. */
