@@ -434,9 +434,16 @@ fun scanPublishedMetadata(staging: File): List<BoundaryViolation> {
 // skips what it cannot find is not a guard at all - see `verifyPlatformBoundarySelfTest`,
 // which proves that a missing configuration is an error rather than a skip.
 //
-// `allowAndroidX` is false for every JVM classpath: AndroidX is an Android dependency, and a
-// desktop consumer must not have to install an Android SDK to use the JVM artifacts. It is
-// true for the Android variants, where AndroidX is exactly what the artifact is for.
+// `allowAndroidX` decides whether the AndroidX *coordinates* may appear on the classpath. It
+// is false for every published JVM artifact classpath: AndroidX is an Android dependency, and
+// a desktop consumer must not have to install an Android SDK to use the JVM artifacts. It is
+// true for the Android variants, where AndroidX is exactly what the artifact is for, and for
+// the desktop sample, where Compose itself drags AndroidX in.
+//
+// `allowAndroidArtifacts` is a separate rule: it decides whether an Android archive (an
+// `.aar` file) may appear on the classpath at all. An `.aar` is an Android artifact by
+// definition, so no JVM classpath may carry one - not even the desktop sample, where the
+// AndroidX *coordinates* are allowed. Only the real Android variants may resolve them.
 //
 // `forbiddenProjects` lists the project dependencies a classpath must not carry: the Android
 // facade pulls in AndroidX WorkManager, so no JVM classpath may depend on it - not even
@@ -445,6 +452,8 @@ data class BoundaryClasspath(
     val path: String,
     val configuration: String,
     val allowAndroidX: Boolean,
+    /** Whether Android archives (`.aar`) may appear on this classpath. */
+    val allowAndroidArtifacts: Boolean,
     val forbiddenProjects: Set<String>,
     /** Module coordinates (`group:name`) that must not appear on this classpath at all. */
     val forbiddenModules: Set<String> = emptySet()
@@ -466,6 +475,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-core",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = false,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
     ),
@@ -474,6 +484,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-jvm",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = false,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
     ),
@@ -482,6 +493,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-http",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = false,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
     ),
@@ -489,6 +501,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-http",
         configuration = "debugRuntimeClasspath",
         allowAndroidX = true,
+        allowAndroidArtifacts = true,
         forbiddenProjects = setOf(":kmpworker")
     ),
     // The annotations: consumed by the KSP processor (JVM) and by Android consumers.
@@ -496,6 +509,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-annotations",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = false,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
     ),
@@ -503,6 +517,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-annotations",
         configuration = "debugRuntimeClasspath",
         allowAndroidX = true,
+        allowAndroidArtifacts = true,
         forbiddenProjects = setOf(":kmpworker")
     ),
     // The test doubles: a plain JVM consumer must be able to use them without AndroidX.
@@ -510,6 +525,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-testing",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = false,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
     ),
@@ -517,6 +533,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-testing",
         configuration = "debugRuntimeClasspath",
         allowAndroidX = true,
+        allowAndroidArtifacts = true,
         forbiddenProjects = setOf(":kmpworker")
     ),
     // The KSP processor: a plain JVM artifact (kotlin("jvm")), never an Android one.
@@ -524,6 +541,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker-ksp",
         configuration = "runtimeClasspath",
         allowAndroidX = false,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
     ),
@@ -533,15 +551,18 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         path = ":kmpworker",
         configuration = "debugRuntimeClasspath",
         allowAndroidX = true,
+        allowAndroidArtifacts = true,
         forbiddenProjects = emptySet()
     ),
     // The desktop sample. Compose Desktop is allowed to resolve AndroidX (Compose itself
     // does), but it must not resolve the Android engine or the Android facade: the desktop
-    // target drives the in-process JVM backend, not WorkManager.
+    // target drives the in-process JVM backend, not WorkManager. Android archives are
+    // forbidden here as well - an `.aar` would pull the Android SDK into a desktop app.
     BoundaryClasspath(
         path = ":composeApp",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = true,
+        allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates +
             setOf("androidx.work:work-runtime", "androidx.work:work-runtime-ktx")
@@ -611,8 +632,10 @@ fun checkClasspath(
             )
         }
         // An Android artifact (.aar) on a JVM classpath would drag the Android SDK into a
-        // desktop consumer.
-        if (!check.allowAndroidX && component.fileName.endsWith(".aar")) {
+        // desktop consumer. Whether the AndroidX *coordinates* are allowed on this classpath
+        // is a different question - Compose Desktop legitimately resolves AndroidX jars -
+        // but an Android archive is never acceptable outside the Android variants.
+        if (!check.allowAndroidArtifacts && component.fileName.endsWith(".aar")) {
             violations.add(
                 BoundaryViolation(label, "resolves the Android artifact ${component.fileName}")
             )
@@ -1041,6 +1064,16 @@ val verifyPlatformBoundarySelfTest by tasks.registering {
         check(checkClasspath(desktopClasspath, listOf(component("androidx.annotation", "annotation"))).isEmpty()) {
             "The classpath check rejected AndroidX on the desktop classpath"
         }
+        // An Android artifact (.aar) has no place on the desktop classpath either, even
+        // though AndroidX as such is allowed there.
+        check(
+            checkClasspath(
+                desktopClasspath,
+                listOf(component("androidx.core", "core-ktx", "core-ktx.aar"))
+            ).isNotEmpty()
+        ) {
+            "The classpath check accepted an Android AAR on the desktop classpath"
+        }
         logger.lifecycle("Rejected as expected: the Android engine on the desktop classpath; allowed: Compose's own AndroidX.")
 
         // An Apple artifact and a Kotlin/Native artifact are forbidden everywhere.
@@ -1057,12 +1090,29 @@ val verifyPlatformBoundarySelfTest by tasks.registering {
         check(checkClasspath(coreClasspath, listOf(component("androidx.work", "work-runtime", "work-runtime.aar"))).isNotEmpty()) {
             "The classpath check accepted an Android artifact on the Core classpath"
         }
+        check(
+            checkClasspath(
+                jvmBackendClasspath,
+                listOf(component("androidx.core", "core-ktx", "core-ktx.aar"))
+            ).isNotEmpty()
+        ) {
+            "The classpath check accepted an Android artifact on the JVM backend classpath"
+        }
         logger.lifecycle("Rejected as expected: Apple, Kotlin/Native and Android artifacts on a JVM classpath.")
 
         // The Android facade is allowed to use AndroidX - that is what an Android artifact
         // is for.
         check(checkClasspath(facadeClasspath, listOf(component("androidx.work", "work-runtime"))).isEmpty()) {
             "The classpath check rejected a legitimate AndroidX dependency in the Android facade"
+        }
+        // An Android archive is legitimate on the Android variants as well.
+        check(
+            checkClasspath(
+                facadeClasspath,
+                listOf(component("androidx.work", "work-runtime", "work-runtime.aar"))
+            ).isEmpty()
+        ) {
+            "The classpath check rejected a legitimate Android artifact in the Android facade"
         }
         logger.lifecycle("Allowed as expected: AndroidX in the Android facade.")
 
@@ -1074,6 +1124,31 @@ val verifyPlatformBoundarySelfTest by tasks.registering {
             "The platform boundary guard does not check the classpath of: ${uncovered.joinToString()}"
         }
         logger.lifecycle("Covered by the classpath guard: ${checkedPaths.sorted().joinToString()} ")
+
+        // ── No JVM classpath may accept an Android archive ──────────────────────────
+        //
+        // The Android variants of the matrix resolve their dependencies through the
+        // `debugRuntimeClasspath` configuration; everything else is a JVM classpath. The
+        // rule is checked for every entry, so a newly added JVM variant cannot silently
+        // inherit an Android artifact from its neighbours.
+        boundaryClasspaths.forEach { cp ->
+            val violations = checkClasspath(
+                cp,
+                listOf(component("androidx.core", "core-ktx", "core-ktx.aar"))
+            )
+            if (cp.configuration == "debugRuntimeClasspath") {
+                check(violations.isEmpty()) {
+                    "The classpath check rejected a legitimate Android artifact on the " +
+                        "Android classpath ${cp.path}:${cp.configuration}"
+                }
+            } else {
+                check(violations.isNotEmpty()) {
+                    "The classpath check accepted an Android artifact on the JVM classpath " +
+                        "${cp.path}:${cp.configuration}"
+                }
+            }
+        }
+        logger.lifecycle("Rejected as expected: an Android artifact on every JVM classpath; allowed on the Android variants.")
     }
 }
 
