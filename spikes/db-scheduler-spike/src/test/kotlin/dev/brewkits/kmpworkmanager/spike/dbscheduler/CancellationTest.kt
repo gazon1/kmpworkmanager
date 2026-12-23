@@ -3,6 +3,7 @@ package dev.brewkits.kmpworkmanager.spike.dbscheduler
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -176,6 +177,50 @@ class CancellationTest {
             assertFalse(outcome.multipleRegistrations)
             assertTrue(backend.rawRows().none { it.taskInstance == "foreign-1" })
         } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `a cancel that hits a running execution is not a success even when the execution ends`() {
+        // The scheduler refuses to cancel a picked row. If the running execution finishes before
+        // the adapter verifies the registration, the row is gone - but because the work item ran,
+        // not because it was cancelled. Reporting a successful cancel here would hide the fact
+        // that the scheduler refused the request.
+        val dir = SpikeSupport.freshDir("cancel-running-finishes")
+        val gate = CountDownLatch(1)
+        val worker = RecordingWorker(gate = gate)
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), worker)
+        try {
+            backend.enqueue(oneTime("cancel-running-finishes", delayMs = 0))
+            backend.start()
+            assertTrue(
+                worker.started.await(30, TimeUnit.SECONDS),
+                "the worker must be running before the cancel is attempted",
+            )
+
+            backend.faultInjector = { label ->
+                if (label == DurableSpikeBackend.FAULT_BEFORE_VERIFY) {
+                    // Let the execution finish: the scheduler then removes the one-time row.
+                    gate.countDown()
+                    assertTrue(
+                        SpikeSupport.awaitUntil(30_000) {
+                            backend.rawRows().none { it.taskInstance == "cancel-running-finishes" }
+                        },
+                        "the completed one-time item must be removed by the scheduler",
+                    )
+                }
+            }
+
+            val outcome = backend.cancel("cancel-running-finishes")
+
+            assertFalse(
+                outcome.cancelled,
+                "the scheduler refused to cancel the running item: the work item was not cancelled",
+            )
+            assertEquals(DurableSpikeBackend.REJECTION_CURRENTLY_EXECUTING, outcome.rejection)
+        } finally {
+            gate.countDown()
             backend.close()
         }
     }

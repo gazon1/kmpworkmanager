@@ -44,7 +44,7 @@ data class EnqueueOutcome(
  */
 data class CancelOutcome(
     val cancelled: Boolean = false,
-    /** `NOT_FOUND`, `WORK_ITEM_CURRENTLY_EXECUTING` or `AMBIGUOUS_IDENTITY`, see [DurableSpikeBackend]. */
+    /** `NOT_FOUND`, `WORK_ITEM_CURRENTLY_EXECUTING` or `STILL_REGISTERED`, see [DurableSpikeBackend]. */
     val rejection: String? = null,
     /** True when the id was registered under more than one scheduler task name. */
     val multipleRegistrations: Boolean = false,
@@ -110,11 +110,23 @@ class DurableSpikeBackend(
         /** Rejection reason: the id is registered under a task name this adapter does not own. */
         const val REJECTION_FOREIGN_REGISTRATION: String = "FOREIGN_REGISTRATION"
 
+        /** Rejection reason: the registration kept changing under the request. */
+        const val REJECTION_CONCURRENT_MODIFICATION: String = "CONCURRENT_MODIFICATION"
+
+        /** Rejection reason: the registration is still there after the cancel. */
+        const val REJECTION_STILL_REGISTERED: String = "STILL_REGISTERED"
+
         /** Fault-injection label: the registration write has not happened yet. */
         const val FAULT_BEFORE_WRITE: String = "beforeWrite"
 
         /** Fault-injection label: the registration write has been committed. */
         const val FAULT_AFTER_WRITE: String = "afterWrite"
+
+        /** Fault-injection label: the cancel attempts are done, the verification is not. */
+        const val FAULT_BEFORE_VERIFY: String = "beforeVerify"
+
+        /** How often a payload update is retried when the scheduler changed the row meanwhile. */
+        const val MAX_UPDATE_ATTEMPTS: Int = 3
     }
 
     private val bridgeJob: Job = SupervisorJob()
@@ -131,6 +143,11 @@ class DurableSpikeBackend(
     internal var faultInjector: ((String) -> Unit)? = null
 
     init {
+        // The engine writes on its own connections and does not commit them when autocommit is
+        // disabled: a successful enqueue would then not be durable. The spike refuses such a
+        // DataSource instead of pretending the work was registered.
+        requireAutoCommitEnabled(dataSource)
+
         // The schema belongs to the application and must live in the very table the engine is
         // configured with, otherwise the engine would look for a table that does not exist.
         SqliteSchema.initialize(dataSource, config.tableName)
@@ -162,6 +179,25 @@ class DurableSpikeBackend(
     val outcomes: List<ExecutionOutcome> get() = observed.toList()
 
     fun start() = scheduler.start()
+
+    /**
+     * Fails fast when the `DataSource` hands out connections with autocommit disabled.
+     *
+     * db-scheduler's `commitWhenAutocommitDisabled` defaults to `false`, so the engine would report
+     * a successful enqueue while the insert is still uncommitted and disappears when the connection
+     * is returned. The backend does not commit on the caller's behalf: the `DataSource` belongs to
+     * the application, and the fix belongs to the application's pool configuration.
+     */
+    private fun requireAutoCommitEnabled(dataSource: DataSource) {
+        dataSource.connection.use { connection ->
+            require(connection.autoCommit) {
+                "The scheduler DataSource must hand out connections with autoCommit = true: " +
+                    "db-scheduler does not commit its own writes when autocommit is disabled, so a " +
+                    "successful enqueue would not be durable. The DataSource belongs to the " +
+                    "application - fix the pool configuration."
+            }
+        }
+    }
 
     /** Enqueues a work item using the shipped SPI request/policy types. */
     fun enqueue(request: BackendTaskRequest): EnqueueOutcome {
@@ -206,17 +242,19 @@ class DurableSpikeBackend(
         }
 
         ExistingPolicy.UPDATE -> {
-            val existing = scheduler.getScheduledExecution(TaskInstanceId.of(WORK_TASK, instance.id))
-            if (existing.isEmpty) {
+            val existing = rawRows().firstOrNull { it.taskInstance == instance.id }
+            if (existing == null) {
+                // Nothing is registered under the id: there is no schedule to preserve, so the
+                // request is scheduled like a fresh registration.
                 val created = scheduler.scheduleIfNotExists(instance, executionTime)
                 EnqueueOutcome(scheduled = created)
             } else {
-                val current = existing.get().data as WorkEnvelope
+                val current = EnvelopeCodec.decode(String(existing.taskData, Charsets.UTF_8))
                 if (current.isOneTime()) {
                     // The SPI ignores UPDATE for one-time tasks: it is treated as a replacement.
                     replaceExisting(instance, executionTime)
                 } else {
-                    updateExisting(instance, existing.get().executionTime, current)
+                    updateExisting(instance)
                 }
             }
         }
@@ -254,34 +292,79 @@ class DurableSpikeBackend(
     /**
      * Updates the payload of an existing registration without touching its schedule.
      *
-     * The next execution time, the trigger kind and the repetition of the existing registration are
-     * preserved, so a request that changes the trigger kind cannot silently re-schedule the work
-     * item. The attempt counter is preserved as well: an update is not a new attempt.
+     * The next execution time of a periodic registration belongs to the scheduler: it is moved
+     * forward every time the task runs. Writing a value that was read earlier would therefore move
+     * the next run into the past and make the task fire immediately - or resurrect a registration
+     * that the scheduler has already completed and removed.
+     *
+     * db-scheduler's public API cannot express a payload-only update: `reschedule` needs the new
+     * execution time, and its `where` clause has no version precondition. The spike therefore uses
+     * the minimal conditional update itself (see [updatePayloadIfUnchanged]): the payload is
+     * written, the execution time is left alone, and the write only applies to a row that still has
+     * the version the adapter read and that the scheduler has not picked. When the row changed in
+     * between, the actual state is read again and the update is retried - never with a stale time.
      */
-    private fun updateExisting(
-        instance: TaskInstance<WorkEnvelope>,
-        existingExecutionTime: Instant,
-        current: WorkEnvelope,
-    ): EnqueueOutcome = try {
-        val preserved = instance.data.copy(
-            triggerKind = current.triggerKind,
-            intervalMillis = current.intervalMillis,
-            dueAtEpochMillis = current.dueAtEpochMillis,
-            attempt = current.attempt,
-        )
-        faultInjector?.invoke(FAULT_BEFORE_WRITE)
-        scheduler.reschedule(
-            TaskInstanceId.of(WORK_TASK, instance.id),
-            existingExecutionTime,
-            preserved,
-        )
-        faultInjector?.invoke(FAULT_AFTER_WRITE)
-        EnqueueOutcome(scheduled = true, updated = true)
-    } catch (notFound: TaskInstanceNotFoundException) {
-        val recreated = scheduler.scheduleIfNotExists(instance, existingExecutionTime)
-        EnqueueOutcome(scheduled = recreated)
-    } catch (running: TaskInstanceCurrentlyExecutingException) {
-        EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
+    private fun updateExisting(instance: TaskInstance<WorkEnvelope>): EnqueueOutcome {
+        repeat(MAX_UPDATE_ATTEMPTS) {
+            // The state is read again on every attempt: everything that is preserved comes from the
+            // row as it is now, not from a value read before the scheduler touched it.
+            val row = rawRows().firstOrNull { it.taskInstance == instance.id }
+                ?: return EnqueueOutcome(scheduled = false, rejection = REJECTION_NOT_FOUND)
+            if (row.picked) {
+                // The scheduler is running the work item: it must not be overwritten.
+                return EnqueueOutcome(scheduled = false, rejection = REJECTION_CURRENTLY_EXECUTING)
+            }
+            val current = EnvelopeCodec.decode(String(row.taskData, Charsets.UTF_8))
+            val preserved = instance.data.copy(
+                triggerKind = current.triggerKind,
+                intervalMillis = current.intervalMillis,
+                dueAtEpochMillis = current.dueAtEpochMillis,
+                attempt = current.attempt,
+            )
+            faultInjector?.invoke(FAULT_BEFORE_WRITE)
+            if (updatePayloadIfUnchanged(instance.id, row.version, preserved) == 1) {
+                faultInjector?.invoke(FAULT_AFTER_WRITE)
+                return EnqueueOutcome(scheduled = true, updated = true)
+            }
+            // The row changed between the read and the write: the next attempt works on the actual
+            // state. The registration is never re-created from a stale snapshot.
+        }
+        return EnqueueOutcome(scheduled = false, rejection = REJECTION_CONCURRENT_MODIFICATION)
+    }
+
+    /**
+     * Writes the payload of a registration, but only if the row is still the one that was read.
+     *
+     *     update <table> set task_data = ?, version = version + 1
+     *     where task_name = ? and task_instance = ? and picked = ? and version = ?
+     *
+     * The bytes are produced by the serializer the engine itself uses ([EnvelopeSerializer]), so the
+     * stored format does not change. The version precondition makes the update fail instead of
+     * silently overwriting a row the scheduler has changed in the meantime, and `picked = false`
+     * keeps it away from a running execution. Bumping the version is safe: the engine's claim is a
+     * versioned `update`, so a claim that races with this update simply fails and the task is
+     * claimed in one of the next polls.
+     */
+    private fun updatePayloadIfUnchanged(
+        workId: String,
+        expectedVersion: Long,
+        payload: WorkEnvelope,
+    ): Int {
+        val bytes = EnvelopeSerializer().serialize(payload)
+        return dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "update " + config.tableName +
+                    " set task_data = ?, version = version + 1" +
+                    " where task_name = ? and task_instance = ? and picked = ? and version = ?"
+            ).use { statement ->
+                statement.setBytes(1, bytes)
+                statement.setString(2, WORK_TASK)
+                statement.setString(3, workId)
+                statement.setBoolean(4, false)
+                statement.setLong(5, expectedVersion)
+                statement.executeUpdate()
+            }
+        }
     }
 
     /**
@@ -312,11 +395,24 @@ class DurableSpikeBackend(
             }
         }
 
+        faultInjector?.invoke(FAULT_BEFORE_VERIFY)
         val remaining = registrationsOf(workId)
+
+        // The scheduler refused to cancel because the work item was running. That refusal is the
+        // outcome of the request, even when the row has disappeared in the meantime: the row is
+        // gone because the execution finished, not because the work item was cancelled.
+        if (currentlyExecuting) {
+            return CancelOutcome(
+                cancelled = false,
+                rejection = REJECTION_CURRENTLY_EXECUTING,
+                multipleRegistrations = registered.size > 1,
+            )
+        }
+
         val cancelled = remaining.isEmpty()
         return CancelOutcome(
             cancelled = cancelled,
-            rejection = if (!cancelled && currentlyExecuting) REJECTION_CURRENTLY_EXECUTING else null,
+            rejection = if (cancelled) null else REJECTION_STILL_REGISTERED,
             multipleRegistrations = registered.size > 1,
         )
     }

@@ -21,14 +21,20 @@ any release artifact, and no shipped module depends on it or on db-scheduler.
 - Durability: committed work survives a real `kill -9`, and a handler killed mid-flight is
   detected as a stale execution and executed again.
 - The transaction and lifecycle boundaries: the engine owns its connections, never closes the
-  `DataSource`, and never joins a caller transaction.
+  `DataSource`, and never joins a caller transaction. The backend refuses a `DataSource` whose
+  connections have autocommit disabled, because the engine does not commit its own writes then.
 - Misfire behaviour, single- vs multi-process behaviour, and payload/schema versioning.
 - The identity of a work item across trigger kinds: the engine keys a row by
   `(task_name, task_instance)`, but **one** task descriptor can serve both trigger kinds (a custom
   task with a per-instance completion handler), so one user id is one row and a replacement is a
   single `UPDATE` - with no window in which the work item is lost.
 - Cancellation by user id (which carries no trigger): one-time, periodic, unknown, running,
-  repeated, and the case where one id is registered under two scheduler task names.
+  repeated, the case where one id is registered under two scheduler task names, and the case where a
+  running execution finishes while the cancel is verified — the cancel stays a rejection.
+- `UPDATE` of a periodic registration: the payload changes, the current schedule does not. The
+  engine's public API cannot express a payload-only update, so the spike writes the payload with a
+  minimal versioned, `picked = 0`-guarded conditional update and never resurrects a registration
+  that has disappeared.
 - Schema ownership: the configured table name is used for the DDL, the indexes and the engine,
   and an invalid name is rejected before it can reach SQL.
 
@@ -72,7 +78,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 
 | File | Purpose |
 |---|---|
-| `DurableSpikeBackend.kt` | Thin adapter from the real Core SPI types onto db-scheduler. This is the mapping the ADR documents; it is not a backend implementation. Every work item is registered under the single task name `kmp-work`; the trigger kind and the repetition live in the payload and decide what the per-instance completion handler does. |
+| `DurableSpikeBackend.kt` | Thin adapter from the real Core SPI types onto db-scheduler. This is the mapping the ADR documents; it is not a backend implementation. Every work item is registered under the single task name `kmp-work`; the trigger kind and the repetition live in the payload and decide what the per-instance completion handler does. It refuses a `DataSource` whose connections have autocommit disabled, and an update of a periodic registration writes only the payload (a versioned, `picked = 0`-guarded conditional update), because the engine's API cannot express it. |
 | `WorkEnvelope.kt` / `EnvelopeCodec.kt` / `EnvelopeSerializer.kt` | The versioned JSON payload contract. No Java serialization is used: the payload is plain JSON with an explicit schema version, and an unknown version fails visibly instead of being coerced. |
 | `SqliteSupport.kt` | The application-owned `DataSource` and the application-owned scheduler schema (DDL adapted from db-scheduler's own SQLite test schema, Apache-2.0). The table name is configurable, validated as a plain SQL identifier, and used for the DDL, the indexes and the engine alike. |
 | `CrashHarness.kt` | Child-process entry point for the crash scenarios (`enqueue`, `run` and `replace` modes). It ends with `Runtime.halt` so no clean shutdown happens. The `replace` mode dies exactly at the point where a cross-trigger replacement is about to write. |
@@ -86,7 +92,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | `SchedulingPolicyTest` | `KEEP` / `REPLACE` / `UPDATE` map onto `scheduleIfNotExists` / `reschedule`; the stable id never produces two rows. |
 | `PeriodicFixedDelayTest` | The next periodic run is scheduled relative to completion, and the schedule survives a restart. |
 | `CrashRecoveryTest` | Committed work survives a real process kill; a handler killed mid-flight is detected as stale and executed again, within a measured recovery window. |
-| `TransactionBoundaryTest` | An enqueue is durable only after the commit; the engine does not commit when autocommit is disabled; the engine cannot join a caller transaction; scheduler state and library metadata are separate sources of truth. |
+| `TransactionBoundaryTest` | An enqueue is durable only after the commit; the engine does not commit when autocommit is disabled; the backend refuses such a `DataSource` up front (fail fast, no leaked connection); the engine cannot join a caller transaction; scheduler state and library metadata are separate sources of truth. |
 | `SqliteBehaviourTest` | WAL mode, idempotent schema initialisation, readers are not blocked by an open write transaction, a second writer hits the busy timeout, and the file can be reopened after a restart. |
 | `MultiInstanceTest` | Two engine instances against one database claim every work item exactly once. |
 | `DataSourceOwnershipTest` | The engine closes the connections it borrows but never the `DataSource`. |
@@ -95,6 +101,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | `CoroutineBridgeTest` | The suspending worker contract is bridged safely: no leaked threads, cancellation is never reported as success, `close()` returns promptly, and a blocking worker does not starve other items. |
 | `TaskIdentityTest` | One task descriptor serves both trigger kinds; one user id is never represented by two registrations; a trigger change updates the row in place; parallel enqueues leave one registration; an ambiguous id is refused instead of resolved by guessing (including a refused payload read). |
 | `ReplacementAtomicityTest` | A replacement has no loss window: an operation aborted before or after the write leaves the work item registered in the real SQLite table, and a child process that dies exactly at that point still leaves a confirmed work item that is executed after the restart. |
-| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. |
+| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. A cancel that hit a running execution stays a rejection even when the execution ends before the cancel is verified. |
+| `PeriodicUpdateTest` | An update of a periodic registration changes the payload without touching the schedule: it does not write a stale execution time back, does not resurrect a registration that disappeared, does not overwrite a registration the scheduler is running, and preserves the trigger kind, interval and attempt. |
 | `SchemaOwnershipTest` | The configured table name is used for the schema, the indexes and the engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays idempotent and is committed even with autocommit disabled. |
 

@@ -1,11 +1,16 @@
 package dev.brewkits.kmpworkmanager.spike.dbscheduler
 
+import com.github.kagkarlsson.scheduler.Scheduler
+import com.github.kagkarlsson.scheduler.task.TaskInstance
+import com.github.kagkarlsson.scheduler.task.helper.Tasks
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import java.time.Instant
 import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -23,6 +28,18 @@ class TransactionBoundaryTest {
     private fun countRows(dataSource: DataSource): Int = dataSource.connection.use { connection ->
         connection.createStatement().use { statement ->
             statement.executeQuery("select count(*) from " + SqliteSchema.TABLE_NAME).use { rs ->
+                rs.next()
+                rs.getInt(1)
+            }
+        }
+    }
+
+    /** How many scheduler tables exist - the backend must not create anything before it validated. */
+    private fun countSchedulerTables(dataSource: DataSource): Int = dataSource.connection.use { connection ->
+        connection.createStatement().use { statement ->
+            statement.executeQuery(
+                "select count(*) from sqlite_master where type = 'table' and name = ?"
+            ).use { rs ->
                 rs.next()
                 rs.getInt(1)
             }
@@ -52,22 +69,75 @@ class TransactionBoundaryTest {
         SqliteSchema.initialize(SqliteDataSource(db))
 
         // A DataSource whose connections have autocommit disabled. db-scheduler only commits when
-        // `commitWhenAutocommitDisabled` is enabled, which defaults to false.
+        // `commitWhenAutocommitDisabled` is enabled, which defaults to false. The engine is driven
+        // directly here, because the backend refuses such a DataSource (see the test below).
         val dataSource = SqliteDataSource(db, autoCommit = false)
-        val backend = DurableSpikeBackend(dataSource, RecordingWorker())
+        val engine = Scheduler.create(
+            dataSource,
+            listOf(Tasks.oneTime<WorkEnvelope>("engine-only", WorkEnvelope::class.java).execute { _, _ -> }),
+        )
+            .serializer(EnvelopeSerializer())
+            .tableName(SqliteSchema.TABLE_NAME)
+            .threads(1)
+            .build()
         try {
-            backend.enqueue(request("tx-2"))
+            engine.schedule(
+                TaskInstance(
+                    "engine-only",
+                    "tx-2",
+                    WorkEnvelope(
+                        workId = "tx-2",
+                        workerKey = "worker",
+                        triggerKind = WorkEnvelope.TRIGGER_ONE_TIME,
+                    ),
+                ),
+                Instant.now().plusSeconds(60),
+            )
 
             // The engine reported success, but the insert was never committed and the connection
-            // was closed -> the work is gone. The backend must own its transaction.
+            // was closed -> the work is gone. That is why the backend demands autocommit.
             assertEquals(
                 0,
                 countRows(SqliteDataSource(db)),
                 "without commitWhenAutocommitDisabled the enqueue is not durable",
             )
         } finally {
-            backend.close()
+            engine.stop()
         }
+    }
+
+    @Test
+    fun `the backend refuses a DataSource whose connections have autocommit disabled`() {
+        val dir = SpikeSupport.freshDir("tx-autocommit-required")
+        val db = SpikeSupport.dbFile(dir)
+        val dataSource = SqliteDataSource(db, autoCommit = false)
+
+        val failure = assertFailsWith<IllegalArgumentException> {
+            DurableSpikeBackend(dataSource, RecordingWorker())
+        }
+        assertTrue(
+            failure.message?.contains("autoCommit") == true,
+            "the diagnostic must name the problem: ${failure.message}",
+        )
+
+        // The configuration error must not leak a connection ...
+        assertEquals(
+            dataSource.openedConnections.get(),
+            dataSource.closedConnections.get(),
+            "the failed initialisation must not leak a connection",
+        )
+        // ... must not touch the database ...
+        assertEquals(
+            0,
+            countSchedulerTables(SqliteDataSource(db)),
+            "the backend must fail before it creates anything",
+        )
+        // ... and must not take ownership of the DataSource.
+        assertFalse(dataSource.closeRequested, "the DataSource belongs to the application")
+        assertTrue(
+            dataSource.connection.use { it.isValid(1) },
+            "the DataSource must still be usable after the failed initialisation",
+        )
     }
 
     @Test

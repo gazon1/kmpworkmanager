@@ -97,7 +97,7 @@ The mapping below is the one exercised by the spike. "Engine" means db-scheduler
 | `TaskTrigger.ContentUri` | — | Not supported by the engine. |
 | `ExistingPolicy.KEEP` | `scheduleIfNotExists` (≈ `WHEN_EXISTS_DO_NOTHING`) | Existing payload and timer are retained; the row is not touched at all. |
 | `ExistingPolicy.REPLACE` | `reschedule(id, newTime, newData)` (≈ `WHEN_EXISTS_RESCHEDULE`) | One atomic `UPDATE`; the timer is reset (for a periodic item the next run is `now + initialDelay`, as the SPI requires). The row is never deleted and re-created. A race with a running execution is reported as `TaskInstanceCurrentlyExecutingException`. |
-| `ExistingPolicy.UPDATE` | `reschedule(id, sameTime, newData)` | Payload replaced, timer preserved. Applied to a **one-time** registration the SPI ignores UPDATE and treats it as a replacement, and the spike does the same. For a periodic registration the existing trigger kind, interval and attempt are preserved as well, so an UPDATE cannot silently re-schedule or re-kind the work item. |
+| `ExistingPolicy.UPDATE` | a minimal conditional update (`update … set task_data = ?, version = version + 1 where … and picked = 0 and version = ?`) for a periodic registration; `reschedule(id, newTime, newData)` for a one-time registration | Payload replaced, timer preserved. Applied to a **one-time** registration the SPI ignores UPDATE and treats it as a replacement, and the spike does the same. For a **periodic** registration the engine's public API cannot express a payload-only update (see [Updating a periodic registration](#updating-a-periodic-registration)), so the adapter writes the payload itself and never touches the execution time. |
 | `BackendExecutionHost.execute` (suspending) | synchronous `execute` handler | Bridged with `runBlocking` on a cancellable `SupervisorJob`, so `close()` can cancel a running worker. Cancellation is reported as a failure, never as success. |
 | `WorkerResult.Success` | handler returns normally | One-time tasks are then deleted from the table. |
 | `WorkerResult.Failure` / `WorkerResult.Retry` | handler throws | The task's failure handler is chosen per instance: a periodic item keeps its cadence, a one-time item is retried after 5 minutes (db-scheduler's default retry interval). The SPI's `maxRetries`/`backoffPolicy` are **not** honoured and would need a custom `FailureHandler`. |
@@ -174,6 +174,51 @@ payload of an ambiguous id cannot be read at all (`AmbiguousRegistrationExceptio
 earlier revisions of this spike carry the two old task names, so a production backend needs a
 migration story for them; the spike deliberately does not build one.
 
+## Updating a periodic registration
+
+**The engine's public API cannot express a payload-only update, so the spike performs a minimal
+conditional update itself.** This is a limitation of db-scheduler 17.3.0, not a choice:
+
+- `SchedulerClient.reschedule(id, executionTime, newData)` needs the *new* execution time and its
+  `where` clause carries no version precondition (`update … where task_name = ? and task_instance = ?
+  and picked = 0`). It cannot write a payload without also writing a time, and it cannot detect that
+  the row changed in the meantime.
+- The engine's own claim (`pick`) and completion (`remove`) are versioned updates, so the row's
+  `version` is the only reliable precondition the spike can use.
+
+The next execution time of a periodic registration belongs to the scheduler: it moves forward every
+time the task runs. Writing a value that was read earlier would move the next run into the past and
+fire the task immediately — or resurrect a registration the scheduler has already completed and
+removed. The spike therefore updates the payload only:
+
+```sql
+update <configured_table>
+set task_data = ?, version = version + 1
+where task_name = ? and task_instance = ? and picked = 0 and version = ?
+```
+
+The bytes are produced by the serializer the engine itself uses (`EnvelopeSerializer`), so the stored
+format does not change. The properties this gives, and the tests that prove them:
+
+| Property | Test |
+|---|---|
+| The update never writes a stale execution time back | `PeriodicUpdateTest > an update keeps the execution time the scheduler moved forward` |
+| A registration that disappeared during the update is not resurrected | `PeriodicUpdateTest > an update does not resurrect a registration that disappeared` |
+| A registration the scheduler is running is not overwritten | `PeriodicUpdateTest > an update does not touch a registration the scheduler is running` |
+| The payload changes while the trigger kind, interval, attempt and execution time are preserved | `PeriodicUpdateTest > an update changes the payload and preserves the schedule, the interval and the attempt` |
+
+If the row changed between the read and the write, the adapter reads the actual state again and
+retries (at most three attempts); it never retries with a stale time and never falls back to
+`scheduleIfNotExists`. If the state cannot be written safely, the request is refused with an
+explicit reason instead of being reported as a success: `NOT_FOUND` (the registration is gone),
+`WORK_ITEM_CURRENTLY_EXECUTING` (the scheduler is running it) or `CONCURRENT_MODIFICATION` (the row
+kept changing).
+
+**What is still not claimed.** This is a conditional write on the engine's own table, so it depends
+on the engine's schema and versioning rules and must be re-checked when the engine version changes.
+`REPLACE` deliberately re-creates a registration that has disappeared in the meantime (a replacement
+is a new registration by definition), while `UPDATE` never does.
+
 ## Cancellation semantics
 
 `cancel(id)` addresses a user id, so the adapter looks the id up in the table (under any task
@@ -186,11 +231,21 @@ name) and only reports success when nothing is registered under the id any more
 | Periodic registration | cancelled; no row left behind |
 | Unknown id | not cancelled, `NOT_FOUND` |
 | Execution currently running | not cancelled, `WORK_ITEM_CURRENTLY_EXECUTING`; the row stays visible (the engine refuses to cancel a picked row) |
+| Execution currently running and finishing before the cancel is verified | not cancelled, `WORK_ITEM_CURRENTLY_EXECUTING` — the row disappears because the run finished, not because the work item was cancelled |
+| The row is still registered after the cancel | not cancelled, `STILL_REGISTERED` |
 | Repeated cancel | the second call reports `NOT_FOUND` |
 | The same id registered under both task names | the conflict is reported explicitly (`multipleRegistrations = true`) instead of silently picking one of the rows; both rows are removed |
 
 Unexpected engine failures are not swallowed: only `TaskInstanceNotFoundException` (removed
 concurrently) and `TaskInstanceCurrentlyExecutingException` are translated into a rejection.
+
+**A refusal is never turned into a success by a later observation.** The engine refuses to cancel a
+picked row, so the cancel request did not succeed — even if the running execution finishes a moment
+later and the row is gone by the time the adapter verifies the registration. The adapter therefore
+keeps the `WORK_ITEM_CURRENTLY_EXECUTING` rejection for the whole operation and reports a successful
+cancel only when the adapter itself removed the registration and no attempt was refused
+(`CancellationTest > a cancel that hits a running execution is not a success even when the execution
+ends`).
 
 ## Scheduling semantics, recovery and misfires
 
@@ -230,18 +285,31 @@ concurrently) and `TaskInstanceCurrentlyExecutingException` are translated into 
 
 ## Lifecycle and transaction boundaries
 
-- The engine **never closes the `DataSource`**. It borrows a connection per operation and closes
-  what it borrowed (`DataSourceOwnershipTest`). The application owns the `DataSource` and its
-  pool/driver lifecycle; the backend closes the `DataSource` on `close()`, after stopping the
-  scheduler.
+- **The application owns the `DataSource`**, its connection pool and the whole JDBC lifecycle. The
+  engine borrows a connection per operation and closes what it borrowed; it never closes the
+  `DataSource` itself (`DataSourceOwnershipTest`).
+- **The backend closes only what it owns.** `DurableSpikeBackend.close()` stops the scheduler and
+  cancels the coroutine bridge; it does **not** close the `DataSource` it was given, because the
+  application owns it and may keep using it (the connection pool may still be shared with the rest
+  of the application, and a closed pool would break the owner's own work). Closing the `DataSource`
+  is the application's decision, not the backend's.
+- `close()` **does not delete or cancel** the stored registrations: they stay in the scheduler table
+  and are picked up again by the next process (`CrashRecoveryTest`, `PeriodicFixedDelayTest`).
 - The engine opens **its own connection per operation** and never joins a caller transaction
   (`TransactionBoundaryTest > the engine writes on its own connection and cannot join a caller
   transaction`). An enqueue that is rolled back by the caller still leaves the scheduler row
   committed — the backend must not assume transactional coupling.
-- `commitWhenAutocommitDisabled` defaults to `false`: with a `DataSource` that disables autocommit,
-  the engine does not commit its own writes
-  (`TransactionBoundaryTest > the engine does not commit when the DataSource has autocommit disabled`).
-  The JVM backend must therefore own a `DataSource` with autocommit enabled (or explicitly commit).
+- **The `DataSource` must hand out connections with autocommit enabled.** `commitWhenAutocommitDisabled`
+  defaults to `false` in 17.3.0, so with autocommit disabled the engine does not commit its own
+  writes: the engine still reports a successful enqueue, but the row is gone when the connection is
+  returned (`TransactionBoundaryTest > the engine does not commit when the DataSource has autocommit
+  disabled` — a characterization of the engine itself). A successful enqueue must mean a durable
+  registration, so the **backend refuses such a `DataSource` up front**: it fails fast with a
+  configuration error before the schema is created and before the scheduler is started, and it does
+  not commit on the caller's behalf (`TransactionBoundaryTest > the backend refuses a DataSource
+  whose connections have autocommit disabled`). The fix belongs to the application's pool
+  configuration, so the spike does not enable `commitWhenAutocommitDisabled` either: that would make
+  the engine commit transactions it does not own.
 - SQLite specifics: WAL journaling, a busy timeout and `synchronous=NORMAL` are the
   application's responsibility; a second writer waits for the busy timeout and then fails with
   `SQLITE_BUSY` (`SqliteBehaviourTest`). Readers are not blocked by an open write transaction.
@@ -300,6 +368,14 @@ This is a product decision, not a limitation of db-scheduler:
   revisions of the spike used the two old task names and need a migration story in a production
   backend, and the identity guarantee is proven for one process only — a second process writing the
   same file is out of scope for the first release.
+- **The backend requires an autocommit-enabled `DataSource`.** The application owns the pool, so
+  this is a configuration contract, not something the backend can fix: the engine's writes are not
+  committed when autocommit is disabled, and a successful enqueue has to mean a durable
+  registration.
+- **A periodic `UPDATE` writes the engine's table directly.** db-scheduler 17.3.0 has no payload-only
+  update, so the spike uses a versioned, `picked = 0`-guarded conditional update. It is the minimal
+  expression of the required atomicity, but it is coupled to the engine's schema and versioning
+  rules and has to be re-validated when the engine version changes.
 
 ## Verification
 
@@ -320,7 +396,8 @@ The suite covers, per file:
 - `CrashRecoveryTest` — committed work survives a real `kill -9`; a handler killed mid-flight is
   detected as stale and executed again within a measured window.
 - `TransactionBoundaryTest` — enqueue is durable only after commit; the engine does not commit
-  with autocommit disabled; the engine cannot join a caller transaction; scheduler state and
+  with autocommit disabled; the backend refuses a `DataSource` with autocommit disabled (fail fast,
+  without leaking a connection); the engine cannot join a caller transaction; scheduler state and
   library metadata are separate sources of truth.
 - `SqliteBehaviourTest` — WAL mode, idempotent schema init, readers not blocked by writers, the
   busy timeout, and reopening the same file after a restart.
@@ -343,7 +420,11 @@ The suite covers, per file:
   item that is executed after the restart.
 - `CancellationTest` — cancellation by user id for one-time and periodic registrations, an
   unknown id, a running execution, a repeated cancel, and an id registered under two task names;
-  a cancel is only reported as successful when no row is left behind.
+  a cancel is only reported as successful when the adapter removed the registration — a cancel that
+  hit a running execution stays a rejection even when the execution ends before the verification.
+- `PeriodicUpdateTest` — an update of a periodic registration changes the payload without touching
+  the current schedule: it does not write a stale execution time back, does not resurrect a
+  registration that disappeared and does not overwrite a registration the scheduler is running.
 - `SchemaOwnershipTest` — the configured table name is used for the schema, the indexes and the
   engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays
   idempotent and is committed even with autocommit disabled.

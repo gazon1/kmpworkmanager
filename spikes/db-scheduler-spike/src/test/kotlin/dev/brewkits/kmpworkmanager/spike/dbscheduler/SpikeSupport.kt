@@ -79,6 +79,8 @@ class RecordingWorker(
     private val blockMillis: Long = 0,
     private val failWith: Throwable? = null,
     private val result: WorkerResult = WorkerResult.Success("ok"),
+    /** When set, the worker waits for this latch before it completes - a deterministic block. */
+    private val gate: CountDownLatch? = null,
 ) : BackendExecutionHost {
     val invocations = AtomicInteger()
     val started = CountDownLatch(1)
@@ -97,6 +99,11 @@ class RecordingWorker(
         try {
             if (blockMillis > 0) {
                 kotlinx.coroutines.delay(blockMillis)
+            }
+            gate?.let { latch ->
+                // Suspend instead of blocking the scheduler thread, so the engine keeps its
+                // heartbeat while the worker waits.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { latch.await() }
             }
             completionTimes += System.currentTimeMillis()
             failWith?.let { throw it }
