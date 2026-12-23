@@ -330,6 +330,80 @@ class LoggerTest {
         Logger.setMinLevel(Logger.Level.VERBOSE)
     }
 
+    /**
+     * Regression for the lost-update race between [Logger.setMinLevel] and
+     * [Logger.setCustomLogger]. Each setter publishes a full immutable Snapshot built from the
+     * value it last read; without an atomic compare-and-set loop, two concurrent read-modify-
+     * write sequences could read the same generation and the last write would clobber the other
+     * field (a level change reverting the custom logger, or vice versa).
+     *
+     * Both setters are hammered from a barrier-synchronized start, then the single published
+     * generation is verified purely through observable logging behavior. The test does not
+     * inspect Logger internals and uses no timing-based delay.
+     */
+    @Test
+    fun concurrentSetMinLevelAndSetCustomLoggerPreserveBothUpdates() = runTest {
+        val writersPerGroup = 6
+        val rounds = 10
+        try {
+            repeat(rounds) { round ->
+                // Sequential, non-racing reset to a known generation before each burst.
+                Logger.setMinLevel(Logger.Level.VERBOSE)
+                Logger.setCustomLogger(null)
+                capturedLogs.clear()
+
+                val startGate = CompletableDeferred<Unit>()
+                val levelJobs = List(writersPerGroup) {
+                    launch(Dispatchers.Default) {
+                        startGate.await()
+                        Logger.setMinLevel(Logger.Level.WARN)
+                    }
+                }
+                val loggerJobs = List(writersPerGroup) {
+                    launch(Dispatchers.Default) {
+                        startGate.await()
+                        Logger.setCustomLogger(testLogger)
+                    }
+                }
+
+                // Release every writer at once to maximize the read-modify-write collision.
+                startGate.complete(Unit)
+                (levelJobs + loggerJobs).joinAll()
+
+                // Black-box functional check of the published generation. Logging is
+                // synchronous, so no delay or polling is required.
+                capturedLogs.clear()
+                val debugToken = "regression-debug-round-$round"
+                val errorToken = "regression-error-round-$round"
+                Logger.d("REGRESSION", debugToken) // below WARN: filtered if the level write survived
+                Logger.e("REGRESSION", errorToken) // allowed: delivered if the logger write survived
+
+                val debugDelivered = capturedLogs.any { it.message == debugToken }
+                val errorDelivered = capturedLogs.any { it.message == errorToken }
+
+                // Logger-loss: if the custom-logger write was clobbered, the recording logger is
+                // no longer installed and receives nothing, not even the allowed ERROR.
+                assertTrue(
+                    errorDelivered,
+                    "round $round: customLogger update was lost under concurrent " +
+                        "setMinLevel/setCustomLogger (recording logger received no allowed message)",
+                )
+                // Level-loss: if the min-level write was clobbered back to VERBOSE, DEBUG is no
+                // longer filtered and reaches the recording logger.
+                assertFalse(
+                    debugDelivered,
+                    "round $round: minLevel update was lost under concurrent " +
+                        "setMinLevel/setCustomLogger (DEBUG delivered despite WARN threshold)",
+                )
+            }
+        } finally {
+            // Restore global configuration even if an assertion above fails.
+            Logger.setMinLevel(Logger.Level.VERBOSE)
+            Logger.setCustomLogger(null)
+            capturedLogs.clear()
+        }
+    }
+
     private data class LogEntry(
         val level: Logger.Level,
         val tag: String,
