@@ -125,6 +125,9 @@ class DurableSpikeBackend(
         /** Fault-injection label: the cancel attempts are done, the verification is not. */
         const val FAULT_BEFORE_VERIFY: String = "beforeVerify"
 
+        /** Fault-injection label: the registrations are read, the cancel is not attempted yet. */
+        const val FAULT_BEFORE_CANCEL: String = "beforeCancel"
+
         /** How often a payload update is retried when the scheduler changed the row meanwhile. */
         const val MAX_UPDATE_ATTEMPTS: Int = 3
     }
@@ -380,7 +383,11 @@ class DurableSpikeBackend(
      * The SPI cancels by id and carries no trigger. Every registration of the id is cancelled -
      * including a row under a task name this adapter does not own - and the result is verified
      * against the table instead of assumed: the engine works on its own connections, and a cancel
-     * is only successful when nothing is registered under the id any more.
+     * is only successful when the engine really removed a registration during this call.
+     *
+     * An empty table is not enough: the registration may have been removed by a worker that
+     * finished before the engine processed the cancel request, so the outcome of every attempt is
+     * kept and a successful cancel is only reported when the engine removed something.
      */
     fun cancel(workId: String): CancelOutcome {
         val registered = registrationsOf(workId)
@@ -388,12 +395,8 @@ class DurableSpikeBackend(
             return CancelOutcome(cancelled = false, rejection = REJECTION_NOT_FOUND)
         }
 
-        var currentlyExecuting = false
-        registered.forEach { taskName ->
-            if (cancelRegistration(taskName, workId) == REJECTION_CURRENTLY_EXECUTING) {
-                currentlyExecuting = true
-            }
-        }
+        faultInjector?.invoke(FAULT_BEFORE_CANCEL)
+        val attempts = registered.map { taskName -> cancelRegistration(taskName, workId) }
 
         faultInjector?.invoke(FAULT_BEFORE_VERIFY)
         val remaining = registrationsOf(workId)
@@ -401,7 +404,7 @@ class DurableSpikeBackend(
         // The scheduler refused to cancel because the work item was running. That refusal is the
         // outcome of the request, even when the row has disappeared in the meantime: the row is
         // gone because the execution finished, not because the work item was cancelled.
-        if (currentlyExecuting) {
+        if (attempts.any { it == CancelAttempt.CURRENTLY_EXECUTING }) {
             return CancelOutcome(
                 cancelled = false,
                 rejection = REJECTION_CURRENTLY_EXECUTING,
@@ -409,10 +412,23 @@ class DurableSpikeBackend(
             )
         }
 
-        val cancelled = remaining.isEmpty()
+        // A registration that is still there was not cancelled.
+        if (remaining.isNotEmpty()) {
+            return CancelOutcome(
+                cancelled = false,
+                rejection = REJECTION_STILL_REGISTERED,
+                multipleRegistrations = registered.size > 1,
+            )
+        }
+
+        // Nothing is registered any more - but that alone does not prove that *this* call
+        // cancelled anything. The registration may have been removed by the worker that finished
+        // in the meantime, before the engine even saw the cancel request. A successful cancel is
+        // only reported when the engine actually removed a registration during this call.
+        val cancelled = attempts.any { it == CancelAttempt.REMOVED }
         return CancelOutcome(
             cancelled = cancelled,
-            rejection = if (cancelled) null else REJECTION_STILL_REGISTERED,
+            rejection = if (cancelled) null else REJECTION_NOT_FOUND,
             multipleRegistrations = registered.size > 1,
         )
     }
@@ -433,18 +449,34 @@ class DurableSpikeBackend(
             }
         }
 
+    /** The outcome of a single cancel attempt against the engine. */
+    private enum class CancelAttempt {
+        /** The engine removed the registration. */
+        REMOVED,
+
+        /** The registration was already gone - the engine did not cancel anything. */
+        ALREADY_GONE,
+
+        /** The engine refused: the work item is currently executing. */
+        CURRENTLY_EXECUTING,
+    }
+
     /**
-     * Removes one registration through the engine. Returns a rejection reason, or null on success.
+     * Removes one registration through the engine.
+     *
+     * The three outcomes are kept apart on purpose: "the engine removed the row" and "the row was
+     * already gone" both leave no registration behind, but only the first one is a cancel.
      * Unexpected engine failures are not swallowed.
      */
-    private fun cancelRegistration(taskName: String, workId: String): String? = try {
+    private fun cancelRegistration(taskName: String, workId: String): CancelAttempt = try {
         scheduler.cancel(TaskInstanceId.of(taskName, workId))
-        null
+        CancelAttempt.REMOVED
     } catch (notFound: TaskInstanceNotFoundException) {
-        // Removed concurrently: there is nothing left to remove.
-        null
+        // The registration is gone already - most likely the worker finished and the engine
+        // removed the row before it processed the cancel request.
+        CancelAttempt.ALREADY_GONE
     } catch (running: TaskInstanceCurrentlyExecutingException) {
-        REJECTION_CURRENTLY_EXECUTING
+        CancelAttempt.CURRENTLY_EXECUTING
     }
 
     /** Reads the raw scheduler rows, bypassing the engine API, for spike assertions. */

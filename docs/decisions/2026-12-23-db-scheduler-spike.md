@@ -105,7 +105,7 @@ The mapping below is the one exercised by the spike. "Engine" means db-scheduler
 | `Constraints` (network, battery, storage, idle, QoS, heavy) | — | Not supported. The engine executes when it executes. Constraint evaluation would have to be built on top (e.g. reject or defer in the handler). |
 | `deadlineEpochMillis` | — | No native support; the engine has no "skip if too late" concept. |
 | `tags`, tag cancellation | — | Not supported by the engine; the backend needs its own tag index for group cancellation. |
-| cancel by id | `scheduler.cancel(taskInstanceId)` for **every** row that carries the id | The SPI cancels by id and carries no trigger; the adapter looks the id up in the table (any task name) and cancels every row it finds. Cancelling a *currently executing* item throws `TaskInstanceCurrentlyExecutingException` — the request is acknowledged but the running execution is not interrupted. |
+| cancel by id | `scheduler.cancel(taskInstanceId)` for **every** row that carries the id | The SPI cancels by id and carries no trigger; the adapter looks the id up in the table (any task name) and cancels every row it finds. Cancelling a *currently executing* item throws `TaskInstanceCurrentlyExecutingException` — the request is acknowledged but the running execution is not interrupted. A row that is already gone throws `TaskInstanceNotFoundException`, which is **not** a successful cancel: the work item may have been executed instead (see [Cancellation semantics](#cancellation-semantics)). |
 | task query / state observation | `getScheduledExecution` (single item only) | No KMP-shaped query or state model. The backend must maintain its own metadata table and map it to `TaskState`. |
 | execution history | `last_success` / `last_failure` / `consecutive_failures` columns | Engine-level counters only; the library's own history/event store remains separate. |
 | chains (`BackendChainRequest`) | — | Not supported. A chain engine (or a backend-side continuation row) is required. |
@@ -222,7 +222,7 @@ is a new registration by definition), while `UPDATE` never does.
 ## Cancellation semantics
 
 `cancel(id)` addresses a user id, so the adapter looks the id up in the table (under any task
-name) and only reports success when nothing is registered under the id any more
+name) and reports success only when the engine really removed a registration during this call
 (`CancellationTest`):
 
 | Situation | Result |
@@ -232,12 +232,14 @@ name) and only reports success when nothing is registered under the id any more
 | Unknown id | not cancelled, `NOT_FOUND` |
 | Execution currently running | not cancelled, `WORK_ITEM_CURRENTLY_EXECUTING`; the row stays visible (the engine refuses to cancel a picked row) |
 | Execution currently running and finishing before the cancel is verified | not cancelled, `WORK_ITEM_CURRENTLY_EXECUTING` — the row disappears because the run finished, not because the work item was cancelled |
+| The one-time execution finishes before the engine processes the cancel request | not cancelled, `NOT_FOUND` — the work item ran, the engine found nothing left to cancel |
 | The row is still registered after the cancel | not cancelled, `STILL_REGISTERED` |
 | Repeated cancel | the second call reports `NOT_FOUND` |
 | The same id registered under both task names | the conflict is reported explicitly (`multipleRegistrations = true`) instead of silently picking one of the rows; both rows are removed |
 
-Unexpected engine failures are not swallowed: only `TaskInstanceNotFoundException` (removed
-concurrently) and `TaskInstanceCurrentlyExecutingException` are translated into a rejection.
+Unexpected engine failures are not swallowed: only `TaskInstanceNotFoundException` (the
+registration was already gone) and `TaskInstanceCurrentlyExecutingException` are translated into a
+rejection.
 
 **A refusal is never turned into a success by a later observation.** The engine refuses to cancel a
 picked row, so the cancel request did not succeed — even if the running execution finishes a moment
@@ -246,6 +248,16 @@ keeps the `WORK_ITEM_CURRENTLY_EXECUTING` rejection for the whole operation and 
 cancel only when the adapter itself removed the registration and no attempt was refused
 (`CancellationTest > a cancel that hits a running execution is not a success even when the execution
 ends`).
+
+**An empty table is not a proof of a cancel either.** The same holds in the other direction: the
+worker may finish before the engine even processes the cancel request, and db-scheduler then removes
+the completed one-time row itself. `scheduler.cancel` answers `TaskInstanceNotFoundException`, the
+table is empty — and nothing was cancelled, the work item *executed*. The adapter therefore keeps
+the three outcomes of a cancel attempt apart (`REMOVED`, `ALREADY_GONE`,
+`CURRENTLY_EXECUTING`) and reports a successful cancel only when the engine removed a registration
+(`CancellationTest > a cancel does not report success when the one-time execution finishes before
+the scheduler cancel call`). A repeated cancel of an already cancelled id still reports
+`NOT_FOUND`.
 
 ## Scheduling semantics, recovery and misfires
 
@@ -420,8 +432,9 @@ The suite covers, per file:
   item that is executed after the restart.
 - `CancellationTest` — cancellation by user id for one-time and periodic registrations, an
   unknown id, a running execution, a repeated cancel, and an id registered under two task names;
-  a cancel is only reported as successful when the adapter removed the registration — a cancel that
-  hit a running execution stays a rejection even when the execution ends before the verification.
+  a cancel is only reported as successful when the engine removed the registration — a cancel that
+  hit a running execution stays a rejection even when the execution ends before the verification,
+  and a cancel whose target finished before the engine processed the request reports `NOT_FOUND`.
 - `PeriodicUpdateTest` — an update of a periodic registration changes the payload without touching
   the current schedule: it does not write a stale execution time back, does not resurrect a
   registration that disappeared and does not overwrite a registration the scheduler is running.

@@ -224,4 +224,54 @@ class CancellationTest {
             backend.close()
         }
     }
+
+    @Test
+    fun `a cancel does not report success when the one-time execution finishes before the scheduler cancel call`() {
+        // The worker can finish before the engine even processes the cancel request: db-scheduler
+        // removes a completed one-time item, so `scheduler.cancel` then finds nothing and reports
+        // `TaskInstanceNotFoundException`. The work item was executed, not cancelled - the cancel
+        // must not claim success just because no registration is left.
+        val dir = SpikeSupport.freshDir("cancel-execution-finished-first")
+        val gate = CountDownLatch(1)
+        val worker = RecordingWorker(gate = gate)
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), worker)
+        try {
+            backend.enqueue(oneTime("cancel-finished-first", delayMs = 0))
+            backend.start()
+            assertTrue(
+                worker.started.await(30, TimeUnit.SECONDS),
+                "the worker must be running before the cancel is attempted",
+            )
+
+            backend.faultInjector = { label ->
+                if (label == DurableSpikeBackend.FAULT_BEFORE_CANCEL) {
+                    // Let the execution finish: the engine then removes the one-time row, so the
+                    // cancel request arrives after the work item is gone.
+                    gate.countDown()
+                    assertTrue(
+                        SpikeSupport.awaitUntil(30_000) {
+                            backend.rawRows().none { it.taskInstance == "cancel-finished-first" }
+                        },
+                        "the completed one-time item must be removed by the scheduler",
+                    )
+                }
+            }
+
+            val outcome = backend.cancel("cancel-finished-first")
+
+            assertFalse(
+                outcome.cancelled,
+                "the work item was executed, not cancelled: the cancel must not report success",
+            )
+            assertEquals(DurableSpikeBackend.REJECTION_NOT_FOUND, outcome.rejection)
+            assertTrue(
+                backend.rawRows().none { it.taskInstance == "cancel-finished-first" },
+                "the registration is gone because the work item ran",
+            )
+            assertEquals(1, worker.invocations.get(), "the work item must have been executed")
+        } finally {
+            gate.countDown()
+            backend.close()
+        }
+    }
 }

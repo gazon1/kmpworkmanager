@@ -29,8 +29,10 @@ any release artifact, and no shipped module depends on it or on db-scheduler.
   task with a per-instance completion handler), so one user id is one row and a replacement is a
   single `UPDATE` - with no window in which the work item is lost.
 - Cancellation by user id (which carries no trigger): one-time, periodic, unknown, running,
-  repeated, the case where one id is registered under two scheduler task names, and the case where a
-  running execution finishes while the cancel is verified — the cancel stays a rejection.
+  repeated, the case where one id is registered under two scheduler task names, the case where a
+  running execution finishes while the cancel is verified — the cancel stays a rejection — and the
+  case where the execution finishes *before* the engine processes the cancel request: an empty table
+  is not a proof of a cancel, so the result is `NOT_FOUND` and not a successful cancel.
 - `UPDATE` of a periodic registration: the payload changes, the current schedule does not. The
   engine's public API cannot express a payload-only update, so the spike writes the payload with a
   minimal versioned, `picked = 0`-guarded conditional update and never resurrects a registration
@@ -101,7 +103,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | `CoroutineBridgeTest` | The suspending worker contract is bridged safely: no leaked threads, cancellation is never reported as success, `close()` returns promptly, and a blocking worker does not starve other items. |
 | `TaskIdentityTest` | One task descriptor serves both trigger kinds; one user id is never represented by two registrations; a trigger change updates the row in place; parallel enqueues leave one registration; an ambiguous id is refused instead of resolved by guessing (including a refused payload read). |
 | `ReplacementAtomicityTest` | A replacement has no loss window: an operation aborted before or after the write leaves the work item registered in the real SQLite table, and a child process that dies exactly at that point still leaves a confirmed work item that is executed after the restart. |
-| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. A cancel that hit a running execution stays a rejection even when the execution ends before the cancel is verified. |
+| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. A cancel that hit a running execution stays a rejection even when the execution ends before the cancel is verified, and a cancel whose target finished before the engine processed the request reports `NOT_FOUND` instead of a successful cancel. |
 | `PeriodicUpdateTest` | An update of a periodic registration changes the payload without touching the schedule: it does not write a stale execution time back, does not resurrect a registration that disappeared, does not overwrite a registration the scheduler is running, and preserves the trigger kind, interval and attempt. |
 | `SchemaOwnershipTest` | The configured table name is used for the schema, the indexes and the engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays idempotent and is committed even with autocommit disabled. |
 
