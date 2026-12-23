@@ -247,10 +247,10 @@ class DurableSpikeBackend(
         ExistingPolicy.UPDATE -> {
             val existing = rawRows().firstOrNull { it.taskInstance == instance.id }
             if (existing == null) {
-                // Nothing is registered under the id: there is no schedule to preserve, so the
-                // request is scheduled like a fresh registration.
-                val created = scheduler.scheduleIfNotExists(instance, executionTime)
-                EnqueueOutcome(scheduled = created)
+                // UPDATE changes an existing registration - it is not an enqueue. There is
+                // nothing to update, so the request is refused instead of creating a row.
+                // REPLACE is the operation that creates a missing registration.
+                EnqueueOutcome(scheduled = false, rejection = REJECTION_NOT_FOUND)
             } else {
                 val current = EnvelopeCodec.decode(String(existing.taskData, Charsets.UTF_8))
                 if (current.isOneTime()) {
@@ -380,10 +380,14 @@ class DurableSpikeBackend(
     /**
      * Cancels a scheduled work item by its stable id.
      *
-     * The SPI cancels by id and carries no trigger. Every registration of the id is cancelled -
      * including a row under a task name this adapter does not own - and the result is verified
      * against the table instead of assumed: the engine works on its own connections, and a cancel
      * is only successful when the engine really removed a registration during this call.
+     * The SPI cancels by id and carries no trigger. The id is cancelled only if every registration
+     * of that id belongs to this adapter: a row under a foreign task name is not owned here, so
+     * the request is refused before anything is changed. The result is verified against the table
+     * instead of assumed: the engine works on its own connections, and a cancel is only successful
+     * when the engine really removed a registration during this call.
      *
      * An empty table is not enough: the registration may have been removed by a worker that
      * finished before the engine processed the cancel request, so the outcome of every attempt is
@@ -393,6 +397,17 @@ class DurableSpikeBackend(
         val registered = registrationsOf(workId)
         if (registered.isEmpty()) {
             return CancelOutcome(cancelled = false, rejection = REJECTION_NOT_FOUND)
+        }
+
+        // Ownership is checked before anything is changed. A registration under a task name this
+        // adapter does not own is left alone, and the id is not modified at all: removing only
+        // the adapter's own row would leave the id in an ambiguous state.
+        if (registered.any { it != WORK_TASK }) {
+            return CancelOutcome(
+                cancelled = false,
+                rejection = REJECTION_FOREIGN_REGISTRATION,
+                multipleRegistrations = registered.size > 1,
+            )
         }
 
         faultInjector?.invoke(FAULT_BEFORE_CANCEL)

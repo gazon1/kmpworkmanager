@@ -10,7 +10,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -208,7 +207,7 @@ class PeriodicUpdateTest {
     }
 
     @Test
-    fun `an update of an unknown id schedules it`() {
+    fun `an update of an unknown id reports NOT_FOUND and creates nothing`() {
         val dir = SpikeSupport.freshDir("update-unknown")
         val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
         try {
@@ -216,9 +215,16 @@ class PeriodicUpdateTest {
                 periodic("update-unknown-1", "{\"v\":1}", ExistingPolicy.UPDATE, initialDelayMs = 600_000)
             )
 
-            assertTrue(outcome.scheduled)
-            assertNull(outcome.rejection)
-            assertEquals(1, backend.rawRows().count { it.taskInstance == "update-unknown-1" })
+            assertFalse(
+                outcome.scheduled,
+                "UPDATE changes an existing registration, it is not an enqueue",
+            )
+            assertEquals(DurableSpikeBackend.REJECTION_NOT_FOUND, outcome.rejection)
+            assertEquals(
+                0,
+                backend.rawRows().count { it.taskInstance == "update-unknown-1" },
+                "UPDATE must not create a registration",
+            )
         } finally {
             backend.close()
         }

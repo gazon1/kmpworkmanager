@@ -33,6 +33,11 @@ any release artifact, and no shipped module depends on it or on db-scheduler.
   running execution finishes while the cancel is verified — the cancel stays a rejection — and the
   case where the execution finishes *before* the engine processes the cancel request: an empty table
   is not a proof of a cancel, so the result is `NOT_FOUND` and not a successful cancel.
+- Registration ownership: `kmp-work` is the only task name the adapter owns. An id that is also
+  registered under a foreign task name is refused (`FOREIGN_REGISTRATION`) before anything is
+  changed — the foreign row is never removed, renamed or adopted by the adapter.
+- The difference between `REPLACE` and `UPDATE`: `REPLACE` creates a registration whose predecessor
+  is gone, `UPDATE` only changes an existing one and reports `NOT_FOUND` for an unknown id.
 - `UPDATE` of a periodic registration: the payload changes, the current schedule does not. The
   engine's public API cannot express a payload-only update, so the spike writes the payload with a
   minimal versioned, `picked = 0`-guarded conditional update and never resurrects a registration
@@ -80,7 +85,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 
 | File | Purpose |
 |---|---|
-| `DurableSpikeBackend.kt` | Thin adapter from the real Core SPI types onto db-scheduler. This is the mapping the ADR documents; it is not a backend implementation. Every work item is registered under the single task name `kmp-work`; the trigger kind and the repetition live in the payload and decide what the per-instance completion handler does. It refuses a `DataSource` whose connections have autocommit disabled, and an update of a periodic registration writes only the payload (a versioned, `picked = 0`-guarded conditional update), because the engine's API cannot express it. |
+| `DurableSpikeBackend.kt` | Thin adapter from the real Core SPI types onto db-scheduler. This is the mapping the ADR documents; it is not a backend implementation. Every work item is registered under the single task name `kmp-work`; the trigger kind and the repetition live in the payload and decide what the per-instance completion handler does. It refuses a `DataSource` whose connections have autocommit disabled, and an update of a periodic registration writes only the payload (a versioned, `picked = 0`-guarded conditional update), because the engine's API cannot express it. `kmp-work` is the only task name it owns: a foreign registration is never removed, and `UPDATE` never creates a registration. |
 | `WorkEnvelope.kt` / `EnvelopeCodec.kt` / `EnvelopeSerializer.kt` | The versioned JSON payload contract. No Java serialization is used: the payload is plain JSON with an explicit schema version, and an unknown version fails visibly instead of being coerced. |
 | `SqliteSupport.kt` | The application-owned `DataSource` and the application-owned scheduler schema (DDL adapted from db-scheduler's own SQLite test schema, Apache-2.0). The table name is configurable, validated as a plain SQL identifier, and used for the DDL, the indexes and the engine alike. |
 | `CrashHarness.kt` | Child-process entry point for the crash scenarios (`enqueue`, `run` and `replace` modes). It ends with `Runtime.halt` so no clean shutdown happens. The `replace` mode dies exactly at the point where a cross-trigger replacement is about to write. |
@@ -91,7 +96,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | Test | What it proves |
 |---|---|
 | `EnvelopeSerializationTest` | The persisted payload is versioned JSON; an unknown schema version fails visibly and stays visible instead of being dropped. |
-| `SchedulingPolicyTest` | `KEEP` / `REPLACE` / `UPDATE` map onto `scheduleIfNotExists` / `reschedule`; the stable id never produces two rows. |
+| `SchedulingPolicyTest` | `KEEP` / `REPLACE` / `UPDATE` map onto `scheduleIfNotExists` / `reschedule`; the stable id never produces two rows; `UPDATE` of an unknown id reports `NOT_FOUND` and creates nothing, while `REPLACE` creates the registration. |
 | `PeriodicFixedDelayTest` | The next periodic run is scheduled relative to completion, and the schedule survives a restart. |
 | `CrashRecoveryTest` | Committed work survives a real process kill; a handler killed mid-flight is detected as stale and executed again, within a measured recovery window. |
 | `TransactionBoundaryTest` | An enqueue is durable only after the commit; the engine does not commit when autocommit is disabled; the backend refuses such a `DataSource` up front (fail fast, no leaked connection); the engine cannot join a caller transaction; scheduler state and library metadata are separate sources of truth. |
@@ -103,7 +108,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | `CoroutineBridgeTest` | The suspending worker contract is bridged safely: no leaked threads, cancellation is never reported as success, `close()` returns promptly, and a blocking worker does not starve other items. |
 | `TaskIdentityTest` | One task descriptor serves both trigger kinds; one user id is never represented by two registrations; a trigger change updates the row in place; parallel enqueues leave one registration; an ambiguous id is refused instead of resolved by guessing (including a refused payload read). |
 | `ReplacementAtomicityTest` | A replacement has no loss window: an operation aborted before or after the write leaves the work item registered in the real SQLite table, and a child process that dies exactly at that point still leaves a confirmed work item that is executed after the restart. |
-| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. A cancel that hit a running execution stays a rejection even when the execution ends before the cancel is verified, and a cancel whose target finished before the engine processed the request reports `NOT_FOUND` instead of a successful cancel. |
-| `PeriodicUpdateTest` | An update of a periodic registration changes the payload without touching the schedule: it does not write a stale execution time back, does not resurrect a registration that disappeared, does not overwrite a registration the scheduler is running, and preserves the trigger kind, interval and attempt. |
+| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. A cancel that hit a running execution stays a rejection even when the execution ends before the cancel is verified, and a cancel whose target finished before the engine processed the request reports `NOT_FOUND` instead of a successful cancel. An id that is registered under a foreign task name is refused with `FOREIGN_REGISTRATION` and no row of that id is removed. |
+| `PeriodicUpdateTest` | An update of a periodic registration changes the payload without touching the schedule: it does not write a stale execution time back, does not resurrect a registration that disappeared, does not overwrite a registration the scheduler is running, and preserves the trigger kind, interval and attempt. An update of an unknown id reports `NOT_FOUND` and creates nothing. |
 | `SchemaOwnershipTest` | The configured table name is used for the schema, the indexes and the engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays idempotent and is committed even with autocommit disabled. |
 

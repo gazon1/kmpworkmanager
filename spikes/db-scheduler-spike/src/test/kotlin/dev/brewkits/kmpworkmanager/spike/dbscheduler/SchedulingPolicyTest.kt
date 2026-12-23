@@ -173,4 +173,45 @@ class SchedulingPolicyTest {
             backend.close()
         }
     }
+
+    @Test
+    fun `UPDATE on a missing one-time registration reports NOT_FOUND and creates nothing`() {
+        // UPDATE changes an existing registration; it is not an enqueue. If the id is not
+        // registered, there is nothing to update and nothing may be created.
+        val dir = SpikeSupport.freshDir("policy-update-missing-one-time")
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
+        try {
+            val outcome = backend.enqueue(
+                oneTime("update-missing-1", "{\"v\":1}", ExistingPolicy.UPDATE, delayMs = 1_000)
+            )
+
+            assertFalse(outcome.scheduled, "an update of a missing registration schedules nothing")
+            assertEquals(DurableSpikeBackend.REJECTION_NOT_FOUND, outcome.rejection)
+            assertEquals(
+                0,
+                backend.rawRows().count { it.taskInstance == "update-missing-1" },
+                "UPDATE must not create a registration",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `REPLACE on a missing registration creates it`() {
+        // REPLACE is the operation that creates a registration when the previous one is gone.
+        val dir = SpikeSupport.freshDir("policy-replace-missing")
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
+        try {
+            val outcome = backend.enqueue(
+                oneTime("replace-missing-1", "{\"v\":1}", ExistingPolicy.REPLACE, delayMs = 60_000)
+            )
+
+            assertTrue(outcome.scheduled)
+            assertEquals(1, backend.rawRows().count { it.taskInstance == "replace-missing-1" })
+            assertEquals("{\"v\":1}", backend.payloadOf("replace-missing-1")?.inputJson)
+        } finally {
+            backend.close()
+        }
+    }
 }

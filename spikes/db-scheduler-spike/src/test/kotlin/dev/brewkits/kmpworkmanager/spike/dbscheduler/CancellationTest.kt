@@ -140,7 +140,7 @@ class CancellationTest {
     fun `cancelling an id registered under two task names reports the identity conflict`() {
         // The adapter registers every id under one task name, so it cannot produce this state.
         // Another writer (or an older revision of the spike) can - and then the cancel must not
-        // silently pick one of the rows.
+        // touch any of the rows: the adapter does not own the foreign ones.
         val dir = SpikeSupport.freshDir("cancel-ambiguous")
         val dataSource = SqliteDataSource(SpikeSupport.dbFile(dir))
         val backend = DurableSpikeBackend(dataSource, RecordingWorker())
@@ -152,11 +152,12 @@ class CancellationTest {
             val outcome = backend.cancel("ambiguous-1")
 
             assertTrue(outcome.multipleRegistrations, "the identity conflict must be reported")
-            assertTrue(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertFalse(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertEquals(DurableSpikeBackend.REJECTION_FOREIGN_REGISTRATION, outcome.rejection)
             assertEquals(
-                0,
+                2,
                 backend.rawRows().count { it.taskInstance == "ambiguous-1" },
-                "every registration of the id must be gone",
+                "a refused cancel must not remove any registration of the id",
             )
         } finally {
             backend.close()
@@ -164,18 +165,75 @@ class CancellationTest {
     }
 
     @Test
-    fun `cancelling removes a registration under a task name the adapter does not own`() {
+    fun `cancelling refuses to touch an id that is registered under a task name the adapter does not own`() {
         val dir = SpikeSupport.freshDir("cancel-foreign")
         val dataSource = SqliteDataSource(SpikeSupport.dbFile(dir))
         val backend = DurableSpikeBackend(dataSource, RecordingWorker())
         try {
             SpikeSupport.insertRawRow(dataSource, taskName = "foreign-a", taskInstance = "foreign-1")
+            val before = backend.rawRows().single()
 
             val outcome = backend.cancel("foreign-1")
 
-            assertTrue(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertFalse(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertEquals(DurableSpikeBackend.REJECTION_FOREIGN_REGISTRATION, outcome.rejection)
             assertFalse(outcome.multipleRegistrations)
-            assertTrue(backend.rawRows().none { it.taskInstance == "foreign-1" })
+            val after = backend.rawRows().single()
+            assertEquals("foreign-a", after.taskName)
+            assertEquals(before.version, after.version, "the foreign registration must not be touched")
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `cancelling refuses an id that is registered under the adapter's task name and a foreign one`() {
+        // The ownership check happens before anything is changed: a foreign registration must not
+        // lead to a partial operation that removes the adapter's own row and leaves the id in an
+        // ambiguous state.
+        val dir = SpikeSupport.freshDir("cancel-mixed-ownership")
+        val dataSource = SqliteDataSource(SpikeSupport.dbFile(dir))
+        val backend = DurableSpikeBackend(dataSource, RecordingWorker())
+        try {
+            backend.enqueue(oneTime("mixed-1"))
+            SpikeSupport.insertRawRow(dataSource, taskName = "foreign-a", taskInstance = "mixed-1")
+            assertEquals(2, backend.rawRows().count { it.taskInstance == "mixed-1" })
+
+            val outcome = backend.cancel("mixed-1")
+
+            assertFalse(outcome.cancelled, "rejection: ${outcome.rejection}")
+            assertEquals(DurableSpikeBackend.REJECTION_FOREIGN_REGISTRATION, outcome.rejection)
+            assertTrue(outcome.multipleRegistrations, "the conflict must be reported")
+            assertEquals(
+                2,
+                backend.rawRows().count { it.taskInstance == "mixed-1" },
+                "no registration of the id may be removed",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `a repeated cancel does not remove a foreign registration`() {
+        val dir = SpikeSupport.freshDir("cancel-foreign-repeated")
+        val dataSource = SqliteDataSource(SpikeSupport.dbFile(dir))
+        val backend = DurableSpikeBackend(dataSource, RecordingWorker())
+        try {
+            SpikeSupport.insertRawRow(dataSource, taskName = "foreign-a", taskInstance = "foreign-2")
+
+            val first = backend.cancel("foreign-2")
+            val second = backend.cancel("foreign-2")
+
+            assertFalse(first.cancelled)
+            assertFalse(second.cancelled)
+            assertEquals(DurableSpikeBackend.REJECTION_FOREIGN_REGISTRATION, first.rejection)
+            assertEquals(DurableSpikeBackend.REJECTION_FOREIGN_REGISTRATION, second.rejection)
+            assertEquals(
+                1,
+                backend.rawRows().count { it.taskInstance == "foreign-2" },
+                "the foreign registration must survive every attempt",
+            )
         } finally {
             backend.close()
         }

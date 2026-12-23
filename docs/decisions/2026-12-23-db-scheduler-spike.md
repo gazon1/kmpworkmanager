@@ -96,8 +96,8 @@ The mapping below is the one exercised by the spike. "Engine" means db-scheduler
 | `TaskTrigger.Periodic(intervalMs, initialDelayMs)` | the same task; the per-instance completion handler reschedules at `timeDone + interval` | The per-instance interval lives in the versioned JSON payload, so the schedule survives a restart. The delay is relative to **completion**, which matches Core's fixed-delay semantics; a delay relative to the start (`FixedRate`) does not. |
 | `TaskTrigger.ContentUri` | — | Not supported by the engine. |
 | `ExistingPolicy.KEEP` | `scheduleIfNotExists` (≈ `WHEN_EXISTS_DO_NOTHING`) | Existing payload and timer are retained; the row is not touched at all. |
-| `ExistingPolicy.REPLACE` | `reschedule(id, newTime, newData)` (≈ `WHEN_EXISTS_RESCHEDULE`) | One atomic `UPDATE`; the timer is reset (for a periodic item the next run is `now + initialDelay`, as the SPI requires). The row is never deleted and re-created. A race with a running execution is reported as `TaskInstanceCurrentlyExecutingException`. |
-| `ExistingPolicy.UPDATE` | a minimal conditional update (`update … set task_data = ?, version = version + 1 where … and picked = 0 and version = ?`) for a periodic registration; `reschedule(id, newTime, newData)` for a one-time registration | Payload replaced, timer preserved. Applied to a **one-time** registration the SPI ignores UPDATE and treats it as a replacement, and the spike does the same. For a **periodic** registration the engine's public API cannot express a payload-only update (see [Updating a periodic registration](#updating-a-periodic-registration)), so the adapter writes the payload itself and never touches the execution time. |
+| `ExistingPolicy.REPLACE` | `reschedule(id, newTime, newData)` (≈ `WHEN_EXISTS_RESCHEDULE`), `scheduleIfNotExists` when the id is not registered | One atomic `UPDATE`; the timer is reset (for a periodic item the next run is `now + initialDelay`, as the SPI requires). The row is never deleted and re-created. A race with a running execution is reported as `TaskInstanceCurrentlyExecutingException`. |
+| `ExistingPolicy.UPDATE` | a minimal conditional update (`update … set task_data = ?, version = version + 1 where … and picked = 0 and version = ?`) for a periodic registration; `reschedule(id, newTime, newData)` for a one-time registration | Payload replaced, timer preserved. Applied to a **one-time** registration the SPI ignores UPDATE and treats it as a replacement, and the spike does the same. For a **periodic** registration the engine's public API cannot express a payload-only update (see [Updating a periodic registration](#updating-a-periodic-registration)), so the adapter writes the payload itself and never touches the execution time. `UPDATE` changes an **existing** registration only: if the id is not registered, the request is refused with `NOT_FOUND` and nothing is created - `REPLACE` is the operation that creates a missing registration. |
 | `BackendExecutionHost.execute` (suspending) | synchronous `execute` handler | Bridged with `runBlocking` on a cancellable `SupervisorJob`, so `close()` can cancel a running worker. Cancellation is reported as a failure, never as success. |
 | `WorkerResult.Success` | handler returns normally | One-time tasks are then deleted from the table. |
 | `WorkerResult.Failure` / `WorkerResult.Retry` | handler throws | The task's failure handler is chosen per instance: a periodic item keeps its cadence, a one-time item is retried after 5 minutes (db-scheduler's default retry interval). The SPI's `maxRetries`/`backoffPolicy` are **not** honoured and would need a custom `FailureHandler`. |
@@ -105,7 +105,7 @@ The mapping below is the one exercised by the spike. "Engine" means db-scheduler
 | `Constraints` (network, battery, storage, idle, QoS, heavy) | — | Not supported. The engine executes when it executes. Constraint evaluation would have to be built on top (e.g. reject or defer in the handler). |
 | `deadlineEpochMillis` | — | No native support; the engine has no "skip if too late" concept. |
 | `tags`, tag cancellation | — | Not supported by the engine; the backend needs its own tag index for group cancellation. |
-| cancel by id | `scheduler.cancel(taskInstanceId)` for **every** row that carries the id | The SPI cancels by id and carries no trigger; the adapter looks the id up in the table (any task name) and cancels every row it finds. Cancelling a *currently executing* item throws `TaskInstanceCurrentlyExecutingException` — the request is acknowledged but the running execution is not interrupted. A row that is already gone throws `TaskInstanceNotFoundException`, which is **not** a successful cancel: the work item may have been executed instead (see [Cancellation semantics](#cancellation-semantics)). |
+| cancel by id | `scheduler.cancel(taskInstanceId)` for the rows of the id that belong to the adapter | The SPI cancels by id and carries no trigger; the adapter looks the id up in the table (any task name) and cancels its own rows. A row under a task name the adapter does not own is never removed: the request is refused with `FOREIGN_REGISTRATION` before anything is changed. Cancelling a *currently executing* item throws `TaskInstanceCurrentlyExecutingException` — the request is acknowledged but the running execution is not interrupted. A row that is already gone throws `TaskInstanceNotFoundException`, which is **not** a successful cancel: the work item may have been executed instead (see [Cancellation semantics](#cancellation-semantics)). |
 | task query / state observation | `getScheduledExecution` (single item only) | No KMP-shaped query or state model. The backend must maintain its own metadata table and map it to `TaskState`. |
 | execution history | `last_success` / `last_failure` / `consecutive_failures` columns | Engine-level counters only; the library's own history/event store remains separate. |
 | chains (`BackendChainRequest`) | — | Not supported. A chain engine (or a backend-side continuation row) is required. |
@@ -214,6 +214,12 @@ explicit reason instead of being reported as a success: `NOT_FOUND` (the registr
 `WORK_ITEM_CURRENTLY_EXECUTING` (the scheduler is running it) or `CONCURRENT_MODIFICATION` (the row
 kept changing).
 
+**`UPDATE` never creates a registration.** If the id is not registered, there is no schedule to
+preserve and no payload to update: the request is refused with `NOT_FOUND` and the table stays
+empty (`SchedulingPolicyTest > UPDATE on a missing one-time registration reports NOT_FOUND and
+creates nothing`, `PeriodicUpdateTest > an update of an unknown id reports NOT_FOUND and creates
+nothing`). `REPLACE` is the operation that creates a registration whose predecessor is gone.
+
 **What is still not claimed.** This is a conditional write on the engine's own table, so it depends
 on the engine's schema and versioning rules and must be re-checked when the engine version changes.
 `REPLACE` deliberately re-creates a registration that has disappeared in the meantime (a replacement
@@ -235,11 +241,20 @@ name) and reports success only when the engine really removed a registration dur
 | The one-time execution finishes before the engine processes the cancel request | not cancelled, `NOT_FOUND` — the work item ran, the engine found nothing left to cancel |
 | The row is still registered after the cancel | not cancelled, `STILL_REGISTERED` |
 | Repeated cancel | the second call reports `NOT_FOUND` |
-| The same id registered under both task names | the conflict is reported explicitly (`multipleRegistrations = true`) instead of silently picking one of the rows; both rows are removed |
+| The same id registered under both task names | the conflict is reported explicitly (`multipleRegistrations = true`) instead of silently picking one of the rows; the request is refused with `FOREIGN_REGISTRATION` and **no** row of that id is removed |
+| An id registered under a task name the adapter does not own | not cancelled, `FOREIGN_REGISTRATION`; the foreign row is left untouched |
 
 Unexpected engine failures are not swallowed: only `TaskInstanceNotFoundException` (the
 registration was already gone) and `TaskInstanceCurrentlyExecutingException` are translated into a
 rejection.
+
+**Foreign registrations are not the adapter's to remove.** `DurableSpikeBackend.WORK_TASK` is the
+only task name this adapter owns; every other name is a foreign (or legacy) registration that the
+adapter cannot adopt, rename, execute or delete. If the id is registered under such a name, the
+cancel request is refused with `FOREIGN_REGISTRATION` **before** any `scheduler.cancel` call, so the
+operation cannot remove the adapter's own row and leave the id in an ambiguous state. The foreign
+rows stay in the table and stay diagnosable; a migration for them is a separate task of the
+production backend.
 
 **A refusal is never turned into a success by a later observation.** The engine refuses to cancel a
 picked row, so the cancel request did not succeed — even if the running execution finishes a moment
