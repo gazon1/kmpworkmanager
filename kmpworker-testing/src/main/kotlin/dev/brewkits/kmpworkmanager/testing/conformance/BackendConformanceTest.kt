@@ -37,6 +37,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.AfterClass
 import org.junit.AssumptionViolatedException
 import org.junit.Assume.assumeTrue
+import org.junit.ClassRule
+import org.junit.rules.TestRule
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -581,7 +583,7 @@ abstract class BackendConformanceTest {
     @Test
     fun `a task that is cancelled before it runs never runs`() = runTest(timeout = TEST_TIMEOUT) {
         val group = ConformanceCatalog.groupIdOf(BackendCapability.TASK_CANCELLATION)!!
-        runGroup(group) {
+        runGroup(group, "a task that is cancelled before it runs never runs") {
             val fixture = newFixture(backgroundScope)
             try {
                 requireCapability(fixture, BackendCapability.TASK_CANCELLATION)
@@ -606,7 +608,7 @@ abstract class BackendConformanceTest {
     @Test
     fun `a task that is cancelled while it runs stops the worker`() = runTest(timeout = TEST_TIMEOUT) {
         val group = ConformanceCatalog.groupIdOf(BackendCapability.TASK_CANCELLATION)!!
-        runGroup(group) {
+        runGroup(group, "a task that is cancelled while it runs stops the worker") {
             val fixture = newFixture(backgroundScope)
             try {
                 requireCapability(fixture, BackendCapability.TASK_CANCELLATION)
@@ -963,17 +965,26 @@ abstract class BackendConformanceTest {
 
     // ── The report ────────────────────────────────────────────────────────────
 
-    /** Runs one group of the suite and records how it ended. */
+    /**
+     * Runs one scenario of a group and records how it ended.
+     *
+     * A group can consist of more than one scenario - the cancellation group has two - and
+     * every scenario is recorded on its own: the group is only as good as its worst scenario.
+     */
     @Suppress("TooGenericExceptionCaught") // A group may fail with any exception.
-    private suspend fun TestScope.runGroup(id: String, body: suspend TestScope.() -> Unit) {
+    private suspend fun TestScope.runGroup(
+        id: String,
+        scenario: String = id,
+        body: suspend TestScope.() -> Unit
+    ) {
         try {
             body()
-            record(id, ConformanceStatus.PASSED, null)
+            record(id, scenario, ConformanceStatus.PASSED, null)
         } catch (skip: AssumptionViolatedException) {
-            record(id, ConformanceStatus.SKIPPED, skip.message)
+            record(id, scenario, ConformanceStatus.SKIPPED, skip.message)
             throw skip
         } catch (failure: Throwable) {
-            record(id, ConformanceStatus.FAILED, failure.message ?: failure.toString())
+            record(id, scenario, ConformanceStatus.FAILED, failure.message ?: failure.toString())
             throw failure
         }
     }
@@ -988,9 +999,9 @@ abstract class BackendConformanceTest {
         state.options = options()
     }
 
-    /** Records the outcome of a group. */
-    private fun record(id: String, status: ConformanceStatus, reason: String?) {
-        state().results[id] = ConformanceGroupResult(id, status, reason)
+    /** Records the outcome of a scenario of a group. */
+    private fun record(id: String, scenario: String, status: ConformanceStatus, reason: String?) {
+        state().record(id, scenario, status, reason)
     }
 
     /** The state of the test class this instance belongs to. */
@@ -1001,13 +1012,28 @@ abstract class BackendConformanceTest {
         private val TEST_TIMEOUT = 30.seconds
 
         /**
-         * Prints the conformance report and fails the run when the backend advertises a
-         * capability the suite did not exercise.
+         * The rule that gives every suite class its own conformance state.
+         *
+         * The rule starts the run of the class - with a fresh state, even when the class ran
+         * before in the same JVM - and ends it: the report of that class is printed, verified
+         * and released. Two suites can therefore run side by side without influencing each
+         * other.
+         */
+        @ClassRule
+        @JvmField
+        val CONFORMANCE_CLASS_RULE: TestRule = ConformanceClassRule()
+
+        /**
+         * Prints the conformance report of the class that just ran and fails the run when the
+         * backend advertises a capability the suite did not exercise.
+         *
+         * Only the state of that class is verified: the run of another class is verified when
+         * that class ends.
          */
         @JvmStatic
         @AfterClass
         fun printReport() {
-            ConformanceState.all().forEach { state -> state.printAndVerify() }
+            ConformanceState.finishCurrentRun()
         }
     }
 }

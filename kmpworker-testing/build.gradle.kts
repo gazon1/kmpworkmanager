@@ -111,9 +111,10 @@ tasks.withType<AbstractPublishToMaven>().configureEach {
     mustRunAfter(tasks.withType<Sign>())
 }
 
-// The negative fixture of the suite is a subclass of the suite itself, so the test scan
-// would pick it up and run it - and it fails on purpose. The test that uses it runs one of
-// its groups and asserts that the group fails.
+// The fixtures of the suite are subclasses of the suite itself, so the test scan would pick
+// them up and run them - and some of them fail on purpose. The tests that use them run single
+// groups of them and assert what those groups do.
 tasks.test {
     exclude("**/LyingBackendSuite.class")
+    exclude("**/TruthFixtureSuite.class")
 }

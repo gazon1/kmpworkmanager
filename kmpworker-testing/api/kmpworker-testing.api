@@ -1,4 +1,5 @@
 public abstract class dev/brewkits/kmpworkmanager/testing/conformance/BackendConformanceTest {
+	public static final field CONFORMANCE_CLASS_RULE Lorg/junit/rules/TestRule;
 	public static final field Companion Ldev/brewkits/kmpworkmanager/testing/conformance/BackendConformanceTest$Companion;
 	public fun <init> ()V
 	public final fun a callback that arrives after the close is answered instead of crashing ()V

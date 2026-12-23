@@ -6,10 +6,33 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * The outcome of one scenario of a conformance group.
+ *
+ * A group can consist of more than one scenario - the cancellation group has two - and the
+ * outcome of the group is the outcome of its worst scenario: a group that passed one scenario
+ * and failed another has not passed.
+ */
+internal data class ConformanceScenarioResult(
+    /** The group the scenario belongs to. */
+    val group: String,
+
+    /** The name of the scenario. */
+    val scenario: String,
+
+    /** How the scenario ended. */
+    val status: ConformanceStatus,
+
+    /** Why the scenario ended that way. */
+    val reason: String?
+)
+
+/**
  * What one conformance run observed.
  *
  * The state belongs to a test class, not to a single test: JUnit creates a new instance per
- * test method, and the report has to outlive them all.
+ * test method, and the report has to outlive them all. Every class owns its own state - the
+ * run of one class never sees the results of another one - and the state is released when the
+ * class ends, so a class that runs again starts with an empty state.
  */
 class ConformanceState internal constructor(val className: String) {
     /** The id of the backend the class runs against. */
@@ -27,10 +50,35 @@ class ConformanceState internal constructor(val className: String) {
     /** The options of the run. */
     var options: ConformanceOptions? = null
 
-    /** The outcome of every group that ran. */
+    /**
+     * The aggregated outcome of every group that ran.
+     *
+     * A group with more than one scenario has one entry here - the worst outcome of its
+     * scenarios. The scenarios themselves are kept apart, in [scenariosOf].
+     */
     val results: MutableMap<String, ConformanceGroupResult> = ConcurrentHashMap()
 
+    private val scenarios: MutableList<ConformanceScenarioResult> = mutableListOf()
+
     private val reported = AtomicBoolean(false)
+
+    /**
+     * Records the outcome of one scenario of a group.
+     *
+     * The group is aggregated again: a failed scenario is never overwritten by a passed one,
+     * and a skipped scenario never becomes a passed one.
+     */
+    internal fun record(group: String, scenario: String, status: ConformanceStatus, reason: String?) {
+        val groupScenarios = synchronized(scenarios) {
+            scenarios.add(ConformanceScenarioResult(group, scenario, status, reason))
+            scenarios.filter { it.group == group }
+        }
+        results[group] = ConformanceGroups.aggregate(group, groupScenarios)
+    }
+
+    /** The scenarios of a group, in the order they ran. */
+    internal fun scenariosOf(group: String): List<ConformanceScenarioResult> =
+        synchronized(scenarios) { scenarios.filter { it.group == group } }
 
     /**
      * Prints the report of this run and fails it when the backend advertises a capability the
@@ -38,16 +86,9 @@ class ConformanceState internal constructor(val className: String) {
      */
     fun printAndVerify() {
         if (!reported.compareAndSet(false, true)) return
-        val declared = capabilities?.supported?.map { it.capability }?.toSet().orEmpty()
-        val report = ConformanceReport(
-            backendId = backendId,
-            backendName = backendName,
-            implementationVersion = implementationVersion,
-            declaredCapabilities = declared,
-            results = results.values.toList() + deferredResults(declared)
-        )
+        val report = report()
         println(report.render())
-        val problems = problems(declared)
+        val problems = problems(report.declaredCapabilities)
         if (problems.isNotEmpty()) {
             throw AssertionError(
                 "The backend '$backendId' does not satisfy the conformance suite:\n" +
@@ -55,6 +96,22 @@ class ConformanceState internal constructor(val className: String) {
             )
         }
     }
+
+    /** The report of this run. */
+    internal fun report(): ConformanceReport {
+        val declared = declaredCapabilities()
+        return ConformanceReport(
+            backendId = backendId,
+            backendName = backendName,
+            implementationVersion = implementationVersion,
+            declaredCapabilities = declared,
+            results = results.values.toList() + deferredResults(declared)
+        )
+    }
+
+    /** The capabilities the backend declared. */
+    private fun declaredCapabilities(): Set<BackendCapability> =
+        capabilities?.supported?.map { it.capability }?.toSet().orEmpty()
 
     /** The guarantees the backend advertises that this suite cannot check yet. */
     private fun deferredResults(
@@ -65,6 +122,13 @@ class ConformanceState internal constructor(val className: String) {
             if (group.coverage != ConformanceCoverage.DEFERRED) return@mapNotNull null
             ConformanceGroupResult(group.id, ConformanceStatus.NOT_COVERED, group.note)
         }
+
+    /** Whether every capability the backend advertises was exercised by this run. */
+    internal fun isComplete(): Boolean = declaredCapabilities().all { capability ->
+        val group = ConformanceCatalog.groupOf(capability) ?: return@all false
+        if (group.coverage == ConformanceCoverage.DEFERRED) return@all true
+        scenariosOf(group.id).size >= ConformanceScenarios.expectedCountOf(group.id)
+    }
 
     /** Everything that keeps the run from being a pass. */
     private fun problems(declared: Set<BackendCapability>): List<String> {
@@ -92,12 +156,22 @@ class ConformanceState internal constructor(val className: String) {
                     problems += "the group '${group.id}' of the advertised capability $capability failed: " +
                         (result.reason ?: "no reason given")
             }
+            // A group with more than one scenario is only verified when every scenario of it ran.
+            val expectedScenarios = ConformanceScenarios.expectedCountOf(group.id)
+            val ranScenarios = scenariosOf(group.id).size
+            if (result != null && ranScenarios < expectedScenarios) {
+                problems += "the backend advertises $capability, but the group '${group.id}' ran only " +
+                    "$ranScenarios of its $expectedScenarios scenarios"
+            }
         }
         return problems
     }
 
     companion object {
         private val states = ConcurrentHashMap<String, ConformanceState>()
+
+        /** The class whose run is in progress on this thread. */
+        private val currentClass = ThreadLocal<String?>()
 
         /** The state of the test class with the given name. */
         fun of(className: String): ConformanceState = states.computeIfAbsent(className) { ConformanceState(it) }
@@ -115,6 +189,57 @@ class ConformanceState internal constructor(val className: String) {
          */
         fun forget(className: String) {
             states.remove(className)
+        }
+
+        /**
+         * Starts the run of a test class.
+         *
+         * The state of the class is fresh: a class that ran before in the same JVM starts with
+         * an empty state and cannot inherit the results of the previous run.
+         */
+        internal fun begin(className: String): ConformanceState {
+            val state = ConformanceState(className)
+            states[className] = state
+            currentClass.set(className)
+            return state
+        }
+
+        /**
+         * Ends the run of a test class.
+         *
+         * The report of that class is printed and verified, and the state is released: the
+         * class does not hold it any more, and the run of another class is not affected.
+         */
+        internal fun finish(className: String) {
+            val state = states[className]
+            try {
+                if (state != null) {
+                    try {
+                        state.printAndVerify()
+                    } finally {
+                        states.remove(className)
+                    }
+                }
+            } finally {
+                if (currentClass.get() == className) currentClass.remove()
+            }
+        }
+
+        /**
+         * Ends the run of the class that is running on this thread.
+         *
+         * Without a class in progress - a manual call outside a suite run - the runs that are
+         * complete are verified. An unfinished run belongs to its own class, and that class
+         * verifies it when it ends. A run that is verified here keeps its state: the class it
+         * belongs to releases it when it ends.
+         */
+        internal fun finishCurrentRun() {
+            val className = currentClass.get()
+            if (className != null) {
+                finish(className)
+                return
+            }
+            states.values.filter { it.isComplete() }.forEach { it.printAndVerify() }
         }
     }
 }

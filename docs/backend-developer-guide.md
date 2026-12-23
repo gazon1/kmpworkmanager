@@ -636,13 +636,29 @@ The run **fails** when the backend advertises a capability whose group was skipp
 when the group never ran at all. That is the mechanism that turns a missing implementation into a
 failure instead of a skip.
 
+A group can consist of more than one scenario - the cancellation group has two: a task that is
+cancelled before it runs, and a task that is cancelled while it runs. Every scenario counts, and
+the group is only as good as its worst scenario: a group with one failed and one passed scenario
+is **failed**, and a group with one skipped scenario is **skipped** - a skip is never turned into a
+pass by the scenario next to it. The reason of such a group names the scenarios:
+
+```
+  PASSED cancellation - 2 scenarios passed
+  FAILED cancellation - 1 of 2 scenarios failed: a task that is cancelled while it runs stops the worker: the worker observed the cancellation
+```
+
+The group also counts as **not** verified when only some of its scenarios ran: an advertised
+capability whose group ran half of its scenarios has not been exercised, and the run fails.
+
 ### Adding a test for a new capability
 
 1. Add the capability to `BackendCapability` (Core) - a new enum constant is a compatible change.
 2. Add the group to `ConformanceCatalog` with the capability it needs and its coverage.
 3. Add the group to `BackendConformanceTest`, gated with `requireCapability(...)` so that a
    backend without the capability skips the group with a reason.
-4. Run the suite against the built-in backends (`kmpworker-jvm`, the Android backend) and against
+4. If the group consists of more than one scenario, list it in `ConformanceScenarios` - a group
+   whose scenarios did not all run is not a verified group.
+5. Run the suite against the built-in backends (`kmpworker-jvm`, the Android backend) and against
    the consumer sample.
 
 ### Compatibility policy

@@ -54,11 +54,16 @@ required check that no longer exists blocks every pull request. The stable aggre
 ## What was configured, and what was not
 
 - **Configured and verified:** the `main` branch requires the status check `PR gate (all checks)`.
-  Verify it with:
+  The configuration was read from the GitHub API (2026-12-24): the required context of `main` is
+  exactly `PR gate (all checks)`. Verify it again with:
 
   ```sh
   gh api repos/gazon1/kmpworkmanager/branches/main/protection
   ```
+
+  The name of the check is part of the contract: renaming the `pr-gate` job in the workflow
+  without updating the branch protection blocks every pull request, because the required context
+  no longer exists.
 
 - **Not configured on purpose:** required pull request reviews, the dismissal of stale reviews
   and the conversation-resolution requirement. Those are repository-owner decisions and are not
