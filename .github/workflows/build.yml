@@ -273,6 +273,12 @@ jobs:
   # (`always()`), and it only succeeds when all of them actually succeeded. A failed,
   # cancelled or unexpectedly skipped job makes the gate fail, so the required status
   # is always reported and never reports success for a broken build.
+  #
+  # The `needs` list covers the jobs of this file. The pull request is verified against the
+  # merge ref, which also carries the jobs of `main` — a job that only exists there would
+  # otherwise be ignored. The second step therefore asks the Actions API for every job of
+  # the run and waits for the ones that are still running, so the gate really means
+  # "all checks" and not "the checks of this branch".
   # ───────────────────────────────────────────────────────────────────────────
   pr-gate:
     name: PR gate (all checks)
@@ -286,8 +292,11 @@ jobs:
       - android-instrumented-tests
       - demo-builds
     if: always()
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Verify every required job succeeded
+      - name: Verify the jobs of this workflow succeeded
         env:
           COMMON_TESTS: ${{ needs.common-tests.result }}
           EXTERNAL_BACKEND: ${{ needs.external-backend.result }}
@@ -307,7 +316,50 @@ jobs:
             fi
           done
           if [ "$failed" -ne 0 ]; then
-            echo "::error::not every required check passed"
+            echo "::error::not every required check of this workflow passed"
             exit 1
           fi
-          echo "every required check passed"
+          echo "every required check of this workflow passed"
+
+      - name: Verify every other job of this run succeeded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GATE_JOB_NAME: PR gate (all checks)
+        run: |
+          set -u
+          deadline=$(( $(date +%s) + 3300 ))
+          while true; do
+            if ! listing=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+              --jq '.jobs[] | [.status, (.conclusion // ""), .name] | join("|")'); then
+              echo "::error::could not read the jobs of this run"
+              exit 1
+            fi
+            if [ -z "$listing" ]; then
+              echo "::error::this run reports no jobs"
+              exit 1
+            fi
+            mapfile -t rows <<<"$listing"
+            pending=0
+            failed=0
+            for row in "${rows[@]}"; do
+              IFS='|' read -r status conclusion name <<<"$row"
+              [ "$name" = "$GATE_JOB_NAME" ] && continue
+              if [ "$status" != "completed" ]; then
+                echo "still running: $name"
+                pending=1
+              elif [ "$conclusion" != "success" ]; then
+                echo "::error::$name finished with '$conclusion'"
+                failed=1
+              fi
+            done
+            [ "$failed" -eq 0 ] || { echo "::error::a job of this run did not succeed"; exit 1; }
+            [ "$pending" -eq 0 ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for the remaining jobs of this run"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "every job of this run succeeded"
