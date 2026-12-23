@@ -1185,7 +1185,9 @@ class JvmConcurrencyTest {
     fun `a cancel-by-tag never cancels a registration that dropped the tag`() = runTest {
         val runner = CountingRunner()
         val engine = engineFor(this, runner)
-        repeat(20) { round ->
+        // The race window between the selection and the transition is narrow, so the race
+        // is run many times: the assertion has to hold in every single round.
+        repeat(2000) { round ->
             engine.schedule(
                 plan(schedule = hourly, tags = setOf("tag"), policy = ExistingPolicy.REPLACE)
             )
@@ -1225,7 +1227,7 @@ class JvmConcurrencyTest {
     fun `a cancel-by-worker-key never cancels a registration that changed its worker`() = runTest {
         val runner = CountingRunner()
         val engine = engineFor(this, runner)
-        repeat(20) { round ->
+        repeat(2000) { round ->
             engine.schedule(
                 plan(schedule = hourly, workerKey = "first", policy = ExistingPolicy.REPLACE)
             )
