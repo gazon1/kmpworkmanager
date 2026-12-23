@@ -163,10 +163,12 @@ Telemetry is runtime-owned, because the runtime owns worker resolution and execu
 - The backend does not receive the hook and does not receive the legacy application
   configuration. It only receives the portable `BackendContext`.
 - The reported duration is the duration of the `doWork()` call alone, measured with a
-  monotonic clock: the worker creation and the worker cleanup are not part of it, and a system
-  clock change cannot distort it. The event timestamps stay wall-clock readings.
+  monotonic clock: the worker creation, the start callback and the worker cleanup are not part
+  of it, and a system clock change cannot distort it. The event timestamps stay wall-clock
+  readings.
 - A hook that throws, and a logger that throws while reporting a broken hook, never fail the
-  worker the telemetry describes.
+  worker the telemetry describes. Every exception of the synchronous callback is a telemetry
+  error, including a `CancellationException`: a callback never cancels the worker it observes.
 - Backend-specific scheduling diagnostics (durable enqueue commit, claim, lease expiry,
   reconciliation, unresolved worker or payload) stay backend events and must not be mixed into
   the runtime worker lifecycle. They must not carry raw input JSON, credentials or persisted
@@ -268,8 +270,9 @@ returns an explicit result and is never silently downgraded. The complete legacy
 - `TelemetryOwnershipTest` covers issue #32: the worker lifecycle events for success, terminal
   failure, retry, factory failure and cancellation, the instance scoping of the hook, the event
   ordering and the absence of process-wide event state. It also covers the measured duration:
-  the worker cleanup is not part of it, a wall-clock change does not distort it, and a broken
-  hook or a broken logger never fails the worker.
+  the start callback and the worker cleanup are not part of it, a wall-clock change does not
+  distort it, and a broken hook or a broken logger never fails the worker, not even when the
+  callback throws a `CancellationException`.
 - `CloseSemanticsTest` covers issue #33: a failing backend close is reported and rethrown by
   later closes, concurrent close callers observe the same outcome, an in-flight operation is
   cancelled when close starts, no operation is admitted after close, a late callback does not

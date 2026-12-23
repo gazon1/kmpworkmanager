@@ -306,14 +306,15 @@ internal class RuntimeImpl(
      * Runs a telemetry callback, keeping a broken hook from breaking the worker.
      *
      * A hook that throws and a logger that throws while reporting the broken hook are both
-     * contained: neither may fail the worker that the telemetry describes.
+     * contained: neither may fail the worker that the telemetry describes. Every exception
+     * of the synchronous callback is a telemetry error, including a [CancellationException]:
+     * a callback must never cancel the worker it observes. The real cancellation of a
+     * worker or of the runtime is handled by the execution and the lifecycle, not here.
      */
     @Suppress("TooGenericExceptionCaught") // A hook may throw anything.
     private inline fun emitTelemetry(event: String, block: () -> Unit) {
         try {
             block()
-        } catch (cause: CancellationException) {
-            throw cause
         } catch (cause: Throwable) {
             runCatching {
                 backendLogger.log(Logger.Level.WARN, "KmpWorkManager", "Telemetry $event failed", cause)
@@ -391,24 +392,29 @@ internal class RuntimeImpl(
         val outcome: WorkerResult
         try {
             outcome = try {
-                // The worker exists from now on: report the start of the run. The duration is
-                // measured with a monotonic source and covers doWork() only: creating and
-                // closing the worker is not part of the worker run.
-                val startMark = RuntimeClock.markNow()
-                notifyStarted(request, RuntimeClock.epochMillis())
-                try {
-                    worker.doWork(request.inputJson, WorkerEnvironment(
-                        progressListener = object : ProgressListener {
-                            override fun onProgressUpdate(progress: WorkerProgress) {
-                                if (executionJob?.isActive == true) {
-                                    val event = TaskProgressEvent(request.taskId, request.workerKey, progress)
-                                    this@RuntimeImpl.progress.tryEmit(event)
-                                    request.progressListener?.onProgressUpdate(progress)
-                                }
+                // The environment is prepared before the measurement starts: preparing the
+                // worker is not part of the worker run.
+                val environment = WorkerEnvironment(
+                    progressListener = object : ProgressListener {
+                        override fun onProgressUpdate(progress: WorkerProgress) {
+                            if (executionJob?.isActive == true) {
+                                val event = TaskProgressEvent(request.taskId, request.workerKey, progress)
+                                this@RuntimeImpl.progress.tryEmit(event)
+                                request.progressListener?.onProgressUpdate(progress)
                             }
-                        },
-                        isCancelled = { executionJob?.isCancelled == true }
-                    ))
+                        }
+                    },
+                    isCancelled = { executionJob?.isCancelled == true }
+                )
+                // The worker exists from now on: report the start of the run. The start hook
+                // is not part of the measured run either, so the measurement starts after it.
+                notifyStarted(request, RuntimeClock.epochMillis())
+                // The duration is measured with a monotonic source and covers doWork() only:
+                // creating and closing the worker, and the telemetry callbacks, are not part
+                // of the worker run.
+                val startMark = RuntimeClock.markNow()
+                try {
+                    worker.doWork(request.inputJson, environment)
                 } finally {
                     durationMs = RuntimeClock.elapsedMillis(startMark)
                 }

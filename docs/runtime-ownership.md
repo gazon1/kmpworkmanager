@@ -64,6 +64,12 @@ only the backend that owns the chain engine knows when a chain completed or was 
 Scheduling events of a backend (durable enqueue commit, claim, lease expiry, reconciliation)
 are backend diagnostics and must not be mixed into the runtime worker lifecycle.
 
+A telemetry callback is synchronous and never affects the worker it observes: every exception
+of the callback, including a `CancellationException`, is reported as a telemetry error and
+logged, and a logger that throws while reporting it is contained as well. Only the real
+cancellation of a worker or of a runtime propagates, and it produces no completion or failure
+event.
+
 The backend never receives the telemetry hook and never receives the legacy application
 configuration: only the portable `BackendContext` (execution host, logger, configuration).
 
@@ -125,6 +131,8 @@ does not close its backend again.
 The duration reported to the telemetry hook is the duration of the `doWork()` call alone:
 
 - Creating the worker and closing it are not part of the duration.
+- The `onTaskStarted()` callback is not part of the duration either: the measurement starts
+  immediately before `doWork()` and ends when it returns.
 - The duration is measured with a monotonic clock, so a system clock change during the run does
   not distort it and the duration is never negative.
 - The event timestamps stay wall-clock readings in Unix epoch milliseconds; a wall-clock

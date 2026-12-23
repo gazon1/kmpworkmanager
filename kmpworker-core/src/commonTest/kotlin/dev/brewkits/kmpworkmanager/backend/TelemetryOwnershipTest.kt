@@ -7,6 +7,7 @@ import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -376,6 +377,84 @@ class TelemetryOwnershipTest {
         try {
             val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
             assertEquals(WorkerResult.Success("done"), result)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aCancellationFromOnTaskStartedDoesNotCancelTheWorker() = runTest {
+        var didWork = false
+        val broken = object : TelemetryHook {
+            override fun onTaskStarted(event: TelemetryHook.TaskStartedEvent) =
+                throw CancellationException("telemetry cancelled")
+        }
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory {
+                didWork = true
+                WorkerResult.Success("done")
+            },
+            telemetry = broken
+        )
+        try {
+            val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            assertTrue(didWork, "A telemetry callback must not cancel the worker")
+            assertEquals(WorkerResult.Success("done"), result)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aCancellationFromOnTaskCompletedDoesNotChangeTheWorkerResult() = runTest {
+        val broken = object : TelemetryHook {
+            override fun onTaskCompleted(event: TelemetryHook.TaskCompletedEvent) =
+                throw CancellationException("telemetry cancelled")
+        }
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory { WorkerResult.Success("done") },
+            telemetry = broken
+        )
+        try {
+            val result = backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            assertEquals(WorkerResult.Success("done"), result)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aSlowStartHookIsNotPartOfTheDuration() = runTest {
+        val clock = FakeClock()
+        val telemetry = RecordingTelemetry()
+        val slowHook = object : TelemetryHook {
+            override fun onTaskStarted(event: TelemetryHook.TaskStartedEvent) {
+                clock.advance(200)
+                telemetry.onTaskStarted(event)
+            }
+
+            override fun onTaskCompleted(event: TelemetryHook.TaskCompletedEvent) {
+                telemetry.onTaskCompleted(event)
+            }
+        }
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            factory {
+                clock.advance(300)
+                WorkerResult.Success("done")
+            },
+            telemetry = slowHook
+        )
+        try {
+            withClock(clock) {
+                backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            }
+            assertEquals(300L, telemetry.completed.single().durationMs)
         } finally {
             runtime.close()
         }
