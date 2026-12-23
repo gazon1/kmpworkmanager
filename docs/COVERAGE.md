@@ -21,6 +21,11 @@ standalone coverage is 74.5% and HTTP coverage is 77.5%.
 
 CI uploads both reports alongside the HTTP report.
 
+The JVM backend module `:kmpworker-jvm` (added for [#8](https://github.com/gazon1/kmpworkmanager/issues/8))
+ships 44 JVM tests - the ported Sing scheduler suite plus the SPI conformance tests - and is
+measured by its own Kover report. It has no coverage floor yet; the other modules' floors stay
+where they are until the backend's own baseline is taken.
+
 ## Historical summary before the Core extraction
 
 | Area | Tests | Line coverage | How it is measured |

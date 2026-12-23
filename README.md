@@ -18,14 +18,16 @@
 ## Installation
 
 Android and JVM Desktop are the supported first-party platforms. The Android artifact
-includes the existing WorkManager/AlarmManager implementation. Independent JVM
-backends use the new [Core SPI and runtime](kmpworker-core/README.md); the built-in
-Desktop scheduler is tracked by #8. The legacy iOS documentation below describes
+includes the existing WorkManager/AlarmManager implementation. JVM Desktop uses the new
+[Core SPI and runtime](kmpworker-core/README.md) together with the official
+[JVM backend](kmpworker-jvm/README.md); independent backends can implement the same SPI
+themselves. The legacy iOS documentation below describes
 earlier releases while the remaining sources are retired in #27–#29.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-core:3.5.0") // JVM custom backend
+    implementation("dev.brewkits:kmpworkmanager-jvm:3.5.0") // JVM Desktop backend (includes Core)
+    implementation("dev.brewkits:kmpworkmanager-core:3.5.0") // Core only, for a custom backend
 }
 ```
 
@@ -501,6 +503,7 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Quick Start](docs/quickstart.md) | Running in 5 minutes |
 | [Platform Setup](docs/platform-setup.md) | Android & iOS configuration |
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
+| [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
 | [API Reference](docs/api-reference.md) | Full public API |
 | [Task Chains](docs/task-chains.md) | Chain API and recovery semantics |
 | [Built-in Workers](docs/BUILTIN_WORKERS_GUIDE.md) | Worker reference and input schema |

@@ -1,0 +1,232 @@
+# JVM backend (`dev.brewkits:kmpworkmanager-jvm`)
+
+The in-process backend for JVM Desktop applications. It implements the published Core SPI v1
+(`PlatformBackend`) and depends on `dev.brewkits:kmpworkmanager-core` only.
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm:3.5.0")
+}
+```
+
+## In-process semantics
+
+**Everything this backend schedules dies with the JVM process.** There is no schedule file, no
+database, no recovery pass, no boot handling. A task armed while the process was alive is
+armed in memory only; a task whose window passed while the process was closed is not replayed
+on the next start. A consumer that needs durability re-arms on start, or uses a backend that
+persists.
+
+What the backend does guarantee, for as long as the process lives:
+
+| Guarantee | Meaning |
+| --- | --- |
+| One loop per task identity | Recurring loops are keyed by task id; registering the same id again replaces the loop instead of adding a second one. |
+| `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an *active* task id does not reset its schedule. A task that succeeded, failed or was cancelled is not an active schedule any more - `KEEP` arms it again. |
+| `UPDATE` changes the payload | `ExistingPolicy.UPDATE` on an active task id changes the payload without resetting its timer. It applies to the runs that come next - never to the execution that is already running, and never to its retries. |
+| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A run-now asked for while a recurring execution is in flight is queued behind it; a run-now asked for while another run-now is in flight is satisfied by it. |
+| One execution per task | A task id is never executed twice at the same time - not by two run-nows, not by a run-now next to the recurring loop, and not across a replacement. |
+| Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
+| Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
+| No catch-up burst | The next run is measured from the end of the previous one, so a machine that slept for a day does not fire a burst of catch-up runs. |
+| Honest flex window | A periodic task with a flex window runs in the second half of that window of every period. |
+| Honest chain retry | A chain worker that asks for a retry is retried on its own; the workers that already succeeded are not run again. |
+| Deterministic close | `close()` cancels the backend-owned scope and waits for the loops to finish. It never cancels a scope the caller supplied. |
+
+## Capability table
+
+Guarantees are `BEST_EFFORT` unless noted. The absent capabilities are the honest part of the
+table: an absent capability means the operation is rejected with
+`BackendResult.Unsupported(capability)` instead of being silently ignored.
+
+### Supported
+
+| Capability | Guarantee | In-process meaning |
+| --- | --- | --- |
+| `ONE_TIME` | `BEST_EFFORT` | Runs once while the process lives; a task armed after the process ends never runs. |
+| `PERIODIC` | `BEST_EFFORT` | Fixed interval between runs, measured from the end of the previous run. |
+| `EXACT_TIME` | `BEST_EFFORT` | Runs at the requested instant while the process lives; no operating system wakes it. |
+| `WINDOWED` | `BEST_EFFORT` | Runs at the start of the window; the window end acts as the deadline. |
+| `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
+| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | One-time tasks start without waiting for a scheduler tick. |
+| `TASK_TAGS` | `GUARANTEED` | Tags are held in memory for the lifetime of the process. |
+| `TASK_DEADLINE` | `BEST_EFFORT` | A task whose deadline passed is skipped instead of executed - a run-now does not start it either. |
+| `TASK_CANCELLATION` | `BEST_EFFORT` | Cancels the loop and requests cooperative cancellation of a running worker. |
+| `ALL_TASK_CANCELLATION` | `BEST_EFFORT` | Cancels every task this backend registered. |
+| `TAG_CANCELLATION` | `BEST_EFFORT` | Cancels the tasks carrying the tag, in memory. |
+| `WORKER_TYPE_CANCELLATION` | `BEST_EFFORT` | Cancels the tasks running the worker key, in memory. |
+| `TASK_STATE_OBSERVATION` | `GUARANTEED` | In-memory state, valid for the lifetime of the process. |
+| `TASK_QUERY` | `GUARANTEED` | In-memory registry, valid for the lifetime of the process. |
+| `EXECUTION_HISTORY` | `BEST_EFFORT` | In-memory history; it is gone when the process exits. |
+| `TASK_CHAINS` | `BEST_EFFORT` | Steps run in order, the workers of one step run in parallel; a worker that asks for a retry is retried on its own, the chain is not run again. |
+| `CALENDAR_RECURRENCE` | `BEST_EFFORT` | Runs at a wall-clock boundary, in-process: the boundary comes from Core's `RecurrenceCalculator`, the wait is a coroutine timer. No exact wall-clock guarantee while the process sleeps or the system clock is changed - missed boundaries are not replayed and a timer that was already pending may fire late. See [Calendar recurrence](#calendar-recurrence). |
+
+### Not supported
+
+| Capability | Why | What a consumer gets |
+| --- | --- | --- |
+| `PERSISTENT_SCHEDULE` | Nothing is written to disk. | The task is armed in memory only. Re-arm on start. |
+| `PROCESS_DEATH_RECOVERY` | There is no process to recover into. | A task missed while the process was down is not replayed. |
+| `BOOT_RECOVERY` | There is no boot event in a desktop JVM. | Nothing re-arms on start. |
+| `CONTENT_URI` | A content URI trigger needs an operating system content resolver. | `BackendResult.Unsupported(CONTENT_URI)`. |
+| `DEVICE_IDLE` | There is no OS idle state to observe. | `BackendResult.Unsupported(DEVICE_IDLE)`. |
+| `ALLOW_WHILE_IDLE` | The OS flag has no meaning without an OS scheduler. | `BackendResult.Unsupported(ALLOW_WHILE_IDLE)`. |
+| `BATTERY_CONSTRAINTS` | No battery state to read. | `BackendResult.Unsupported(BATTERY_CONSTRAINTS)`. |
+| `STORAGE_CONSTRAINTS` | No storage-pressure signal. | `BackendResult.Unsupported(STORAGE_CONSTRAINTS)`. |
+| `NETWORK_CONSTRAINTS` | Connectivity is not observable without an OS service; use a worker that checks it. | `BackendResult.Unsupported(NETWORK_CONSTRAINTS)`. |
+| `UNMETERED_NETWORK_CONSTRAINT` | Same as above. | `BackendResult.Unsupported(UNMETERED_NETWORK_CONSTRAINT)`. |
+| `CHARGING_CONSTRAINT` | No charging state to read. | `BackendResult.Unsupported(CHARGING_CONSTRAINT)`. |
+| `CHAIN_PROGRESS` | Chain progress flushing is an Android-engine operation. | `BackendResult.Unsupported(CHAIN_PROGRESS)`. |
+
+Constraints are rejected, not ignored: a request that carries a network, unmetered-network,
+charging, battery, storage, device-idle or allow-while-idle constraint is refused with the
+capability that is missing, so a caller can tell the difference between "not scheduled" and
+"scheduled without the constraint I asked for".
+
+## Schedules
+
+`TaskTrigger.Periodic(intervalMs)` is a **fixed interval**. It fires every `intervalMs`,
+measured from the end of the previous run, so a long run shifts the next one instead of
+piling catch-ups on it. With `runImmediately = false` the first run waits for the first
+period, as the SPI defines it.
+
+### The flex window
+
+`TaskTrigger.Periodic(flexMs = ...)` narrows the moment of the run inside each period, and
+this backend honours it - it declares `PERIODIC_FLEX`, so the promise has to be real:
+
+- The flex window is the last `flexMs` of the period. The run is placed in the **second half**
+  of that window, so the wait between two runs is `intervalMs - flexMs / 2`.
+- The wait is measured from the **end of the previous run**, so a long run shifts the cadence
+  instead of producing a burst of catch-up runs.
+- A task with `runImmediately = false` waits for the flex window of its first period too - the
+  first run lands in the same place in the period as every later one.
+- A `flexMs` that is not between 1 ms and the interval is **rejected** with
+  `BackendResult.Rejected(INVALID_REQUEST)`. It is not clamped: a clamped window is a window
+  the caller did not ask for.
+
+A flex window is a window of *this* period. It is not a wall-clock recurrence:
+`Periodic(24h)` is not "daily at 03:00".
+
+### Calendar recurrence
+
+The backend can repeat a task at a wall-clock time - "every day at 03:00", "every Monday at
+09:00". The calendar arithmetic is **Core's**: `RecurrenceRule` names the rule and
+`RecurrenceCalculator` calculates the next boundary. This backend keeps the timer lifecycle
+and asks Core when the next boundary is - there is no second copy of the arithmetic here.
+
+The SPI trigger set is unchanged: there is no `TaskTrigger.Daily` and no `TaskTrigger.Weekly`,
+and the SPI major version is still 1. A recurring task is requested with the backend-specific
+request:
+
+```kotlin
+backend.enqueueRecurrence(
+    BackendRecurrenceRequest(
+        id = "nightly",
+        rule = RecurrenceRule.Daily(3, 0),
+        zone = TimeZone.of("Europe/Berlin"),
+        workerKey = "SyncWorker"
+    )
+)
+```
+
+The decision - and why the trigger contract stays as it is - is recorded in
+[ADR-002](decisions/2026-12-23-core-calendar-recurrence.md).
+
+The rules a caller can rely on:
+
+- **Strictly after.** The next boundary is always after now, never equal to it.
+- **Wall clock, not elapsed time.** A day that is 23 or 25 hours long still has exactly one
+  03:00. `Periodic(24h)` is not "daily at 03:00".
+- **The zone is explicit.** The zone travels with the request; the machine's default zone is
+  never used behind the caller's back. Re-arming a task with another zone moves its boundary.
+- **A skipped local time runs late, not never.** In a zone that jumps from 02:00 to 03:00, a
+  daily 02:30 task runs at 03:30 local that day - the wall-clock time is shifted forward by the
+  length of the gap.
+- **A repeated local time runs at the first pass.** In a zone that repeats 02:00 to 03:00, a
+  daily 02:30 task runs at the first 02:30, not at the second one an hour later.
+- **Missed boundaries are not replayed, but a pending timer may fire late.** The scheduler
+  never builds a backlog: a wall clock that jumps forward while the timer is still waiting does
+  not replay the boundaries it passed. The timer that was already pending fires once -
+  possibly after the wall-clock boundary it was armed for - and the boundary after that run is
+  derived from the clock of that moment. A JVM or an operating system that suspends the process
+  for hours therefore produces one late run, not a burst and not a lost day.
+- **The successor is derived after the run.** A run that takes longer than the period does not
+  move the next boundary: the boundary stays on the wall clock.
+- **`KEEP` keeps the boundary.** Re-arming the same id under `KEEP` keeps the existing loop
+  and its timer; the boundary does not move to the rule that was asked for.
+
+## Run now
+
+`JvmBackend.runNow(id)` is the counterpart of a recurring schedule: "something changed
+locally, deliver it now". It runs a registered task without touching its schedule.
+
+The rule that makes it safe is **one execution per task**: a task id is never executed twice at
+the same time. That covers the recurring loop, the run-nows and a replacement - a worker of a
+replaced generation that is still winding down keeps the next execution waiting.
+
+What a caller sees:
+
+| Situation | What happens |
+| --- | --- |
+| The task is waiting for its next period | The worker runs at once. The recurring schedule is not touched. |
+| A **recurring** execution of the task is in flight | The request is **queued**: no second execution starts next to it, and the queued run starts as soon as the recurring execution is over. The call still succeeds. |
+| Several run-nows arrive during one recurring execution | They are coalesced into one queued run: the worker runs once more, after the recurring execution is over. |
+| A **run-now** of the task is in flight | The request is **coalesced** into that run: the worker runs once, and the running one satisfies the request. |
+| The task was cancelled | The call is refused: a cancelled task stays cancelled. |
+| The deadline of the task has passed | The call is refused with `BackendResult.Rejected(DEADLINE_ALREADY_PASSED)`. |
+| The backend is closed | The call is refused with `BackendResult.Rejected(BACKEND_NOT_READY)`. |
+
+A run-now during a *recurring* execution is not satisfied by that execution: the recurring
+worker may already have read its data, and the request would be lost until the next period.
+The request is therefore queued - exactly one queued run, no matter how many run-nows arrive -
+and it starts as soon as the recurring execution is over. The queued run never runs next to the
+execution it was queued behind, and a cancellation, a replacement and a close drop it. Neither
+the interval nor the calendar boundary is moved by any of it.
+
+The deadline of the task applies to a run-now as well: a task whose deadline has passed is stale
+work, and a run-now does not start it. The deadline is checked again right before the worker
+starts, because the time can pass between the call and the start; a task that got stale in
+between is skipped and shows up in the history as a skip.
+
+The other side of the rule is a recurring execution that wakes up while a run-now is in
+flight: it waits for that run instead of running the worker a second time at the same moment.
+The wait shifts the cadence of that one execution - the next period is measured from its end
+- and it never produces a catch-up burst.
+
+## Time
+
+The backend takes an injectable `java.time.Clock`:
+
+```kotlin
+JvmBackend(clock = Clock.fixed(instant, ZoneOffset.UTC))
+```
+
+The clock is used for the exact and windowed triggers, for the deadlines and for the execution
+history. It is injectable so the timing can be tested without sleeping. The default is
+`Clock.systemUTC()`.
+
+## Lifecycle
+
+```kotlin
+val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+val backend = JvmBackend(scope = scope)
+// ...
+backend.close()   // cancels the backend's own loops; `scope` stays active
+```
+
+The backend owns a `SupervisorJob` that is a child of the caller's job when one is supplied,
+and it reuses the caller's dispatcher. Cancelling a child job never cancels the parent, so
+`close()` cannot take the caller's scope down with it. A failing worker is contained by the
+supervisor: it is recorded and retried, and the other loops keep running.
+
+The caller's scope is also the lifetime of the backend's work: cancelling it cancels the
+backend's loops with it. The backend then refuses new work with
+`BackendResult.Rejected(BACKEND_NOT_READY)` instead of handing out a receipt for a task that
+can never run. The backend never cancels the caller's scope itself.
+
+## See also
+
+- [Module README](../kmpworker-jvm/README.md) - coordinates, usage, samples.
+- [Core SPI and runtime](../kmpworker-core/README.md) - the contract this backend implements.
+- [SPI ADR](decisions/2026-12-23-platform-backend-spi.md) - why the capability contract exists.

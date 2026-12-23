@@ -13,6 +13,7 @@ public final class dev/brewkits/kmpworkmanager/backend/BackendCapability : java/
 	public static final field ALL_TASK_CANCELLATION Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
 	public static final field BATTERY_CONSTRAINTS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
 	public static final field BOOT_RECOVERY Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public static final field CALENDAR_RECURRENCE Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
 	public static final field CHAIN_PROGRESS Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
 	public static final field CHARGING_CONSTRAINT Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
 	public static final field CONTENT_URI Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
@@ -175,6 +176,34 @@ public final class dev/brewkits/kmpworkmanager/backend/BackendOperations$Default
 	public static fun getExecutionHistory (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static fun observeTaskState (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public static fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendOperations;Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/backend/BackendRecurrenceRequest {
+	public fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/TimeZone;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;)V
+	public synthetic fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/TimeZone;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;
+	public final fun component3 ()Lkotlinx/datetime/TimeZone;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public final fun component7 ()Ljava/util/Set;
+	public final fun component8 ()Ljava/lang/Long;
+	public final fun component9 ()Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public final fun copy (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/TimeZone;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;)Ldev/brewkits/kmpworkmanager/backend/BackendRecurrenceRequest;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/backend/BackendRecurrenceRequest;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/TimeZone;Ljava/lang/String;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/util/Set;Ljava/lang/Long;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/backend/BackendRecurrenceRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConstraints ()Ldev/brewkits/kmpworkmanager/background/domain/Constraints;
+	public final fun getDeadlineEpochMillis ()Ljava/lang/Long;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getInputJson ()Ljava/lang/String;
+	public final fun getPolicy ()Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;
+	public final fun getRule ()Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;
+	public final fun getTags ()Ljava/util/Set;
+	public final fun getWorkerKey ()Ljava/lang/String;
+	public final fun getZone ()Lkotlinx/datetime/TimeZone;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class dev/brewkits/kmpworkmanager/backend/BackendRejectedException : java/lang/IllegalStateException {
@@ -542,6 +571,47 @@ public final class dev/brewkits/kmpworkmanager/background/domain/QueriedTask {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getId ()Ljava/lang/String;
 	public final fun getState ()Ldev/brewkits/kmpworkmanager/background/domain/TaskState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/RecurrenceCalculator {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceCalculator;
+	public final fun delayUntil-ZBGTal8 (Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/Instant;Lkotlinx/datetime/TimeZone;)J
+	public final fun localTimeToInstant (Lkotlinx/datetime/LocalDateTime;Lkotlinx/datetime/TimeZone;)Lkotlinx/datetime/Instant;
+	public final fun nextOccurrence (Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/LocalDateTime;)Lkotlinx/datetime/LocalDateTime;
+	public final fun nextOccurrenceInstant (Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule;Lkotlinx/datetime/Instant;Lkotlinx/datetime/TimeZone;)Lkotlinx/datetime/Instant;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/background/domain/RecurrenceRule {
+	public abstract fun getHour ()I
+	public abstract fun getMinute ()I
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Daily : dev/brewkits/kmpworkmanager/background/domain/RecurrenceRule {
+	public fun <init> (II)V
+	public final fun component1 ()I
+	public final fun component2 ()I
+	public final fun copy (II)Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Daily;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Daily;IIILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Daily;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getHour ()I
+	public fun getMinute ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Weekly : dev/brewkits/kmpworkmanager/background/domain/RecurrenceRule {
+	public fun <init> (Ljava/time/DayOfWeek;II)V
+	public final fun component1 ()Ljava/time/DayOfWeek;
+	public final fun component2 ()I
+	public final fun component3 ()I
+	public final fun copy (Ljava/time/DayOfWeek;II)Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Weekly;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Weekly;Ljava/time/DayOfWeek;IIILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/background/domain/RecurrenceRule$Weekly;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDayOfWeek ()Ljava/time/DayOfWeek;
+	public fun getHour ()I
+	public fun getMinute ()I
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

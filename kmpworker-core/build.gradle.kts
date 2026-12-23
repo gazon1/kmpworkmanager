@@ -23,6 +23,11 @@ kotlin {
         commonMain.dependencies {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.json)
+            // The calendar recurrence contract is part of Core's public API: a rule names a
+            // weekday and a wall-clock time, and the calculation speaks LocalDateTime and
+            // TimeZone. The dependency is `api` because those types appear in the signatures
+            // a consumer sees - kotlinx-datetime is platform-neutral, like Core itself.
+            api(libs.kotlinx.datetime)
             implementation(libs.kotlinx.atomicfu)
             // Kermit: internal multiplatform logging engine (issue #14). `implementation` keeps
             // Kermit types out of the published public API; the dev.brewkits Logger facade wraps
