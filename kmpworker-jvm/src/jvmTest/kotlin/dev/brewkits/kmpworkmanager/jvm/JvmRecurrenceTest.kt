@@ -5,6 +5,7 @@ import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
+import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
 import java.time.Instant as JavaInstant
@@ -380,5 +381,25 @@ class JvmRecurrenceTest {
         assertEquals(1, history.size)
         assertEquals(ExecutionStatus.SUCCESS, history.first().status)
         assertTrue(history.first().completedSteps >= 1)
+    }
+
+    @Test
+    fun `a recurrence stays armed after its run`() = runTest {
+        // A calendar task is not finished by its first run: the next boundary is a day away,
+        // so the task goes back to the enqueued state instead of the succeeded one. The state
+        // is read synchronously - an observation that suspends would let the scheduler move on
+        // and report the state of the next run instead of the one that just finished.
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        val armed = engine.query(emptySet(), emptySet(), setOf(TaskState.Kind.ENQUEUED))
+        assertEquals(listOf("job"), armed.map { it.id }, "the recurrence is no longer armed")
     }
 }

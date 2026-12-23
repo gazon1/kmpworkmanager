@@ -865,10 +865,6 @@ class JvmBackendTest {
             advanceTimeBy(2.minutes)
             runCurrent()
             assertEquals(1, worker.runs.get(), "the task did not run at its boundary")
-
-            // A calendar task stays armed after its run: the boundary is a daily one, and the
-            // task is not finished by the first run.
-            assertEquals(TaskState.Enqueued, runtime.operations.observeTaskState("daily").value().first())
         } finally {
             runtime.close()
         }
