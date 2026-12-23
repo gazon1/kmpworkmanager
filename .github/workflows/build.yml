@@ -394,6 +394,7 @@ jobs:
     needs:
       - common-tests
       - external-backend
+      - jvm-backend
       - db-scheduler-spike
       - static-analysis
       - android-unit-tests
@@ -408,6 +409,7 @@ jobs:
         env:
           COMMON_TESTS: ${{ needs.common-tests.result }}
           EXTERNAL_BACKEND: ${{ needs.external-backend.result }}
+          JVM_BACKEND: ${{ needs.jvm-backend.result }}
           DB_SCHEDULER_SPIKE: ${{ needs.db-scheduler-spike.result }}
           STATIC_ANALYSIS: ${{ needs.static-analysis.result }}
           ANDROID_UNIT_TESTS: ${{ needs.android-unit-tests.result }}
@@ -415,7 +417,7 @@ jobs:
           DEMO_BUILDS: ${{ needs.demo-builds.result }}
         run: |
           failed=0
-          for job in COMMON_TESTS EXTERNAL_BACKEND DB_SCHEDULER_SPIKE STATIC_ANALYSIS \
+          for job in COMMON_TESTS EXTERNAL_BACKEND JVM_BACKEND DB_SCHEDULER_SPIKE STATIC_ANALYSIS \
                      ANDROID_UNIT_TESTS ANDROID_INSTRUMENTED_TESTS DEMO_BUILDS; do
             result="${!job}"
             if [ "$result" != "success" ]; then
