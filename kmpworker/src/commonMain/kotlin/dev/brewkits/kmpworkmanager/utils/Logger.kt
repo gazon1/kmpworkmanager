@@ -5,7 +5,7 @@ import co.touchlab.kermit.Logger as KermitLogger
 import co.touchlab.kermit.Severity
 import co.touchlab.kermit.StaticConfig
 import co.touchlab.kermit.platformLogWriter
-import kotlin.concurrent.Volatile
+import kotlinx.atomicfu.atomic
 
 /**
  * Professional logging utility for KMP WorkManager.
@@ -22,11 +22,12 @@ import kotlin.concurrent.Volatile
  *  - [Level.WARN]        -> [Severity.Warn]
  *  - [Level.ERROR]       -> [Severity.Error]
  *
- * Each configuration change publishes a fully-built, immutable [Snapshot] atomically via a
- * `@Volatile` reference. A logging call reads the snapshot once, so it can never observe a
- * half-constructed logger/writer list. In-flight logs during a reconfiguration resolve against
- * either the old or the new complete configuration — that transition is the only documented
- * ambiguity; messages are never routed to a partially-built writer list.
+ * Each configuration change publishes a fully-built, immutable [Snapshot] through an atomic
+ * compare-and-set loop: setters retry on contention and update only their own field, so a
+ * concurrent level change and custom-logger change never clobber each other. A logging call
+ * reads the current snapshot once, so it can never observe a half-constructed logger/writer
+ * list. In-flight logs during a reconfiguration resolve against either the old or the new
+ * complete configuration; messages are never routed to a partially-built writer list.
  */
 // The logging facade intentionally exposes five levels in both eager String and lazy lambda forms.
 @Suppress("TooManyFunctions")
@@ -59,8 +60,7 @@ object Logger {
      */
     private val platformWriter: LogWriter by lazy { platformLogWriter() }
 
-    @Volatile
-    private var state: Snapshot = buildSnapshot(Level.VERBOSE, null)
+    private val state = atomic(buildSnapshot(Level.VERBOSE, null))
 
     private fun buildSnapshot(minLevel: Level, custom: CustomLogger?): Snapshot {
         // Exclusive routing: when a custom logger is installed it is the ONLY writer, so the
@@ -89,8 +89,11 @@ object Logger {
      * ```
      */
     fun setMinLevel(level: Level) {
-        val current = state
-        state = buildSnapshot(level, current.customLogger)
+        while (true) {
+            val current = state.value
+            val next = buildSnapshot(level, current.customLogger)
+            if (state.compareAndSet(current, next)) return
+        }
     }
 
     /**
@@ -108,8 +111,11 @@ object Logger {
      * ```
      */
     fun setCustomLogger(logger: CustomLogger?) {
-        val current = state
-        state = buildSnapshot(current.minLevel, logger)
+        while (true) {
+            val current = state.value
+            val next = buildSnapshot(current.minLevel, logger)
+            if (state.compareAndSet(current, next)) return
+        }
     }
 
     // ── Eager String API (source-compatible with the previous facade) ──────────────────────
@@ -120,35 +126,35 @@ object Logger {
      * Examples: Individual enqueue/dequeue operations, byte-level I/O
      */
     fun v(tag: String, message: String, throwable: Throwable? = null) {
-        state.logger.v(message, throwable, tag)
+        state.value.logger.v(message, throwable, tag)
     }
 
     /**
      * Log debug message - verbose information for development
      */
     fun d(tag: String, message: String, throwable: Throwable? = null) {
-        state.logger.d(message, throwable, tag)
+        state.value.logger.d(message, throwable, tag)
     }
 
     /**
      * Log info message - general informational messages
      */
     fun i(tag: String, message: String, throwable: Throwable? = null) {
-        state.logger.i(message, throwable, tag)
+        state.value.logger.i(message, throwable, tag)
     }
 
     /**
      * Log warning message - potentially harmful situations
      */
     fun w(tag: String, message: String, throwable: Throwable? = null) {
-        state.logger.w(message, throwable, tag)
+        state.value.logger.w(message, throwable, tag)
     }
 
     /**
      * Log error message - error events that might still allow the app to continue
      */
     fun e(tag: String, message: String, throwable: Throwable? = null) {
-        state.logger.e(message, throwable, tag)
+        state.value.logger.e(message, throwable, tag)
     }
 
     // ── Lazy message-lambda overloads ─────────────────────────────────────────────────────
@@ -158,34 +164,34 @@ object Logger {
 
     /** Lazy verbose log. The [message] lambda is not evaluated below the configured threshold. */
     fun v(tag: String, throwable: Throwable? = null, message: () -> String) {
-        state.logger.v(throwable, tag, message)
+        state.value.logger.v(throwable, tag, message)
     }
 
     /** Lazy debug log. The [message] lambda is not evaluated below the configured threshold. */
     fun d(tag: String, throwable: Throwable? = null, message: () -> String) {
-        state.logger.d(throwable, tag, message)
+        state.value.logger.d(throwable, tag, message)
     }
 
     /** Lazy info log. The [message] lambda is not evaluated below the configured threshold. */
     fun i(tag: String, throwable: Throwable? = null, message: () -> String) {
-        state.logger.i(throwable, tag, message)
+        state.value.logger.i(throwable, tag, message)
     }
 
     /** Lazy warning log. The [message] lambda is not evaluated below the configured threshold. */
     fun w(tag: String, throwable: Throwable? = null, message: () -> String) {
-        state.logger.w(throwable, tag, message)
+        state.value.logger.w(throwable, tag, message)
     }
 
     /** Lazy error log. The [message] lambda is not evaluated below the configured threshold. */
     fun e(tag: String, throwable: Throwable? = null, message: () -> String) {
-        state.logger.e(throwable, tag, message)
+        state.value.logger.e(throwable, tag, message)
     }
 
     // ── Test seam (internal; not part of the published API) ────────────────────────────────
 
     /** The active writer list for the current configuration. Tests use this to assert routing. */
     internal val activeWriters: List<LogWriter>
-        get() = state.logger.config.logWriterList
+        get() = state.value.logger.config.logWriterList
 }
 
 /**
