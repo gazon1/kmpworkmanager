@@ -22,17 +22,18 @@ jobs:
       run: chmod +x gradlew
 
     - name: Build library
-      run: ./gradlew :kmpworker:build
+      run: ./gradlew :kmpworker-core:build :kmpworker:build
 
     - name: Publish to GitHub Packages
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GITHUB_ACTOR: ${{ github.actor }}
-      run: ./gradlew :kmpworker:publish
+      run: ./gradlew :kmpworker-core:publish :kmpworker:publish
 
     - name: Create release artifacts
       run: |
         mkdir -p release-artifacts
+        cp kmpworker-core/build/libs/*.jar release-artifacts/
         cp kmpworker/build/libs/*.jar release-artifacts/ 2>/dev/null || true
         cp kmpworker/build/outputs/aar/*.aar release-artifacts/ 2>/dev/null || true
 

@@ -69,18 +69,8 @@ kotlin {
 
     jvmToolchain(17)
 
-    // iOS targets. NOTE: unlike :kmpworker this module does NOT declare a framework
-    // binary — built-in HTTP workers ship as a klib and are linked into the consumer's
-    // own framework (e.g. composeApp), so iOS apps never need to link two frameworks.
-    listOf(
-        iosX64(),
-        iosArm64(),
-        iosSimulatorArm64()
-    ).forEach { iosTarget ->
-        iosTarget.binaries.all {
-            freeCompilerArgs += listOf("-Xoverride-konan-properties=min_ios_version=15.0")
-        }
-    }
+    // Legacy iOS sources are retained pending #27–#29. Supported builds use
+    // Android and the JVM Core dependency, which intentionally has no Native variant.
 
     targets.all {
         compilations.all {
@@ -120,11 +110,6 @@ kotlin {
             implementation(libs.ktor.serialization.kotlinx.json)
             implementation(libs.ktor.client.encoding)
             implementation(libs.ktor.client.logging)
-        }
-
-        iosMain.dependencies {
-            // Ktor Client - Darwin engine for iOS
-            implementation(libs.ktor.client.darwin)
         }
 
         commonTest.dependencies {
@@ -214,30 +199,6 @@ publishing {
 
 tasks.withType<AbstractPublishToMaven>().configureEach {
     mustRunAfter(tasks.withType<Sign>())
-}
-
-tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
-    environment("SIMCTL_CHILD_KOTLIN_TEST_WORKERS", "1")
-
-    // Opt-in gate for TlsPinningNetworkTest. The SIMCTL_CHILD_ prefix is required, not
-    // cosmetic: without it the variable stops at `xcrun simctl spawn` and never reaches the
-    // test binary, so `KMP_RUN_NETWORK_TESTS=1 ./gradlew ...` would silently skip every test
-    // it claims to enable — a switch that looks flippable but is welded off. Same trick, and
-    // same reason, as :kmpworker's KMP_RUN_STRESS_TESTS passthrough.
-    providers.environmentVariable("KMP_RUN_NETWORK_TESTS").orNull?.let {
-        environment("SIMCTL_CHILD_KMP_RUN_NETWORK_TESTS", it)
-    }
-}
-
-// Binary Compatibility Validator normally guards only the JVM/Android surface. Enabling the
-// klib check extends it to the Kotlin/Native (iOS) API, which was unguarded: v3.5.0 added a
-// public iOS pinning surface here, and without this nothing would have caught a later change
-// to it. `apiCheck` was passing while `klibApiCheck` sat SKIPPED.
-apiValidation {
-    @OptIn(kotlinx.validation.ExperimentalBCVApi::class)
-    klib {
-        enabled = true
-    }
 }
 
 signing {

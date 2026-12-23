@@ -264,12 +264,12 @@ class MyWorkerFactory : IosWorkerFactory {
 
 **Debugging:**
 ```kotlin
-// Enable verbose logging
-Logger.setMinLevel(LogLevel.DEBUG)
+// Enable debug logging
+Logger.setMinLevel(Logger.Level.DEBUG_LEVEL)
 
 // Check chain progress (iOS)
 val progress = fileStorage.loadChainProgress(chainId)
-Logger.d("Chain progress: ${progress?.currentStep}/${progress?.totalSteps}")
+Logger.d("Chain", "progress: ${progress?.currentStep}/${progress?.totalSteps}")
 ```
 
 **Common Causes:**

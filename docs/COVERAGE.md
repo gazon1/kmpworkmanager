@@ -1,13 +1,27 @@
 # Test coverage — what is measured, and what is not
 
-**Last updated:** 2026-09-10 · **Applies to:** v3.5.0
+**Historical measurements:** 2026-09-10 · **Core reporting boundary:** 2026-12-23
 
 This document exists to answer one question honestly: *how much of this library is covered
 by automated tests, and how much of that is actually measured rather than asserted?*
 
 ---
 
-## Summary
+## Current coverage after the Core extraction
+
+The existing 70% line-coverage gate in `:kmpworker` aggregates the Android facade
+and `:kmpworker-core`, including the moved runtime's JVM tests. Core also has a
+standalone coverage report. The HTTP module retains its existing 74% gate.
+Measured on 2026-12-23, aggregate Core/facade line coverage is 78.7%, Core's
+standalone coverage is 74.5% and HTTP coverage is 77.5%.
+
+```bash
+./gradlew :kmpworker-core:koverHtmlReport :kmpworker:koverHtmlReport :kmpworker:koverVerify
+```
+
+CI uploads both reports alongside the HTTP report.
+
+## Historical summary before the Core extraction
 
 | Area | Tests | Line coverage | How it is measured |
 |---|---:|---|---|

@@ -14,6 +14,69 @@ open annotation class dev.brewkits.kmpworkmanager.background.domain/InternalKmpW
     constructor <init>() // dev.brewkits.kmpworkmanager.background.domain/InternalKmpWorkManagerApi.<init>|<init>(){}[0]
 }
 
+final enum class dev.brewkits.kmpworkmanager.backend/BackendCapability : kotlin/Enum<dev.brewkits.kmpworkmanager.backend/BackendCapability> { // dev.brewkits.kmpworkmanager.backend/BackendCapability|null[0]
+    enum entry ALLOW_WHILE_IDLE // dev.brewkits.kmpworkmanager.backend/BackendCapability.ALLOW_WHILE_IDLE|null[0]
+    enum entry ALL_TASK_CANCELLATION // dev.brewkits.kmpworkmanager.backend/BackendCapability.ALL_TASK_CANCELLATION|null[0]
+    enum entry BATTERY_CONSTRAINTS // dev.brewkits.kmpworkmanager.backend/BackendCapability.BATTERY_CONSTRAINTS|null[0]
+    enum entry BOOT_RECOVERY // dev.brewkits.kmpworkmanager.backend/BackendCapability.BOOT_RECOVERY|null[0]
+    enum entry CHAIN_PROGRESS // dev.brewkits.kmpworkmanager.backend/BackendCapability.CHAIN_PROGRESS|null[0]
+    enum entry CHARGING_CONSTRAINT // dev.brewkits.kmpworkmanager.backend/BackendCapability.CHARGING_CONSTRAINT|null[0]
+    enum entry CONTENT_URI // dev.brewkits.kmpworkmanager.backend/BackendCapability.CONTENT_URI|null[0]
+    enum entry DEVICE_IDLE // dev.brewkits.kmpworkmanager.backend/BackendCapability.DEVICE_IDLE|null[0]
+    enum entry EXACT_TIME // dev.brewkits.kmpworkmanager.backend/BackendCapability.EXACT_TIME|null[0]
+    enum entry EXECUTION_HISTORY // dev.brewkits.kmpworkmanager.backend/BackendCapability.EXECUTION_HISTORY|null[0]
+    enum entry IMMEDIATE_EXECUTION // dev.brewkits.kmpworkmanager.backend/BackendCapability.IMMEDIATE_EXECUTION|null[0]
+    enum entry NETWORK_CONSTRAINTS // dev.brewkits.kmpworkmanager.backend/BackendCapability.NETWORK_CONSTRAINTS|null[0]
+    enum entry ONE_TIME // dev.brewkits.kmpworkmanager.backend/BackendCapability.ONE_TIME|null[0]
+    enum entry PERIODIC // dev.brewkits.kmpworkmanager.backend/BackendCapability.PERIODIC|null[0]
+    enum entry PERIODIC_FLEX // dev.brewkits.kmpworkmanager.backend/BackendCapability.PERIODIC_FLEX|null[0]
+    enum entry PERSISTENT_SCHEDULE // dev.brewkits.kmpworkmanager.backend/BackendCapability.PERSISTENT_SCHEDULE|null[0]
+    enum entry PROCESS_DEATH_RECOVERY // dev.brewkits.kmpworkmanager.backend/BackendCapability.PROCESS_DEATH_RECOVERY|null[0]
+    enum entry STORAGE_CONSTRAINTS // dev.brewkits.kmpworkmanager.backend/BackendCapability.STORAGE_CONSTRAINTS|null[0]
+    enum entry TAG_CANCELLATION // dev.brewkits.kmpworkmanager.backend/BackendCapability.TAG_CANCELLATION|null[0]
+    enum entry TASK_CANCELLATION // dev.brewkits.kmpworkmanager.backend/BackendCapability.TASK_CANCELLATION|null[0]
+    enum entry TASK_CHAINS // dev.brewkits.kmpworkmanager.backend/BackendCapability.TASK_CHAINS|null[0]
+    enum entry TASK_DEADLINE // dev.brewkits.kmpworkmanager.backend/BackendCapability.TASK_DEADLINE|null[0]
+    enum entry TASK_QUERY // dev.brewkits.kmpworkmanager.backend/BackendCapability.TASK_QUERY|null[0]
+    enum entry TASK_STATE_OBSERVATION // dev.brewkits.kmpworkmanager.backend/BackendCapability.TASK_STATE_OBSERVATION|null[0]
+    enum entry TASK_TAGS // dev.brewkits.kmpworkmanager.backend/BackendCapability.TASK_TAGS|null[0]
+    enum entry UNMETERED_NETWORK_CONSTRAINT // dev.brewkits.kmpworkmanager.backend/BackendCapability.UNMETERED_NETWORK_CONSTRAINT|null[0]
+    enum entry WINDOWED // dev.brewkits.kmpworkmanager.backend/BackendCapability.WINDOWED|null[0]
+    enum entry WORKER_TYPE_CANCELLATION // dev.brewkits.kmpworkmanager.backend/BackendCapability.WORKER_TYPE_CANCELLATION|null[0]
+
+    final val entries // dev.brewkits.kmpworkmanager.backend/BackendCapability.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<dev.brewkits.kmpworkmanager.backend/BackendCapability> // dev.brewkits.kmpworkmanager.backend/BackendCapability.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): dev.brewkits.kmpworkmanager.backend/BackendCapability // dev.brewkits.kmpworkmanager.backend/BackendCapability.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<dev.brewkits.kmpworkmanager.backend/BackendCapability> // dev.brewkits.kmpworkmanager.backend/BackendCapability.values|values#static(){}[0]
+}
+
+final enum class dev.brewkits.kmpworkmanager.backend/Guarantee : kotlin/Enum<dev.brewkits.kmpworkmanager.backend/Guarantee> { // dev.brewkits.kmpworkmanager.backend/Guarantee|null[0]
+    enum entry BEST_EFFORT // dev.brewkits.kmpworkmanager.backend/Guarantee.BEST_EFFORT|null[0]
+    enum entry GUARANTEED // dev.brewkits.kmpworkmanager.backend/Guarantee.GUARANTEED|null[0]
+
+    final val entries // dev.brewkits.kmpworkmanager.backend/Guarantee.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<dev.brewkits.kmpworkmanager.backend/Guarantee> // dev.brewkits.kmpworkmanager.backend/Guarantee.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): dev.brewkits.kmpworkmanager.backend/Guarantee // dev.brewkits.kmpworkmanager.backend/Guarantee.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<dev.brewkits.kmpworkmanager.backend/Guarantee> // dev.brewkits.kmpworkmanager.backend/Guarantee.values|values#static(){}[0]
+}
+
+final enum class dev.brewkits.kmpworkmanager.backend/RejectionReason : kotlin/Enum<dev.brewkits.kmpworkmanager.backend/RejectionReason> { // dev.brewkits.kmpworkmanager.backend/RejectionReason|null[0]
+    enum entry BACKEND_NOT_READY // dev.brewkits.kmpworkmanager.backend/RejectionReason.BACKEND_NOT_READY|null[0]
+    enum entry DEADLINE_ALREADY_PASSED // dev.brewkits.kmpworkmanager.backend/RejectionReason.DEADLINE_ALREADY_PASSED|null[0]
+    enum entry INVALID_REQUEST // dev.brewkits.kmpworkmanager.backend/RejectionReason.INVALID_REQUEST|null[0]
+    enum entry OS_POLICY // dev.brewkits.kmpworkmanager.backend/RejectionReason.OS_POLICY|null[0]
+    enum entry QUOTA // dev.brewkits.kmpworkmanager.backend/RejectionReason.QUOTA|null[0]
+    enum entry STORAGE_UNAVAILABLE // dev.brewkits.kmpworkmanager.backend/RejectionReason.STORAGE_UNAVAILABLE|null[0]
+
+    final val entries // dev.brewkits.kmpworkmanager.backend/RejectionReason.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<dev.brewkits.kmpworkmanager.backend/RejectionReason> // dev.brewkits.kmpworkmanager.backend/RejectionReason.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): dev.brewkits.kmpworkmanager.backend/RejectionReason // dev.brewkits.kmpworkmanager.backend/RejectionReason.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<dev.brewkits.kmpworkmanager.backend/RejectionReason> // dev.brewkits.kmpworkmanager.backend/RejectionReason.values|values#static(){}[0]
+}
+
 final enum class dev.brewkits.kmpworkmanager.background.domain/BGTaskType : kotlin/Enum<dev.brewkits.kmpworkmanager.background.domain/BGTaskType> { // dev.brewkits.kmpworkmanager.background.domain/BGTaskType|null[0]
     enum entry APP_REFRESH // dev.brewkits.kmpworkmanager.background.domain/BGTaskType.APP_REFRESH|null[0]
     enum entry PROCESSING // dev.brewkits.kmpworkmanager.background.domain/BGTaskType.PROCESSING|null[0]
@@ -213,6 +276,60 @@ final enum class dev.brewkits.kmpworkmanager.workers.config/HttpMethod : kotlin/
         final fun serializer(): kotlinx.serialization/KSerializer<dev.brewkits.kmpworkmanager.workers.config/HttpMethod> // dev.brewkits.kmpworkmanager.workers.config/HttpMethod.Companion.serializer|serializer(){}[0]
         final fun serializer(kotlin/Array<out kotlinx.serialization/KSerializer<*>>...): kotlinx.serialization/KSerializer<*> // dev.brewkits.kmpworkmanager.workers.config/HttpMethod.Companion.serializer|serializer(kotlin.Array<out|kotlinx.serialization.KSerializer<*>>...){}[0]
     }
+}
+
+abstract fun interface dev.brewkits.kmpworkmanager.backend/BackendExecutionHost { // dev.brewkits.kmpworkmanager.backend/BackendExecutionHost|null[0]
+    abstract suspend fun execute(dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest): dev.brewkits.kmpworkmanager.background.domain/WorkerResult // dev.brewkits.kmpworkmanager.backend/BackendExecutionHost.execute|execute(dev.brewkits.kmpworkmanager.backend.BackendExecutionRequest){}[0]
+}
+
+abstract fun interface dev.brewkits.kmpworkmanager.backend/BackendLogger { // dev.brewkits.kmpworkmanager.backend/BackendLogger|null[0]
+    abstract fun log(dev.brewkits.kmpworkmanager.utils/Logger.Level, kotlin/String, kotlin/String, kotlin/Throwable?) // dev.brewkits.kmpworkmanager.backend/BackendLogger.log|log(dev.brewkits.kmpworkmanager.utils.Logger.Level;kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+}
+
+abstract interface dev.brewkits.kmpworkmanager.backend/BackendOperations { // dev.brewkits.kmpworkmanager.backend/BackendOperations|null[0]
+    abstract suspend fun enqueue(dev.brewkits.kmpworkmanager.backend/BackendTaskRequest): dev.brewkits.kmpworkmanager.backend/BackendResult<dev.brewkits.kmpworkmanager.backend/ScheduleReceipt> // dev.brewkits.kmpworkmanager.backend/BackendOperations.enqueue|enqueue(dev.brewkits.kmpworkmanager.backend.BackendTaskRequest){}[0]
+    open fun cancel(kotlin/String): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Unit> // dev.brewkits.kmpworkmanager.backend/BackendOperations.cancel|cancel(kotlin.String){}[0]
+    open fun cancelAll(): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Unit> // dev.brewkits.kmpworkmanager.backend/BackendOperations.cancelAll|cancelAll(){}[0]
+    open fun cancelByTag(kotlin/String): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Unit> // dev.brewkits.kmpworkmanager.backend/BackendOperations.cancelByTag|cancelByTag(kotlin.String){}[0]
+    open fun cancelByWorkerKey(kotlin/String): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Unit> // dev.brewkits.kmpworkmanager.backend/BackendOperations.cancelByWorkerKey|cancelByWorkerKey(kotlin.String){}[0]
+    open fun flushPendingProgress(): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Unit> // dev.brewkits.kmpworkmanager.backend/BackendOperations.flushPendingProgress|flushPendingProgress(){}[0]
+    open fun observeTaskState(kotlin/String): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlinx.coroutines.flow/Flow<dev.brewkits.kmpworkmanager.background.domain/TaskState>> // dev.brewkits.kmpworkmanager.backend/BackendOperations.observeTaskState|observeTaskState(kotlin.String){}[0]
+    open suspend fun clearExecutionHistory(): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Unit> // dev.brewkits.kmpworkmanager.backend/BackendOperations.clearExecutionHistory|clearExecutionHistory(){}[0]
+    open suspend fun enqueueChain(dev.brewkits.kmpworkmanager.backend/BackendChainRequest): dev.brewkits.kmpworkmanager.backend/BackendResult<dev.brewkits.kmpworkmanager.backend/ScheduleReceipt> // dev.brewkits.kmpworkmanager.backend/BackendOperations.enqueueChain|enqueueChain(dev.brewkits.kmpworkmanager.backend.BackendChainRequest){}[0]
+    open suspend fun getExecutionHistory(kotlin/Int): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/ExecutionRecord>> // dev.brewkits.kmpworkmanager.backend/BackendOperations.getExecutionHistory|getExecutionHistory(kotlin.Int){}[0]
+    open suspend fun queryTasks(dev.brewkits.kmpworkmanager.backend/BackendTaskQuery): dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/QueriedTask>> // dev.brewkits.kmpworkmanager.backend/BackendOperations.queryTasks|queryTasks(dev.brewkits.kmpworkmanager.backend.BackendTaskQuery){}[0]
+}
+
+abstract interface dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime { // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime|null[0]
+    abstract val backendCapabilities // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.backendCapabilities|{}backendCapabilities[0]
+        abstract fun <get-backendCapabilities>(): dev.brewkits.kmpworkmanager.backend/BackendCapabilities // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.backendCapabilities.<get-backendCapabilities>|<get-backendCapabilities>(){}[0]
+    abstract val backendDescriptor // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.backendDescriptor|{}backendDescriptor[0]
+        abstract fun <get-backendDescriptor>(): dev.brewkits.kmpworkmanager.backend/BackendDescriptor // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.backendDescriptor.<get-backendDescriptor>|<get-backendDescriptor>(){}[0]
+    abstract val completionEvents // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.completionEvents|{}completionEvents[0]
+        abstract fun <get-completionEvents>(): kotlinx.coroutines.flow/SharedFlow<dev.brewkits.kmpworkmanager.background.domain/TaskCompletionEvent> // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.completionEvents.<get-completionEvents>|<get-completionEvents>(){}[0]
+    abstract val operations // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.operations|{}operations[0]
+        abstract fun <get-operations>(): dev.brewkits.kmpworkmanager.backend/BackendOperations // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.operations.<get-operations>|<get-operations>(){}[0]
+    abstract val progressEvents // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.progressEvents|{}progressEvents[0]
+        abstract fun <get-progressEvents>(): kotlinx.coroutines.flow/SharedFlow<dev.brewkits.kmpworkmanager.background.domain/TaskProgressEvent> // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.progressEvents.<get-progressEvents>|<get-progressEvents>(){}[0]
+    abstract val scheduler // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.scheduler|{}scheduler[0]
+        abstract fun <get-scheduler>(): dev.brewkits.kmpworkmanager.background.domain/BackgroundTaskScheduler // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.scheduler.<get-scheduler>|<get-scheduler>(){}[0]
+
+    abstract suspend fun close() // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.close|close(){}[0]
+    abstract suspend fun syncEvents(dev.brewkits.kmpworkmanager.persistence/EventStore): kotlin/Int // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.syncEvents|syncEvents(dev.brewkits.kmpworkmanager.persistence.EventStore){}[0]
+
+    final object Companion { // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.Companion|null[0]
+        final suspend fun create(dev.brewkits.kmpworkmanager.backend/PlatformBackend, dev.brewkits.kmpworkmanager.background.domain/WorkerFactory, dev.brewkits.kmpworkmanager/KmpWorkManagerConfig = ..., dev.brewkits.kmpworkmanager.persistence/EventStore? = ...): dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime // dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime.Companion.create|create(dev.brewkits.kmpworkmanager.backend.PlatformBackend;dev.brewkits.kmpworkmanager.background.domain.WorkerFactory;dev.brewkits.kmpworkmanager.KmpWorkManagerConfig;dev.brewkits.kmpworkmanager.persistence.EventStore?){}[0]
+    }
+}
+
+abstract interface dev.brewkits.kmpworkmanager.backend/PlatformBackend : dev.brewkits.kmpworkmanager.backend/BackendOperations { // dev.brewkits.kmpworkmanager.backend/PlatformBackend|null[0]
+    abstract val capabilities // dev.brewkits.kmpworkmanager.backend/PlatformBackend.capabilities|{}capabilities[0]
+        abstract fun <get-capabilities>(): dev.brewkits.kmpworkmanager.backend/BackendCapabilities // dev.brewkits.kmpworkmanager.backend/PlatformBackend.capabilities.<get-capabilities>|<get-capabilities>(){}[0]
+    abstract val descriptor // dev.brewkits.kmpworkmanager.backend/PlatformBackend.descriptor|{}descriptor[0]
+        abstract fun <get-descriptor>(): dev.brewkits.kmpworkmanager.backend/BackendDescriptor // dev.brewkits.kmpworkmanager.backend/PlatformBackend.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+    abstract fun start(dev.brewkits.kmpworkmanager.backend/BackendContext) // dev.brewkits.kmpworkmanager.backend/PlatformBackend.start|start(dev.brewkits.kmpworkmanager.backend.BackendContext){}[0]
+    abstract suspend fun close() // dev.brewkits.kmpworkmanager.backend/PlatformBackend.close|close(){}[0]
 }
 
 abstract interface dev.brewkits.kmpworkmanager.background.data/IosNetworkStateProvider { // dev.brewkits.kmpworkmanager.background.data/IosNetworkStateProvider|null[0]
@@ -483,6 +600,69 @@ abstract interface dev.brewkits.kmpworkmanager.utils/CustomLogger { // dev.brewk
     abstract fun log(dev.brewkits.kmpworkmanager.utils/Logger.Level, kotlin/String, kotlin/String, kotlin/Throwable?) // dev.brewkits.kmpworkmanager.utils/CustomLogger.log|log(dev.brewkits.kmpworkmanager.utils.Logger.Level;kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
 }
 
+sealed interface <#A: out kotlin/Any?> dev.brewkits.kmpworkmanager.backend/BackendResult { // dev.brewkits.kmpworkmanager.backend/BackendResult|null[0]
+    final class <#A1: kotlin/Any?> Success : dev.brewkits.kmpworkmanager.backend/BackendResult<#A1> { // dev.brewkits.kmpworkmanager.backend/BackendResult.Success|null[0]
+        constructor <init>(#A1) // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.<init>|<init>(1:0){}[0]
+
+        final val value // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.value|{}value[0]
+            final fun <get-value>(): #A1 // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.value.<get-value>|<get-value>(){}[0]
+
+        final fun component1(): #A1 // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.component1|component1(){}[0]
+        final fun copy(#A1 = ...): dev.brewkits.kmpworkmanager.backend/BackendResult.Success<#A1> // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.copy|copy(1:0){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendResult.Success.toString|toString(){}[0]
+    }
+
+    final class Failure : dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Nothing> { // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure|null[0]
+        constructor <init>(kotlin/Throwable, kotlin/Boolean = ...) // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.<init>|<init>(kotlin.Throwable;kotlin.Boolean){}[0]
+
+        final val cause // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.cause|{}cause[0]
+            final fun <get-cause>(): kotlin/Throwable // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.cause.<get-cause>|<get-cause>(){}[0]
+        final val retryable // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.retryable|{}retryable[0]
+            final fun <get-retryable>(): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.retryable.<get-retryable>|<get-retryable>(){}[0]
+
+        final fun component1(): kotlin/Throwable // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.component1|component1(){}[0]
+        final fun component2(): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.component2|component2(){}[0]
+        final fun copy(kotlin/Throwable = ..., kotlin/Boolean = ...): dev.brewkits.kmpworkmanager.backend/BackendResult.Failure // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.copy|copy(kotlin.Throwable;kotlin.Boolean){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendResult.Failure.toString|toString(){}[0]
+    }
+
+    final class Rejected : dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Nothing> { // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected|null[0]
+        constructor <init>(dev.brewkits.kmpworkmanager.backend/RejectionReason, kotlin/String? = ...) // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.<init>|<init>(dev.brewkits.kmpworkmanager.backend.RejectionReason;kotlin.String?){}[0]
+
+        final val message // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.message|{}message[0]
+            final fun <get-message>(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.message.<get-message>|<get-message>(){}[0]
+        final val reason // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.reason|{}reason[0]
+            final fun <get-reason>(): dev.brewkits.kmpworkmanager.backend/RejectionReason // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.reason.<get-reason>|<get-reason>(){}[0]
+
+        final fun component1(): dev.brewkits.kmpworkmanager.backend/RejectionReason // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.component1|component1(){}[0]
+        final fun component2(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.component2|component2(){}[0]
+        final fun copy(dev.brewkits.kmpworkmanager.backend/RejectionReason = ..., kotlin/String? = ...): dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.copy|copy(dev.brewkits.kmpworkmanager.backend.RejectionReason;kotlin.String?){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendResult.Rejected.toString|toString(){}[0]
+    }
+
+    final class Unsupported : dev.brewkits.kmpworkmanager.backend/BackendResult<kotlin/Nothing> { // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported|null[0]
+        constructor <init>(dev.brewkits.kmpworkmanager.backend/BackendCapability, kotlin/String? = ...) // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.<init>|<init>(dev.brewkits.kmpworkmanager.backend.BackendCapability;kotlin.String?){}[0]
+
+        final val capability // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.capability|{}capability[0]
+            final fun <get-capability>(): dev.brewkits.kmpworkmanager.backend/BackendCapability // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.capability.<get-capability>|<get-capability>(){}[0]
+        final val message // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.message|{}message[0]
+            final fun <get-message>(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.message.<get-message>|<get-message>(){}[0]
+
+        final fun component1(): dev.brewkits.kmpworkmanager.backend/BackendCapability // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.component1|component1(){}[0]
+        final fun component2(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.component2|component2(){}[0]
+        final fun copy(dev.brewkits.kmpworkmanager.backend/BackendCapability = ..., kotlin/String? = ...): dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.copy|copy(dev.brewkits.kmpworkmanager.backend.BackendCapability;kotlin.String?){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendResult.Unsupported.toString|toString(){}[0]
+    }
+}
+
 sealed interface dev.brewkits.kmpworkmanager.background.domain/TaskTrigger { // dev.brewkits.kmpworkmanager.background.domain/TaskTrigger|null[0]
     final class ContentUri : dev.brewkits.kmpworkmanager.background.domain/TaskTrigger { // dev.brewkits.kmpworkmanager.background.domain/TaskTrigger.ContentUri|null[0]
         constructor <init>(kotlin/String, kotlin/Boolean = ...) // dev.brewkits.kmpworkmanager.background.domain/TaskTrigger.ContentUri.<init>|<init>(kotlin.String;kotlin.Boolean){}[0]
@@ -568,6 +748,219 @@ sealed interface dev.brewkits.kmpworkmanager.background.domain/TaskTrigger { // 
         final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.background.domain/TaskTrigger.Windowed.hashCode|hashCode(){}[0]
         final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.background.domain/TaskTrigger.Windowed.toString|toString(){}[0]
     }
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendCapabilities { // dev.brewkits.kmpworkmanager.backend/BackendCapabilities|null[0]
+    constructor <init>(kotlin.collections/Set<dev.brewkits.kmpworkmanager.backend/CapabilitySupport>) // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.<init>|<init>(kotlin.collections.Set<dev.brewkits.kmpworkmanager.backend.CapabilitySupport>){}[0]
+
+    final val supported // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.supported|{}supported[0]
+        final fun <get-supported>(): kotlin.collections/Set<dev.brewkits.kmpworkmanager.backend/CapabilitySupport> // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.supported.<get-supported>|<get-supported>(){}[0]
+
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.hashCode|hashCode(){}[0]
+    final fun supportFor(dev.brewkits.kmpworkmanager.backend/BackendCapability): dev.brewkits.kmpworkmanager.backend/CapabilitySupport? // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.supportFor|supportFor(dev.brewkits.kmpworkmanager.backend.BackendCapability){}[0]
+    final fun supports(dev.brewkits.kmpworkmanager.backend/BackendCapability): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.supports|supports(dev.brewkits.kmpworkmanager.backend.BackendCapability){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendCapabilities.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendChainRequest { // dev.brewkits.kmpworkmanager.backend/BackendChainRequest|null[0]
+    constructor <init>(kotlin/String, kotlin.collections/List<kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/TaskRequest>>, dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy = ...) // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.<init>|<init>(kotlin.String;kotlin.collections.List<kotlin.collections.List<dev.brewkits.kmpworkmanager.background.domain.TaskRequest>>;dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy){}[0]
+
+    final val id // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.id|{}id[0]
+        final fun <get-id>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.id.<get-id>|<get-id>(){}[0]
+    final val policy // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.policy|{}policy[0]
+        final fun <get-policy>(): dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.policy.<get-policy>|<get-policy>(){}[0]
+    final val steps // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.steps|{}steps[0]
+        final fun <get-steps>(): kotlin.collections/List<kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/TaskRequest>> // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.steps.<get-steps>|<get-steps>(){}[0]
+
+    final fun component1(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.component1|component1(){}[0]
+    final fun component2(): kotlin.collections/List<kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/TaskRequest>> // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.component2|component2(){}[0]
+    final fun component3(): dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.component3|component3(){}[0]
+    final fun copy(kotlin/String = ..., kotlin.collections/List<kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/TaskRequest>> = ..., dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy = ...): dev.brewkits.kmpworkmanager.backend/BackendChainRequest // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.copy|copy(kotlin.String;kotlin.collections.List<kotlin.collections.List<dev.brewkits.kmpworkmanager.background.domain.TaskRequest>>;dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendChainRequest.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendConfiguration { // dev.brewkits.kmpworkmanager.backend/BackendConfiguration|null[0]
+    constructor <init>(kotlin/Long, kotlin/Int) // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.<init>|<init>(kotlin.Long;kotlin.Int){}[0]
+
+    final val minBatteryLevelPercent // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.minBatteryLevelPercent|{}minBatteryLevelPercent[0]
+        final fun <get-minBatteryLevelPercent>(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.minBatteryLevelPercent.<get-minBatteryLevelPercent>|<get-minBatteryLevelPercent>(){}[0]
+    final val minFreeDiskSpaceBytes // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.minFreeDiskSpaceBytes|{}minFreeDiskSpaceBytes[0]
+        final fun <get-minFreeDiskSpaceBytes>(): kotlin/Long // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.minFreeDiskSpaceBytes.<get-minFreeDiskSpaceBytes>|<get-minFreeDiskSpaceBytes>(){}[0]
+
+    final fun component1(): kotlin/Long // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.component2|component2(){}[0]
+    final fun copy(kotlin/Long = ..., kotlin/Int = ...): dev.brewkits.kmpworkmanager.backend/BackendConfiguration // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.copy|copy(kotlin.Long;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendConfiguration.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendContext { // dev.brewkits.kmpworkmanager.backend/BackendContext|null[0]
+    constructor <init>(dev.brewkits.kmpworkmanager.backend/BackendExecutionHost, dev.brewkits.kmpworkmanager.backend/BackendLogger, dev.brewkits.kmpworkmanager.backend/BackendConfiguration) // dev.brewkits.kmpworkmanager.backend/BackendContext.<init>|<init>(dev.brewkits.kmpworkmanager.backend.BackendExecutionHost;dev.brewkits.kmpworkmanager.backend.BackendLogger;dev.brewkits.kmpworkmanager.backend.BackendConfiguration){}[0]
+
+    final val configuration // dev.brewkits.kmpworkmanager.backend/BackendContext.configuration|{}configuration[0]
+        final fun <get-configuration>(): dev.brewkits.kmpworkmanager.backend/BackendConfiguration // dev.brewkits.kmpworkmanager.backend/BackendContext.configuration.<get-configuration>|<get-configuration>(){}[0]
+    final val executionHost // dev.brewkits.kmpworkmanager.backend/BackendContext.executionHost|{}executionHost[0]
+        final fun <get-executionHost>(): dev.brewkits.kmpworkmanager.backend/BackendExecutionHost // dev.brewkits.kmpworkmanager.backend/BackendContext.executionHost.<get-executionHost>|<get-executionHost>(){}[0]
+    final val logger // dev.brewkits.kmpworkmanager.backend/BackendContext.logger|{}logger[0]
+        final fun <get-logger>(): dev.brewkits.kmpworkmanager.backend/BackendLogger // dev.brewkits.kmpworkmanager.backend/BackendContext.logger.<get-logger>|<get-logger>(){}[0]
+
+    final fun component1(): dev.brewkits.kmpworkmanager.backend/BackendExecutionHost // dev.brewkits.kmpworkmanager.backend/BackendContext.component1|component1(){}[0]
+    final fun component2(): dev.brewkits.kmpworkmanager.backend/BackendLogger // dev.brewkits.kmpworkmanager.backend/BackendContext.component2|component2(){}[0]
+    final fun component3(): dev.brewkits.kmpworkmanager.backend/BackendConfiguration // dev.brewkits.kmpworkmanager.backend/BackendContext.component3|component3(){}[0]
+    final fun copy(dev.brewkits.kmpworkmanager.backend/BackendExecutionHost = ..., dev.brewkits.kmpworkmanager.backend/BackendLogger = ..., dev.brewkits.kmpworkmanager.backend/BackendConfiguration = ...): dev.brewkits.kmpworkmanager.backend/BackendContext // dev.brewkits.kmpworkmanager.backend/BackendContext.copy|copy(dev.brewkits.kmpworkmanager.backend.BackendExecutionHost;dev.brewkits.kmpworkmanager.backend.BackendLogger;dev.brewkits.kmpworkmanager.backend.BackendConfiguration){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendContext.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendContext.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendContext.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendDescriptor { // dev.brewkits.kmpworkmanager.backend/BackendDescriptor|null[0]
+    constructor <init>(dev.brewkits.kmpworkmanager.backend/BackendId, kotlin/String, kotlin/Int, kotlin/String? = ...) // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.<init>|<init>(dev.brewkits.kmpworkmanager.backend.BackendId;kotlin.String;kotlin.Int;kotlin.String?){}[0]
+
+    final val displayName // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.displayName|{}displayName[0]
+        final fun <get-displayName>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.displayName.<get-displayName>|<get-displayName>(){}[0]
+    final val id // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.id|{}id[0]
+        final fun <get-id>(): dev.brewkits.kmpworkmanager.backend/BackendId // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.id.<get-id>|<get-id>(){}[0]
+    final val implementationVersion // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.implementationVersion|{}implementationVersion[0]
+        final fun <get-implementationVersion>(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.implementationVersion.<get-implementationVersion>|<get-implementationVersion>(){}[0]
+    final val spiMajor // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.spiMajor|{}spiMajor[0]
+        final fun <get-spiMajor>(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.spiMajor.<get-spiMajor>|<get-spiMajor>(){}[0]
+
+    final fun component1(): dev.brewkits.kmpworkmanager.backend/BackendId // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.component1|component1(){}[0]
+    final fun component2(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.component3|component3(){}[0]
+    final fun component4(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.component4|component4(){}[0]
+    final fun copy(dev.brewkits.kmpworkmanager.backend/BackendId = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/String? = ...): dev.brewkits.kmpworkmanager.backend/BackendDescriptor // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.copy|copy(dev.brewkits.kmpworkmanager.backend.BackendId;kotlin.String;kotlin.Int;kotlin.String?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendDescriptor.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest { // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String? = ..., kotlin/Int = ..., dev.brewkits.kmpworkmanager.background.domain/ProgressListener? = ...) // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.<init>|<init>(kotlin.String;kotlin.String;kotlin.String?;kotlin.Int;dev.brewkits.kmpworkmanager.background.domain.ProgressListener?){}[0]
+
+    final val attempt // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.attempt|{}attempt[0]
+        final fun <get-attempt>(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.attempt.<get-attempt>|<get-attempt>(){}[0]
+    final val inputJson // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.inputJson|{}inputJson[0]
+        final fun <get-inputJson>(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.inputJson.<get-inputJson>|<get-inputJson>(){}[0]
+    final val progressListener // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.progressListener|{}progressListener[0]
+        final fun <get-progressListener>(): dev.brewkits.kmpworkmanager.background.domain/ProgressListener? // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.progressListener.<get-progressListener>|<get-progressListener>(){}[0]
+    final val taskId // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.taskId|{}taskId[0]
+        final fun <get-taskId>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.taskId.<get-taskId>|<get-taskId>(){}[0]
+    final val workerKey // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.workerKey|{}workerKey[0]
+        final fun <get-workerKey>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.workerKey.<get-workerKey>|<get-workerKey>(){}[0]
+
+    final fun component1(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.component1|component1(){}[0]
+    final fun component2(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.component2|component2(){}[0]
+    final fun component3(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.component3|component3(){}[0]
+    final fun component4(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.component4|component4(){}[0]
+    final fun component5(): dev.brewkits.kmpworkmanager.background.domain/ProgressListener? // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.component5|component5(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String? = ..., kotlin/Int = ..., dev.brewkits.kmpworkmanager.background.domain/ProgressListener? = ...): dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.copy|copy(kotlin.String;kotlin.String;kotlin.String?;kotlin.Int;dev.brewkits.kmpworkmanager.background.domain.ProgressListener?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendExecutionRequest.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendRejectedException : kotlin/IllegalStateException { // dev.brewkits.kmpworkmanager.backend/BackendRejectedException|null[0]
+    constructor <init>(dev.brewkits.kmpworkmanager.backend/RejectionReason, kotlin/String? = ...) // dev.brewkits.kmpworkmanager.backend/BackendRejectedException.<init>|<init>(dev.brewkits.kmpworkmanager.backend.RejectionReason;kotlin.String?){}[0]
+
+    final val reason // dev.brewkits.kmpworkmanager.backend/BackendRejectedException.reason|{}reason[0]
+        final fun <get-reason>(): dev.brewkits.kmpworkmanager.backend/RejectionReason // dev.brewkits.kmpworkmanager.backend/BackendRejectedException.reason.<get-reason>|<get-reason>(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendTaskQuery { // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery|null[0]
+    constructor <init>(kotlin.collections/Set<kotlin/String> = ..., kotlin.collections/Set<kotlin/String> = ..., kotlin.collections/Set<dev.brewkits.kmpworkmanager.background.domain/TaskState.Kind> = ...) // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.<init>|<init>(kotlin.collections.Set<kotlin.String>;kotlin.collections.Set<kotlin.String>;kotlin.collections.Set<dev.brewkits.kmpworkmanager.background.domain.TaskState.Kind>){}[0]
+
+    final val states // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.states|{}states[0]
+        final fun <get-states>(): kotlin.collections/Set<dev.brewkits.kmpworkmanager.background.domain/TaskState.Kind> // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.states.<get-states>|<get-states>(){}[0]
+    final val tags // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.tags|{}tags[0]
+        final fun <get-tags>(): kotlin.collections/Set<kotlin/String> // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.tags.<get-tags>|<get-tags>(){}[0]
+    final val workerKeys // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.workerKeys|{}workerKeys[0]
+        final fun <get-workerKeys>(): kotlin.collections/Set<kotlin/String> // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.workerKeys.<get-workerKeys>|<get-workerKeys>(){}[0]
+
+    final fun component1(): kotlin.collections/Set<kotlin/String> // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.component1|component1(){}[0]
+    final fun component2(): kotlin.collections/Set<kotlin/String> // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.component2|component2(){}[0]
+    final fun component3(): kotlin.collections/Set<dev.brewkits.kmpworkmanager.background.domain/TaskState.Kind> // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.component3|component3(){}[0]
+    final fun copy(kotlin.collections/Set<kotlin/String> = ..., kotlin.collections/Set<kotlin/String> = ..., kotlin.collections/Set<dev.brewkits.kmpworkmanager.background.domain/TaskState.Kind> = ...): dev.brewkits.kmpworkmanager.backend/BackendTaskQuery // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.copy|copy(kotlin.collections.Set<kotlin.String>;kotlin.collections.Set<kotlin.String>;kotlin.collections.Set<dev.brewkits.kmpworkmanager.background.domain.TaskState.Kind>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendTaskQuery.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/BackendTaskRequest { // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest|null[0]
+    constructor <init>(kotlin/String, dev.brewkits.kmpworkmanager.background.domain/TaskTrigger, kotlin/String, kotlin/String? = ..., dev.brewkits.kmpworkmanager.background.domain/Constraints = ..., kotlin.collections/Set<kotlin/String> = ..., kotlin/Long? = ..., dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy = ...) // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.<init>|<init>(kotlin.String;dev.brewkits.kmpworkmanager.background.domain.TaskTrigger;kotlin.String;kotlin.String?;dev.brewkits.kmpworkmanager.background.domain.Constraints;kotlin.collections.Set<kotlin.String>;kotlin.Long?;dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy){}[0]
+
+    final val constraints // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.constraints|{}constraints[0]
+        final fun <get-constraints>(): dev.brewkits.kmpworkmanager.background.domain/Constraints // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.constraints.<get-constraints>|<get-constraints>(){}[0]
+    final val deadlineEpochMillis // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.deadlineEpochMillis|{}deadlineEpochMillis[0]
+        final fun <get-deadlineEpochMillis>(): kotlin/Long? // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.deadlineEpochMillis.<get-deadlineEpochMillis>|<get-deadlineEpochMillis>(){}[0]
+    final val id // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.id|{}id[0]
+        final fun <get-id>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.id.<get-id>|<get-id>(){}[0]
+    final val inputJson // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.inputJson|{}inputJson[0]
+        final fun <get-inputJson>(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.inputJson.<get-inputJson>|<get-inputJson>(){}[0]
+    final val policy // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.policy|{}policy[0]
+        final fun <get-policy>(): dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.policy.<get-policy>|<get-policy>(){}[0]
+    final val tags // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.tags|{}tags[0]
+        final fun <get-tags>(): kotlin.collections/Set<kotlin/String> // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.tags.<get-tags>|<get-tags>(){}[0]
+    final val trigger // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.trigger|{}trigger[0]
+        final fun <get-trigger>(): dev.brewkits.kmpworkmanager.background.domain/TaskTrigger // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.trigger.<get-trigger>|<get-trigger>(){}[0]
+    final val workerKey // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.workerKey|{}workerKey[0]
+        final fun <get-workerKey>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.workerKey.<get-workerKey>|<get-workerKey>(){}[0]
+
+    final fun component1(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component1|component1(){}[0]
+    final fun component2(): dev.brewkits.kmpworkmanager.background.domain/TaskTrigger // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component2|component2(){}[0]
+    final fun component3(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component3|component3(){}[0]
+    final fun component4(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component4|component4(){}[0]
+    final fun component5(): dev.brewkits.kmpworkmanager.background.domain/Constraints // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component5|component5(){}[0]
+    final fun component6(): kotlin.collections/Set<kotlin/String> // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component6|component6(){}[0]
+    final fun component7(): kotlin/Long? // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component7|component7(){}[0]
+    final fun component8(): dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.component8|component8(){}[0]
+    final fun copy(kotlin/String = ..., dev.brewkits.kmpworkmanager.background.domain/TaskTrigger = ..., kotlin/String = ..., kotlin/String? = ..., dev.brewkits.kmpworkmanager.background.domain/Constraints = ..., kotlin.collections/Set<kotlin/String> = ..., kotlin/Long? = ..., dev.brewkits.kmpworkmanager.background.domain/ExistingPolicy = ...): dev.brewkits.kmpworkmanager.backend/BackendTaskRequest // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.copy|copy(kotlin.String;dev.brewkits.kmpworkmanager.background.domain.TaskTrigger;kotlin.String;kotlin.String?;dev.brewkits.kmpworkmanager.background.domain.Constraints;kotlin.collections.Set<kotlin.String>;kotlin.Long?;dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendTaskRequest.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/CapabilitySupport { // dev.brewkits.kmpworkmanager.backend/CapabilitySupport|null[0]
+    constructor <init>(dev.brewkits.kmpworkmanager.backend/BackendCapability, dev.brewkits.kmpworkmanager.backend/Guarantee, kotlin/String? = ...) // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.<init>|<init>(dev.brewkits.kmpworkmanager.backend.BackendCapability;dev.brewkits.kmpworkmanager.backend.Guarantee;kotlin.String?){}[0]
+
+    final val capability // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.capability|{}capability[0]
+        final fun <get-capability>(): dev.brewkits.kmpworkmanager.backend/BackendCapability // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.capability.<get-capability>|<get-capability>(){}[0]
+    final val guarantee // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.guarantee|{}guarantee[0]
+        final fun <get-guarantee>(): dev.brewkits.kmpworkmanager.backend/Guarantee // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.guarantee.<get-guarantee>|<get-guarantee>(){}[0]
+    final val note // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.note|{}note[0]
+        final fun <get-note>(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.note.<get-note>|<get-note>(){}[0]
+
+    final fun component1(): dev.brewkits.kmpworkmanager.backend/BackendCapability // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.component1|component1(){}[0]
+    final fun component2(): dev.brewkits.kmpworkmanager.backend/Guarantee // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.component2|component2(){}[0]
+    final fun component3(): kotlin/String? // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.component3|component3(){}[0]
+    final fun copy(dev.brewkits.kmpworkmanager.backend/BackendCapability = ..., dev.brewkits.kmpworkmanager.backend/Guarantee = ..., kotlin/String? = ...): dev.brewkits.kmpworkmanager.backend/CapabilitySupport // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.copy|copy(dev.brewkits.kmpworkmanager.backend.BackendCapability;dev.brewkits.kmpworkmanager.backend.Guarantee;kotlin.String?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/CapabilitySupport.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/ScheduleReceipt { // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt|null[0]
+    constructor <init>(kotlin/String) // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.<init>|<init>(kotlin.String){}[0]
+
+    final val taskId // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.taskId|{}taskId[0]
+        final fun <get-taskId>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.taskId.<get-taskId>|<get-taskId>(){}[0]
+
+    final fun component1(): kotlin/String // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.component1|component1(){}[0]
+    final fun copy(kotlin/String = ...): dev.brewkits.kmpworkmanager.backend/ScheduleReceipt // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.copy|copy(kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/ScheduleReceipt.toString|toString(){}[0]
+}
+
+final class dev.brewkits.kmpworkmanager.backend/UnsupportedBackendCapabilityException : kotlin/UnsupportedOperationException { // dev.brewkits.kmpworkmanager.backend/UnsupportedBackendCapabilityException|null[0]
+    constructor <init>(dev.brewkits.kmpworkmanager.backend/BackendCapability, kotlin/String? = ...) // dev.brewkits.kmpworkmanager.backend/UnsupportedBackendCapabilityException.<init>|<init>(dev.brewkits.kmpworkmanager.backend.BackendCapability;kotlin.String?){}[0]
+
+    final val capability // dev.brewkits.kmpworkmanager.backend/UnsupportedBackendCapabilityException.capability|{}capability[0]
+        final fun <get-capability>(): dev.brewkits.kmpworkmanager.backend/BackendCapability // dev.brewkits.kmpworkmanager.backend/UnsupportedBackendCapabilityException.capability.<get-capability>|<get-capability>(){}[0]
 }
 
 final class dev.brewkits.kmpworkmanager.background.data.storage/BaseDirectory { // dev.brewkits.kmpworkmanager.background.data.storage/BaseDirectory|null[0]
@@ -2062,11 +2455,24 @@ final class dev.brewkits.kmpworkmanager/KmpWorkManagerInstance { // dev.brewkits
         final fun <get-dynamicTaskDispatcher>(): dev.brewkits.kmpworkmanager.background.data/DynamicTaskDispatcher // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.dynamicTaskDispatcher.<get-dynamicTaskDispatcher>|<get-dynamicTaskDispatcher>(){}[0]
     final val eventStore // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.eventStore|{}eventStore[0]
         final fun <get-eventStore>(): dev.brewkits.kmpworkmanager.persistence/EventStore // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.eventStore.<get-eventStore>|<get-eventStore>(){}[0]
+    final val runtime // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.runtime|{}runtime[0]
+        final fun <get-runtime>(): dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.runtime.<get-runtime>|<get-runtime>(){}[0]
     final val singleTaskExecutor // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.singleTaskExecutor|{}singleTaskExecutor[0]
         final fun <get-singleTaskExecutor>(): dev.brewkits.kmpworkmanager.background.data/SingleTaskExecutor // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.singleTaskExecutor.<get-singleTaskExecutor>|<get-singleTaskExecutor>(){}[0]
 
     final suspend fun clearExecutionHistory() // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.clearExecutionHistory|clearExecutionHistory(){}[0]
     final suspend fun getExecutionHistory(kotlin/Int = ...): kotlin.collections/List<dev.brewkits.kmpworkmanager.background.domain/ExecutionRecord> // dev.brewkits.kmpworkmanager/KmpWorkManagerInstance.getExecutionHistory|getExecutionHistory(kotlin.Int){}[0]
+}
+
+final value class dev.brewkits.kmpworkmanager.backend/BackendId { // dev.brewkits.kmpworkmanager.backend/BackendId|null[0]
+    constructor <init>(kotlin/String) // dev.brewkits.kmpworkmanager.backend/BackendId.<init>|<init>(kotlin.String){}[0]
+
+    final val value // dev.brewkits.kmpworkmanager.backend/BackendId.value|{}value[0]
+        final fun <get-value>(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendId.value.<get-value>|<get-value>(){}[0]
+
+    final fun equals(kotlin/Any?): kotlin/Boolean // dev.brewkits.kmpworkmanager.backend/BackendId.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BackendId.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // dev.brewkits.kmpworkmanager.backend/BackendId.toString|toString(){}[0]
 }
 
 sealed class dev.brewkits.kmpworkmanager.background.domain/TaskState { // dev.brewkits.kmpworkmanager.background.domain/TaskState|null[0]
@@ -2259,12 +2665,17 @@ final object dev.brewkits.kmpworkmanager.utils/LogTags { // dev.brewkits.kmpwork
 
 final object dev.brewkits.kmpworkmanager.utils/Logger { // dev.brewkits.kmpworkmanager.utils/Logger|null[0]
     final fun d(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.d|d(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun d(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.d|d(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun e(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.e|e(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun e(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.e|e(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun i(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.i|i(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun i(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.i|i(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun setCustomLogger(dev.brewkits.kmpworkmanager.utils/CustomLogger?) // dev.brewkits.kmpworkmanager.utils/Logger.setCustomLogger|setCustomLogger(dev.brewkits.kmpworkmanager.utils.CustomLogger?){}[0]
     final fun setMinLevel(dev.brewkits.kmpworkmanager.utils/Logger.Level) // dev.brewkits.kmpworkmanager.utils/Logger.setMinLevel|setMinLevel(dev.brewkits.kmpworkmanager.utils.Logger.Level){}[0]
     final fun v(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.v|v(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun v(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.v|v(kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
     final fun w(kotlin/String, kotlin/String, kotlin/Throwable? = ...) // dev.brewkits.kmpworkmanager.utils/Logger.w|w(kotlin.String;kotlin.String;kotlin.Throwable?){}[0]
+    final fun w(kotlin/String, kotlin/Throwable? = ..., kotlin/Function0<kotlin/String>) // dev.brewkits.kmpworkmanager.utils/Logger.w|w(kotlin.String;kotlin.String;kotlin.Throwable?;kotlin.Function0<kotlin.String>){}[0]
 
     final enum class Level : kotlin/Enum<dev.brewkits.kmpworkmanager.utils/Logger.Level> { // dev.brewkits.kmpworkmanager.utils/Logger.Level|null[0]
         enum entry DEBUG_LEVEL // dev.brewkits.kmpworkmanager.utils/Logger.Level.DEBUG_LEVEL|null[0]
@@ -2315,7 +2726,11 @@ final object dev.brewkits.kmpworkmanager/KmpWorkManager { // dev.brewkits.kmpwor
     final fun initialize(dev.brewkits.kmpworkmanager.background.domain/WorkerFactory, dev.brewkits.kmpworkmanager/KmpWorkManagerConfig = ..., kotlin.collections/Set<kotlin/String> = ..., kotlin/String? = ...) // dev.brewkits.kmpworkmanager/KmpWorkManager.initialize|initialize(dev.brewkits.kmpworkmanager.background.domain.WorkerFactory;dev.brewkits.kmpworkmanager.KmpWorkManagerConfig;kotlin.collections.Set<kotlin.String>;kotlin.String?){}[0]
     final fun isInitialized(): kotlin/Boolean // dev.brewkits.kmpworkmanager/KmpWorkManager.isInitialized|isInitialized(){}[0]
     final fun shutdown() // dev.brewkits.kmpworkmanager/KmpWorkManager.shutdown|shutdown(){}[0]
+    final suspend fun create(dev.brewkits.kmpworkmanager.backend/PlatformBackend, dev.brewkits.kmpworkmanager.background.domain/WorkerFactory, dev.brewkits.kmpworkmanager/KmpWorkManagerConfig = ..., dev.brewkits.kmpworkmanager.persistence/EventStore? = ...): dev.brewkits.kmpworkmanager.backend/KmpWorkManagerRuntime // dev.brewkits.kmpworkmanager/KmpWorkManager.create|create(dev.brewkits.kmpworkmanager.backend.PlatformBackend;dev.brewkits.kmpworkmanager.background.domain.WorkerFactory;dev.brewkits.kmpworkmanager.KmpWorkManagerConfig;dev.brewkits.kmpworkmanager.persistence.EventStore?){}[0]
 }
+
+final const val dev.brewkits.kmpworkmanager.backend/BACKEND_SPI_MAJOR // dev.brewkits.kmpworkmanager.backend/BACKEND_SPI_MAJOR|{}BACKEND_SPI_MAJOR[0]
+    final fun <get-BACKEND_SPI_MAJOR>(): kotlin/Int // dev.brewkits.kmpworkmanager.backend/BACKEND_SPI_MAJOR.<get-BACKEND_SPI_MAJOR>|<get-BACKEND_SPI_MAJOR>(){}[0]
 
 final val dev.brewkits.kmpworkmanager.background.domain/kind // dev.brewkits.kmpworkmanager.background.domain/kind|@dev.brewkits.kmpworkmanager.background.domain.TaskState{}kind[0]
     final fun (dev.brewkits.kmpworkmanager.background.domain/TaskState).<get-kind>(): dev.brewkits.kmpworkmanager.background.domain/TaskState.Kind // dev.brewkits.kmpworkmanager.background.domain/kind.<get-kind>|<get-kind>@dev.brewkits.kmpworkmanager.background.domain.TaskState(){}[0]
