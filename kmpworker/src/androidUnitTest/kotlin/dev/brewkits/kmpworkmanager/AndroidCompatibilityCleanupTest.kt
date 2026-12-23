@@ -3,11 +3,17 @@ package dev.brewkits.kmpworkmanager
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.core.app.ApplicationProvider
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.background.domain.TaskEventManager
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.TelemetryHook
 import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.utils.Logger
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -16,6 +22,7 @@ import org.robolectric.RobolectricTestRunner
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -149,5 +156,42 @@ class AndroidCompatibilityCleanupTest {
         assertNull(KmpWorkManagerRuntime.executionHistoryStore, "A shutdown must release the history store")
         assertNull(TaskEventManager.currentStoreForTest(), "A shutdown must release the event store")
         assertFalse(KmpWorkManager.isInitialized())
+    }
+
+    @Test
+    fun `a failure before the runtime starts still closes the runtime and the backend`() {
+        // The registry is created directly: the facade does not publish a registry whose
+        // initialization failed, so the prepared runtime would not be observable there.
+        val registry = AndroidServiceRegistry(
+            context = BrokenContext(context),
+            workerFactory = PlainWorkerFactory(),
+            config = KmpWorkManagerConfig(logLevel = Logger.Level.ERROR)
+        )
+        try {
+            val failure = assertFailsWith<IllegalStateException> { registry.createEagerServices() }
+            assertEquals("no application context", failure.message)
+
+            assertNull(
+                KmpWorkManagerRuntime.executionHistoryStore,
+                "The failure happened before the history store was installed, so it happened " +
+                    "before the runtime was started"
+            )
+
+            assertFalse(
+                registry.cleanupScope.isActive,
+                "The backend of a runtime that never started must be closed as well"
+            )
+
+            val result = runBlocking {
+                registry.runtime.operations.enqueue(
+                    BackendTaskRequest("task", TaskTrigger.OneTime(), "Worker")
+                )
+            }
+            assertIs<BackendResult.Rejected>(result)
+            assertEquals(RejectionReason.BACKEND_NOT_READY, result.reason)
+        } finally {
+            // The rollback already closed the runtime; a second close must be a no-op.
+            runBlocking { registry.runtime.close() }
+        }
     }
 }

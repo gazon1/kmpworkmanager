@@ -122,6 +122,10 @@ that back the same way:
 caller: the caller closes the runtime, which awaits the rollback and reports its failure. The
 built-in Android registry does exactly that and also removes the process-wide compatibility
 state it installed, so a failed initialization does not leave a stale store behind.
+Its rollback covers the whole eager initialization, not only the startup of the runtime:
+the stores are created before it, and a failure there (the event store resolves the
+application context) closes the already prepared runtime as well, so the backend of a
+registry that never started is closed and its ownership is released.
 
 The backend close is never attempted twice: a runtime that was closed after a failed start
 does not close its backend again.

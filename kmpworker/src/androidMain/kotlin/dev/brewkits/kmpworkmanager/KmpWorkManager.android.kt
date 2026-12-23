@@ -106,9 +106,9 @@ internal class AndroidServiceRegistry(
      */
     @Suppress("TooGenericExceptionCaught") // A backend may fail to start with any exception.
     fun createEagerServices() {
-        TaskEventManager.initialize(eventStore)
-        KmpWorkManagerRuntime.setHistoryStore(executionHistoryStore)
         try {
+            TaskEventManager.initialize(eventStore)
+            KmpWorkManagerRuntime.setHistoryStore(executionHistoryStore)
             runtime.start()
         } catch (cause: Throwable) {
             // A half-started registry must not leave its process-wide compatibility state
@@ -116,6 +116,12 @@ internal class AndroidServiceRegistry(
             // workers would report into the wrong one. The state is dropped before the
             // runtime is closed, so a failing cleanup cannot keep the references of a dead
             // initialization alive.
+            //
+            // The whole eager initialization is covered, not only the startup of the
+            // runtime: creating the stores may fail as well (the event store resolves the
+            // application context), and the runtime is already prepared at that point. A
+            // failure there must close it too, otherwise the prepared runtime keeps the
+            // backend and its ownership alive forever.
             KmpWorkManagerAndroid.clearCompatibilityState()
             try {
                 // Closes the backend exactly once and releases its ownership. The startup
