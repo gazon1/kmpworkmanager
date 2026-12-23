@@ -62,22 +62,31 @@ executed twice at the same time.
 The full capability table, including the operations this backend deliberately does not
 support, is in [docs/jvm-backend.md](../docs/jvm-backend.md).
 
-## Calendar recurrence and issue #9
+## Calendar recurrence
 
-This backend has **no calendar recurrence**. [Issue
-[#9](https://github.com/gazon1/kmpworkmanager/issues/9) makes Core the owner of the shared
-calendar recurrence arithmetic, and a backend that keeps its own copy would be a second,
-competing implementation of the same contract. Until Core publishes that contract there is
-nothing to implement here.
+The backend can repeat a task at a wall-clock time - "every day at 03:00", "every Monday at
+09:00". The calendar arithmetic is **Core's**: `RecurrenceRule` names the rule and
+`RecurrenceCalculator` calculates the next boundary, with the current time and the time zone as
+explicit inputs. This backend keeps the timer lifecycle and asks Core when the next boundary is,
+so there is no second copy of the arithmetic here. The rules - strict future, the explicit
+zone, the daylight-saving behaviour, and the fact that missed boundaries are not replayed - are
+in [docs/jvm-backend.md](../docs/jvm-backend.md) and in
+[ADR-002](../docs/decisions/2026-12-23-core-calendar-recurrence.md).
 
 The SPI trigger set is untouched by this: there is no `TaskTrigger.Daily` or
-`TaskTrigger.Weekly`, and the SPI major version is unchanged. When the Core contract lands,
-the backend consumes the Core helper and keeps owning the timer lifecycle.
+`TaskTrigger.Weekly`, and the SPI major version is unchanged. A recurring task is requested
+with the backend-specific `BackendRecurrenceRequest`:
 
-This is a **follow-up tracked in [#9](https://github.com/gazon1/kmpworkmanager/issues/9)**: the
-calendar recurrence of this backend waits for the Core contract, and the remaining work is a
-single integration step - consume the Core helper in the engine and map it onto the loop.
-Until then the backend publishes no calendar API at all.
+```kotlin
+backend.enqueueRecurrence(
+    BackendRecurrenceRequest(
+        id = "nightly",
+        rule = RecurrenceRule.Daily(3, 0),
+        zone = TimeZone.of("Europe/Berlin"),
+        workerKey = "SyncWorker"
+    )
+)
+```
 
 ## Samples and tests
 

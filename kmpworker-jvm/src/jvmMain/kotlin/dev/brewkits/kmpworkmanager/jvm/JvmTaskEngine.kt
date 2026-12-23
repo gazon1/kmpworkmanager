@@ -7,6 +7,8 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
+import dev.brewkits.kmpworkmanager.background.domain.RecurrenceCalculator
+import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.background.domain.kind
@@ -29,6 +31,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -78,6 +82,17 @@ internal sealed interface JvmSchedule {
         val firstDelayMs: Long
             get() = if (runImmediately) initialDelayMs else initialDelayMs + periodDelayMs
     }
+
+    /**
+     * Runs at a wall-clock boundary, over and over.
+     *
+     * The rule and the zone are Core's: the engine asks [RecurrenceCalculator] when the next
+     * boundary is and keeps the timer for itself. The boundary is derived again after every
+     * run, so a long run shifts it instead of producing a catch-up burst, and a machine that
+     * was asleep for a day runs the task once at the next boundary - the missed occurrences
+     * are not replayed.
+     */
+    data class Recurrence(val rule: RecurrenceRule, val zone: TimeZone) : JvmSchedule
 }
 
 /**
@@ -514,8 +529,31 @@ internal class JvmTaskEngine(
                     running = runExclusive(entry, generation)
                 }
             }
+
+            is JvmSchedule.Recurrence -> runRecurrenceLoop(entry, generation, schedule)
         }
         log(Logger.Level.DEBUG_LEVEL, "Task ${entry.id} loop finished")
+    }
+
+    /**
+     * The loop of a calendar recurrence: run, ask Core for the next boundary, wait for it.
+     *
+     * The boundary is asked for again after every run, so a run that took longer than the
+     * period shifts the boundary instead of producing a catch-up burst, and a boundary that
+     * was missed while the machine slept is not replayed.
+     */
+    private suspend fun runRecurrenceLoop(
+        entry: Entry,
+        generation: Int,
+        schedule: JvmSchedule.Recurrence
+    ) {
+        var running = true
+        while (scope.isActive && running) {
+            val wait = recurrenceDelayMs(schedule)
+            if (wait > 0) delay(wait)
+            if (!scope.isActive) break
+            running = runExclusive(entry, generation)
+        }
     }
 
     /**
@@ -528,6 +566,19 @@ internal class JvmTaskEngine(
      * Returns false when the task must not run any more: it was cancelled, replaced or the
      * engine was closed while the slot was being taken.
      */
+    /**
+     * How long the loop waits for the next wall-clock boundary.
+     *
+     * The boundary comes from Core's calculation, and the engine's clock is the "now" it is
+     * calculated from: the calculation itself never reads a clock, and it is handed the zone the
+     * task was armed with, so a task does not silently follow the machine's default zone.
+     */
+    private fun recurrenceDelayMs(schedule: JvmSchedule.Recurrence): Long {
+        val now = Instant.fromEpochMilliseconds(clock.millis())
+        val next = RecurrenceCalculator.nextOccurrenceInstant(schedule.rule, now, schedule.zone)
+        return (next - now).inWholeMilliseconds.coerceAtLeast(0L)
+    }
+
     private suspend fun runExclusive(entry: Entry, generation: Int): Boolean {
         val token = acquireSlot(entry, generation) ?: return false
         try {
@@ -605,7 +656,9 @@ internal class JvmTaskEngine(
                 setState(entry, generation, TaskState.Cancelled)
                 return
             }
-            val recurring = plan.schedule is JvmSchedule.Periodic
+            // A calendar recurrence is recurring too: it stays armed after every run, exactly
+            // like a periodic task does.
+            val recurring = plan.schedule is JvmSchedule.Periodic || plan.schedule is JvmSchedule.Recurrence
             setState(entry, generation, TaskState.Running)
             val startedAt = clock.millis()
             val outcome = runGuarded(plan, attempt)

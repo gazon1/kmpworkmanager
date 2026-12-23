@@ -4,6 +4,7 @@ import dev.brewkits.kmpworkmanager.backend.BACKEND_SPI_MAJOR
 import dev.brewkits.kmpworkmanager.backend.BackendCapability
 import dev.brewkits.kmpworkmanager.backend.BackendCapabilities
 import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
+import dev.brewkits.kmpworkmanager.backend.BackendRecurrenceRequest
 import dev.brewkits.kmpworkmanager.backend.BackendContext
 import dev.brewkits.kmpworkmanager.backend.BackendDescriptor
 import dev.brewkits.kmpworkmanager.backend.BackendExecutionHost
@@ -131,6 +132,12 @@ val jvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
             BackendCapability.EXECUTION_HISTORY,
             Guarantee.BEST_EFFORT,
             "In-memory history; it is gone when the process exits"
+        ),
+        CapabilitySupport(
+            BackendCapability.CALENDAR_RECURRENCE,
+            Guarantee.BEST_EFFORT,
+            "Runs at a wall-clock boundary; the boundary is derived again after every run, so a " +
+                "boundary that was missed while the process slept is not replayed"
         ),
         CapabilitySupport(
             BackendCapability.TASK_CHAINS,
@@ -288,6 +295,51 @@ class JvmBackend(
         deadlineMs = deadlineMs,
         mergeOutputFromPreviousStep = mergeOutputFromPreviousStep
     )
+
+    /**
+     * Arms a task that repeats at a wall-clock time - "every day at 03:00", "every Monday at
+     * 09:00".
+     *
+     * The calendar arithmetic is Core's: the rule names a local time and a zone, and Core
+     * calculates the next boundary. This backend keeps the timer - it waits for the boundary,
+     * runs the worker, and asks for the next boundary afterwards. Nothing here re-implements
+     * the calendar math.
+     *
+     * The recurrence is realised as a one-shot plus its successor, so a run that takes longer
+     * than the period shifts the next boundary instead of producing a catch-up burst, and a
+     * machine that was asleep through a boundary runs the task once at the next one - the missed
+     * occurrences are not replayed.
+     *
+     * The zone travels with the request and is used for every boundary of this task. A consumer
+     * that wants the schedule to follow another zone re-arms the task with that zone; the
+     * machine's default zone is never used behind the caller's back.
+     *
+     * A task id owns one recurring loop: arming the same id again replaces the loop (or keeps
+     * it, under the request's policy), it never adds a second one.
+     */
+    fun enqueueRecurrence(request: BackendRecurrenceRequest): BackendResult<ScheduleReceipt> {
+        notReady()?.let { return it }
+        if (request.id.isBlank() || request.workerKey.isBlank()) {
+            return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task id and worker key must not be blank")
+        }
+        unsupportedConstraint(request.constraints)?.let { return it }
+        val plan = JvmSinglePlan(
+            id = request.id,
+            workerKey = request.workerKey,
+            inputJson = request.inputJson,
+            schedule = JvmSchedule.Recurrence(request.rule, request.zone),
+            constraints = request.constraints,
+            tags = request.tags,
+            deadlineEpochMillis = request.deadlineEpochMillis,
+            policy = request.policy
+        )
+        if (!engine.schedule(plan)) {
+            // The engine was closed between the readiness check and the registration: a
+            // receipt for work that will never run would be a lie.
+            return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY, "The backend was closed")
+        }
+        return BackendResult.Success(ScheduleReceipt(request.id))
+    }
 
     override fun cancel(id: String): BackendResult<Unit> {
         notReady()?.let { return it }

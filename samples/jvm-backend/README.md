@@ -21,3 +21,23 @@ the consumer's process, a periodic task runs immediately and keeps its schedule,
 `runNow` executes a scheduled task without touching its schedule, an operating-system
 constraint is rejected as unsupported instead of being ignored, and closing the backend
 leaves a caller-owned scope alive.
+
+## Calendar recurrence
+
+The backend can repeat a task at a wall-clock time. The rule, the time zone and the request
+come from the published Core artifact, and the backend keeps the timer:
+
+```kotlin
+backend.enqueueRecurrence(
+    BackendRecurrenceRequest(
+        id = "nightly",
+        rule = RecurrenceRule.Daily(3, 0),
+        zone = TimeZone.of("Europe/Berlin"),
+        workerKey = "SyncWorker"
+    )
+)
+```
+
+The consumer test `a recurring task is armed with the published recurrence contract` proves
+that the contract resolves from Maven - the sample compiles against the published artifacts
+only.

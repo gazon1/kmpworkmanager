@@ -147,7 +147,10 @@ val verifyCorePublication by tasks.registering {
                 "org.jetbrains.kotlin" -> name in setOf("kotlin-stdlib", "kotlin-stdlib-common")
                 "org.jetbrains.kotlinx" -> name.removeSuffix("-jvm") in setOf(
                     "kotlinx-coroutines-core", "kotlinx-serialization-json",
-                    "kotlinx-serialization-core", "atomicfu"
+                    "kotlinx-serialization-core", "atomicfu",
+                    // The calendar recurrence contract is part of Core's public API, so the
+                    // platform-neutral date and time library travels with it.
+                    "kotlinx-datetime"
                 )
                 else -> false
             }

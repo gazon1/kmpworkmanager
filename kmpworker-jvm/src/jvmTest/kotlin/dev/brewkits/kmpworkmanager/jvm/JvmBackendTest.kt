@@ -7,11 +7,13 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
+import dev.brewkits.kmpworkmanager.backend.BackendRecurrenceRequest
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
+import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
@@ -20,6 +22,9 @@ import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import java.time.Clock
+import java.time.Instant as JavaInstant
+import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -31,6 +36,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.datetime.TimeZone
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -816,5 +822,123 @@ class JvmBackendTest {
         } finally {
             runtime.close()
         }
+    }
+
+    @Test
+    fun `the backend declares the calendar recurrence it implements`() = runTest {
+        val runtime = BackendRuntime.create(
+            JvmBackend(scope = backgroundScope),
+            factoryOf(RecordingWorker { WorkerResult.Success() })
+        )
+        try {
+            val support = runtime.backendCapabilities.supportFor(BackendCapability.CALENDAR_RECURRENCE)
+            assertTrue(support != null, "the backend does not declare the recurrence it implements")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a recurring task runs at the wall-clock boundary of its rule`() = runTest {
+        // A fixed clock: the rule names 03:00 UTC and the clock starts at midnight, so the
+        // boundary is three hours away. No real time, no guessing where the wall clock is.
+        val clock = Clock.fixed(JavaInstant.parse("2026-10-06T00:00:00Z"), ZoneOffset.UTC)
+        val backend = JvmBackend(clock = clock, scope = backgroundScope)
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueRecurrence(
+                    BackendRecurrenceRequest(
+                        id = "daily",
+                        rule = RecurrenceRule.Daily(3, 0),
+                        zone = TimeZone.UTC,
+                        workerKey = "Echo"
+                    )
+                )
+            )
+
+            advanceTimeBy(2.hours + 59.minutes)
+            runCurrent()
+            assertEquals(0, worker.runs.get(), "the task ran before its boundary")
+
+            advanceTimeBy(2.minutes)
+            runCurrent()
+            assertEquals(1, worker.runs.get(), "the task did not run at its boundary")
+
+            // A calendar task stays armed after its run: the boundary is a daily one, and the
+            // task is not finished by the first run.
+            assertEquals(TaskState.Enqueued, runtime.operations.observeTaskState("daily").value().first())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a recurrence with a constraint the JVM cannot honour is rejected`() = runTest {
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            factoryOf(RecordingWorker { WorkerResult.Success() })
+        )
+        try {
+            val rejected = backend.enqueueRecurrence(
+                BackendRecurrenceRequest(
+                    id = "net",
+                    rule = RecurrenceRule.Daily(3, 0),
+                    zone = TimeZone.UTC,
+                    workerKey = "Echo",
+                    constraints = Constraints(requiresNetwork = true)
+                )
+            )
+            assertIs<BackendResult.Unsupported>(rejected)
+            assertEquals(BackendCapability.NETWORK_CONSTRAINTS, rejected.capability)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a recurrence without an id is rejected`() = runTest {
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            factoryOf(RecordingWorker { WorkerResult.Success() })
+        )
+        try {
+            val result = backend.enqueueRecurrence(
+                BackendRecurrenceRequest(
+                    id = " ",
+                    rule = RecurrenceRule.Daily(3, 0),
+                    zone = TimeZone.UTC,
+                    workerKey = "Echo"
+                )
+            )
+            assertIs<BackendResult.Rejected>(result)
+            assertEquals(RejectionReason.INVALID_REQUEST, result.reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a closed backend refuses a recurrence`() = runTest {
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            factoryOf(RecordingWorker { WorkerResult.Success() })
+        )
+        runtime.close()
+
+        val result = backend.enqueueRecurrence(
+            BackendRecurrenceRequest(
+                id = "daily",
+                rule = RecurrenceRule.Daily(3, 0),
+                zone = TimeZone.UTC,
+                workerKey = "Echo"
+            )
+        )
+        assertIs<BackendResult.Rejected>(result)
+        assertEquals(RejectionReason.BACKEND_NOT_READY, result.reason)
     }
 }

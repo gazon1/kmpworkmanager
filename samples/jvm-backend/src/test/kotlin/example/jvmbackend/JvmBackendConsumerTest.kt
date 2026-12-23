@@ -2,9 +2,11 @@ package example.jvmbackend
 
 import dev.brewkits.kmpworkmanager.backend.BackendCapability
 import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendRecurrenceRequest
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.jvm.JvmBackend
 import java.util.concurrent.CountDownLatch
@@ -17,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.datetime.TimeZone
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -174,6 +177,34 @@ class JvmBackendConsumerTest {
             assertTrue(scope.isActive, "closing the backend cancelled the caller-owned scope")
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun `a recurring task is armed with the published recurrence contract`() = runBlocking {
+        val backend = JvmBackend()
+        val runtime = BackendRuntime.create(
+            backend = backend,
+            workerFactory = SampleWorkerFactory(),
+        )
+        try {
+            // The calendar contract comes from the published Core artifact: the rule, the zone
+            // and the request are all Core's, and the backend only keeps the timer.
+            val receipt = backend.enqueueRecurrence(
+                BackendRecurrenceRequest(
+                    id = "nightly",
+                    rule = RecurrenceRule.Daily(3, 0),
+                    zone = TimeZone.of("Europe/Berlin"),
+                    workerKey = "SyncWorker",
+                )
+            )
+            assertIs<BackendResult.Success<*>>(receipt)
+            assertTrue(
+                runtime.backendCapabilities.supports(BackendCapability.CALENDAR_RECURRENCE),
+                "the published backend does not declare the recurrence it implements"
+            )
+        } finally {
+            runtime.close()
         }
     }
 }

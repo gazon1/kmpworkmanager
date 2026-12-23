@@ -12,6 +12,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmBackend : dev/brewkits/kmp
 	public fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun enqueue (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun enqueueRecurrence (Ldev/brewkits/kmpworkmanager/backend/BackendRecurrenceRequest;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun flushPendingProgress ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
 	public fun getDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;

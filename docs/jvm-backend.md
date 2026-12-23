@@ -106,27 +106,49 @@ this backend honours it - it declares `PERIODIC_FLEX`, so the promise has to be 
 A flex window is a window of *this* period. It is not a wall-clock recurrence:
 `Periodic(24h)` is not "daily at 03:00".
 
-### No calendar recurrence - yet
+### Calendar recurrence
 
-This backend has **no calendar recurrence**, and that is deliberate.
+The backend can repeat a task at a wall-clock time - "every day at 03:00", "every Monday at
+09:00". The calendar arithmetic is **Core's**: `RecurrenceRule` names the rule and
+`RecurrenceCalculator` calculates the next boundary. This backend keeps the timer lifecycle
+and asks Core when the next boundary is - there is no second copy of the arithmetic here.
 
-[Issue #9](https://github.com/gazon1/kmpworkmanager/issues/9) makes Core the owner of the shared
-calendar recurrence arithmetic, and a backend that keeps its own copy would be a second,
-competing implementation of the same contract. Until Core publishes that contract there is
-nothing to implement here - and inventing a second public calendar API in the backend would
-make the eventual Core contract harder to land, not easier.
+The SPI trigger set is unchanged: there is no `TaskTrigger.Daily` and no `TaskTrigger.Weekly`,
+and the SPI major version is still 1. A recurring task is requested with the backend-specific
+request:
 
-So the JVM backend schedules what the SPI can express: one-time, exact, windowed and periodic
-work, with a flex window. A consumer that needs "every day at 03:00 in this time zone" waits
-for the Core contract; when it lands, the backend consumes the Core helper and keeps owning
-the timer lifecycle.
+```kotlin
+backend.enqueueRecurrence(
+    BackendRecurrenceRequest(
+        id = "nightly",
+        rule = RecurrenceRule.Daily(3, 0),
+        zone = TimeZone.of("Europe/Berlin"),
+        workerKey = "SyncWorker"
+    )
+)
+```
 
-**Follow-up (tracked in [#9](https://github.com/gazon1/kmpworkmanager/issues/9)):** the
-calendar recurrence of this backend is *blocked on* the Core contract of #9. The work that
-remains is a single integration step - consume the Core helper in `JvmTaskEngine` and map it
-onto the loop - and it needs no change to the SPI, to the capabilities or to the publication.
-Until then the backend publishes no calendar API at all: there is nothing in the public API
-dump, in the samples or in the tests that a Core contract could contradict.
+The decision - and why the trigger contract stays as it is - is recorded in
+[ADR-002](decisions/2026-12-23-core-calendar-recurrence.md).
+
+The rules a caller can rely on:
+
+- **Strictly after.** The next boundary is always after now, never equal to it.
+- **Wall clock, not elapsed time.** A day that is 23 or 25 hours long still has exactly one
+  03:00. `Periodic(24h)` is not "daily at 03:00".
+- **The zone is explicit.** The zone travels with the request; the machine's default zone is
+  never used behind the caller's back. Re-arming a task with another zone moves its boundary.
+- **A skipped local time runs late, not never.** In a zone that jumps from 02:00 to 03:00, a
+  daily 02:30 task runs at 03:30 local that day - the wall-clock time is shifted forward by the
+  length of the gap.
+- **A repeated local time runs at the first pass.** In a zone that repeats 02:00 to 03:00, a
+  daily 02:30 task runs at the first 02:30, not at the second one an hour later.
+- **Missed boundaries are not replayed.** The next boundary is derived from now, so a machine
+  that slept through two boundaries runs the task once at the next one - not three times.
+- **The successor is derived after the run.** A run that takes longer than the period does not
+  move the next boundary: the boundary stays on the wall clock.
+- **`KEEP` keeps the boundary.** Re-arming the same id under `KEEP` keeps the existing loop
+  and its timer; the boundary does not move to the rule that was asked for.
 
 ## Run now
 

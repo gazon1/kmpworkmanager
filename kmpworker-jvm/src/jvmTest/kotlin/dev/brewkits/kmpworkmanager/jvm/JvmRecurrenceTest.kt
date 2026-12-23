@@ -1,0 +1,384 @@
+package dev.brewkits.kmpworkmanager.jvm
+
+import dev.brewkits.kmpworkmanager.backend.BackendLogger
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import java.time.Clock
+import java.time.Instant as JavaInstant
+import java.time.ZoneId
+import java.time.ZoneOffset
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+
+/**
+ * The calendar recurrence of the JVM backend, tested at the orchestration layer.
+ *
+ * The arithmetic itself is tested in Core, where it is pure. What is tested here is the part
+ * that belongs to a backend: the timer lifecycle around it.
+ *
+ * ## The clock is the test's clock
+ *
+ * A wall-clock schedule needs a wall clock. The engine asks its injected [Clock] for "now" and
+ * waits for the boundary Core calculates. The clock used here follows the test scheduler's
+ * virtual time, so the boundary the engine waits for and the moment the test advances to are
+ * the same moment - no sleeping, no guessing, no real time.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class JvmRecurrenceTest {
+
+    /** A clock that reads the test scheduler's virtual time, plus an offset the test can jump. */
+    private class VirtualClock(
+        private val scheduler: TestCoroutineScheduler,
+        private val baseMs: Long = 0L
+    ) : Clock() {
+        /** A jump forward: what a machine that was asleep looks like from the clock's side. */
+        var offsetMs: Long = 0L
+
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+
+        override fun withZone(zone: ZoneId): Clock = this
+
+        override fun instant(): JavaInstant = JavaInstant.ofEpochMilli(millis())
+
+        override fun millis(): Long = baseMs + scheduler.currentTime + offsetMs
+    }
+
+    /** A worker that records how often it ran and answers with whatever the test wants. */
+    private class RecordingRunner(private val onRun: suspend (Int) -> WorkerResult) : JvmTaskRunner {
+        var runs: Int = 0
+            private set
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs++
+            return onRun(runs)
+        }
+    }
+
+    private val utc: TimeZone = TimeZone.UTC
+    private val berlin: TimeZone = TimeZone.of("Europe/Berlin")
+
+    private fun epochMs(text: String): Long = Instant.parse(text).toEpochMilliseconds()
+
+    private fun engineFor(
+        scope: TestScope,
+        runner: JvmTaskRunner,
+        clock: Clock
+    ) = JvmTaskEngine(
+        scope = scope.backgroundScope,
+        clock = clock,
+        logger = BackendLogger { _, _, _, _ -> },
+        runner = runner
+    )
+
+    private fun plan(
+        id: String = "job",
+        rule: RecurrenceRule,
+        zone: TimeZone,
+        policy: ExistingPolicy = ExistingPolicy.REPLACE
+    ) = JvmSinglePlan(
+        id = id,
+        workerKey = "worker",
+        inputJson = null,
+        schedule = JvmSchedule.Recurrence(rule, zone),
+        constraints = Constraints(),
+        tags = emptySet(),
+        deadlineEpochMillis = null,
+        policy = policy
+    )
+
+    @Test
+    fun `a daily task runs at its wall-clock boundary`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        // One minute before the boundary nothing has run.
+        advanceTimeBy(2.hours + 59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs, "the task ran before its boundary")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run at its boundary")
+    }
+
+    @Test
+    fun `the boundary is derived again after the run`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        // The next boundary is the next day at the same wall-clock time, not 24 hours after the
+        // run: a calendar schedule follows the clock, an interval follows the last run.
+        advanceTimeBy(23.hours + 59.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task ran before the next boundary")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs, "the task did not run at the next boundary")
+    }
+
+    @Test
+    fun `a long run does not shift the wall-clock boundary`() = runTest {
+        // The worker takes two hours, so the run that started at 03:00 ends at 05:00. The next
+        // boundary is still 03:00 the next day - 22 hours later, not the 24 hours an interval
+        // would have produced.
+        val runner = RecordingRunner {
+            delay(2.hours)
+            WorkerResult.Success()
+        }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        advanceTimeBy(2.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the long run finished late")
+
+        // 22 hours after the start of the first run is the next 03:00.
+        advanceTimeBy(22.hours)
+        runCurrent()
+        assertEquals(2, runner.runs, "the boundary moved with the long run")
+    }
+
+    @Test
+    fun `a boundary that was missed while the machine slept is not replayed`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        // The machine is asleep for three days: the clock jumps, the timer does not fire in the
+        // meantime.
+        clock.offsetMs = 3.days.inWholeMilliseconds
+        advanceTimeBy(3.hours)
+        runCurrent()
+
+        // The one run that the pending timer produced - not the three that were missed.
+        assertEquals(1, runner.runs, "the missed boundaries were replayed")
+
+        // The next boundary is the next 03:00, counted from the moment the run happened.
+        advanceTimeBy(23.hours + 59.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs)
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs)
+    }
+
+    @Test
+    fun `a task that lands on the skipped hour still runs that day`() = runTest {
+        // Europe/Berlin jumps from 02:00 to 03:00 on 2026-03-29, so the local times between
+        // 02:00 and 03:00 do not exist that day. A daily 02:30 task runs at 03:30 local that
+        // day - the wall-clock time is shifted forward by the length of the gap.
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler, baseMs = epochMs("2026-03-29T00:30:00Z"))
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(2, 30), zone = berlin))
+        runCurrent()
+
+        // One hour later it is 01:30 UTC - the boundary behind the gap.
+        advanceTimeBy(59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs, "the task ran before the boundary behind the gap")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run behind the skipped hour")
+    }
+
+    @Test
+    fun `a task that lands on the repeated hour runs at the first pass`() = runTest {
+        // Europe/Berlin repeats 02:00 to 03:00 on 2026-10-25, so 02:30 local happens twice:
+        // 00:30 UTC and 01:30 UTC. The task runs at the earlier one.
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler, baseMs = epochMs("2026-10-24T23:00:00Z"))
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(2, 30), zone = berlin))
+        runCurrent()
+
+        advanceTimeBy(1.hours + 29.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs, "the task ran before the boundary")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run at the first pass of the repeated hour")
+
+        // The second pass of 02:30 is 01:30 UTC - an hour later. The next boundary is the next
+        // day at 02:30 local, which is 01:30 UTC on the 26th. A whole day later the task still
+        // has not run: the repeated hour was not taken as a second boundary.
+        advanceTimeBy(24.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task ran at the second pass of the repeated hour")
+
+        advanceTimeBy(59.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs, "the task did not run at the next day's boundary")
+    }
+
+    @Test
+    fun `the zone of the request decides the boundary`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler, baseMs = epochMs("2026-10-06T00:00:00Z"))
+        val engine = engineFor(this, runner, clock)
+
+        // 03:00 in Berlin is 01:00 UTC in October.
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = berlin))
+
+        advanceTimeBy(59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs)
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run at the Berlin boundary")
+    }
+
+    @Test
+    fun `a changed zone moves the boundary`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler, baseMs = epochMs("2026-10-06T00:00:00Z"))
+        val engine = engineFor(this, runner, clock)
+
+        // Armed in UTC: the boundary is 03:00 UTC.
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        // Armed again in Berlin: the boundary is 01:00 UTC. The old generation is replaced.
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = berlin))
+        runCurrent()
+
+        advanceTimeBy(59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs, "the task ran before the new boundary")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task did not run at the new boundary")
+
+        // The old boundary must not fire any more.
+        advanceTimeBy(2.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the replaced boundary fired as well")
+    }
+
+    @Test
+    fun `keep keeps the existing boundary`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        // A second arming under KEEP keeps the loop and its timer - the boundary does not move
+        // to the other rule that was asked for.
+        engine.schedule(
+            plan(rule = RecurrenceRule.Daily(5, 0), zone = utc, policy = ExistingPolicy.KEEP)
+        )
+        runCurrent()
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the kept task did not run at its original boundary")
+    }
+
+    @Test
+    fun `a cancelled recurrence runs no more`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        engine.cancel("job")
+
+        advanceTimeBy(3.days)
+        runCurrent()
+        assertEquals(0, runner.runs, "a cancelled recurrence ran anyway")
+    }
+
+    @Test
+    fun `a weekly rule runs on its weekday`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        // 2026-10-05 is a Monday.
+        val clock = VirtualClock(testScheduler, baseMs = epochMs("2026-10-05T08:00:00Z"))
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(
+            plan(rule = RecurrenceRule.Weekly(kotlinx.datetime.DayOfWeek.MONDAY, 9, 0), zone = utc)
+        )
+        runCurrent()
+
+        advanceTimeBy(59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs)
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the weekly task did not run on Monday")
+
+        // The next boundary is the Monday of next week - seven days later, not six.
+        advanceTimeBy(7.days)
+        runCurrent()
+        assertEquals(2, runner.runs, "the weekly task did not run on the next Monday")
+    }
+
+    @Test
+    fun `the history of a recurrence run is a success`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        advanceTimeBy(3.hours)
+        runCurrent()
+
+        val history = engine.history(10)
+        assertEquals(1, history.size)
+        assertEquals(ExecutionStatus.SUCCESS, history.first().status)
+        assertTrue(history.first().completedSteps >= 1)
+    }
+}
