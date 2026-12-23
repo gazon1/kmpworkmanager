@@ -54,7 +54,8 @@ that reports the worker lifecycle:
 | Worker returned `Success` | `onTaskStarted`, then `onTaskCompleted(success = true)` |
 | Worker returned a terminal `Failure` | `onTaskStarted`, then `onTaskCompleted(success = false)` and `onTaskFailed` |
 | Worker asked for a retry (`Retry` or `Failure(shouldRetry = true)`) | `onTaskStarted`, then `onTaskFailed` only: the run is not terminal |
-| Worker threw | `onTaskStarted`, then `onTaskCompleted(success = false)` and `onTaskFailed` |
+| Worker threw an ordinary exception | `onTaskStarted`, then `onTaskCompleted(success = false)` and `onTaskFailed` |
+| Worker threw a fatal error (an `Error`) | No event: the error reaches the caller unchanged, it is not a worker failure |
 | Worker factory failed or the worker is unknown | `onTaskFailed` only: no worker ran |
 | Execution was cancelled | No event: the worker did not complete |
 

@@ -452,7 +452,10 @@ internal class RuntimeImpl(
                 }
             } catch (cause: CancellationException) {
                 throw cause
-            } catch (cause: Throwable) {
+            } catch (cause: Exception) {
+                // Only an application error of the worker becomes a worker failure. A fatal
+                // error (an Error, an AssertionError) is not an ordinary failure of the
+                // worker: it reaches the caller unchanged.
                 WorkerResult.Failure(cause.message ?: "Worker execution failed")
             }
         } finally {

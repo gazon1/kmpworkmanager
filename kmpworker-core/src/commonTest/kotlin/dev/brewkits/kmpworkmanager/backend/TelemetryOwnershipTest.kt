@@ -562,6 +562,37 @@ class TelemetryOwnershipTest {
         }
     }
 
+    @Test
+    fun aFatalErrorFromDoWorkIsNotTurnedIntoAWorkerFailure() = runTest {
+        var closes = 0
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val fatalFactory = object : WorkerFactory {
+            override fun createWorker(workerClassName: String): Worker = object : Worker {
+                override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult =
+                    throw AssertionError("fatal worker error")
+
+                override fun close() {
+                    closes++
+                }
+            }
+        }
+        val runtime = BackendRuntime.create(backend, fatalFactory, telemetry = telemetry)
+        try {
+            // A fatal error is not an application error of the worker: it must reach the
+            // caller instead of being reported as an ordinary worker failure.
+            val failure = assertFailsWith<AssertionError> {
+                backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            }
+            assertEquals("fatal worker error", failure.message)
+            assertEquals(1, closes, "The worker must be closed exactly once, even after a fatal error")
+            assertTrue(telemetry.completed.isEmpty(), "A fatal error reports no completion event")
+            assertTrue(telemetry.failed.isEmpty(), "A fatal error reports no failure event")
+        } finally {
+            runtime.close()
+        }
+    }
+
     /** Runs [block] with the runtime clock replaced by [clock]. */
     private suspend fun <T> withClock(clock: FakeClock, block: suspend () -> T): T {
         val originalSource = RuntimeClock.durationSource
