@@ -37,9 +37,9 @@ jobs:
 
       # Core and the Android facade are aggregated under the existing facade gate.
       # The separate Core report makes portable JVM coverage visible.
-      # kmpworker-ksp, kmpworker-annotations, kmpworker-testing have no Kover plugin: KSP is
-      # exercised through its own test task instead, and the other two are thin/pure
-      # surfaces a line-coverage floor wouldn't say anything meaningful about.
+      # kmpworker-ksp, kmpworker-annotations and kmpworker-testing-android have no Kover
+      # plugin: KSP is exercised through its own test task instead, and the other two are
+      # thin/pure surfaces a line-coverage floor wouldn't say anything meaningful about.
       - name: Run Coverage (Kover)
         run: >-
           ./gradlew

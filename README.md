@@ -446,7 +446,7 @@ The following test inventory describes the pre-Core-split release.
 | `kmpworker-http` commonTest | 102 | all platforms |
 | `kmpworker-http` iosTest | 3 | iOS simulator (opt-in, network) |
 | `kmpworker-ksp` test | 29 | JVM |
-| `kmpworker-testing` commonTest | 8 | all platforms |
+| `kmpworker-testing-android` commonTest | 8 | all platforms |
 
 > **Nine of the 76 instrumented tests are diagnostics, not verification.**
 > `ChineseROMCompatibilityTest` inspects the device it runs on — manufacturer,
@@ -503,6 +503,8 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Quick Start](docs/quickstart.md) | Running in 5 minutes |
 | [Platform Setup](docs/platform-setup.md) | Android & iOS configuration |
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
+| [Backend Developer Guide](docs/backend-developer-guide.md) | How to implement, test and publish your own backend: artifacts, SPI, capability semantics, conformance suite, troubleshooting |
+| [CI](docs/ci.md) | The CI matrix, the required status checks and their local equivalents |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
 | [API Reference](docs/api-reference.md) | Full public API |
 | [Task Chains](docs/task-chains.md) | Chain API and recovery semantics |

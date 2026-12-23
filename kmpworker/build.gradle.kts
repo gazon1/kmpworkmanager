@@ -108,10 +108,10 @@ kotlin {
             implementation(libs.kotest.framework.engine)
             // FakeBackgroundTaskScheduler now lives in its own published module
             // (extracted so external consumers can depend on it too). Safe despite
-            // kmpworker-testing's own `api(project(":kmpworker"))`: Gradle resolves this
-            // as commonTest(kmpworker) -> commonMain(kmpworker-testing) -> commonMain(kmpworker),
-            // which is a DAG, not a cycle back to commonTest(kmpworker).
-            implementation(project(":kmpworker-testing"))
+            // kmpworker-testing-android's own `api(project(":kmpworker"))`: Gradle resolves
+            // this as commonTest(kmpworker) -> commonMain(kmpworker-testing-android) ->
+            // commonMain(kmpworker), which is a DAG, not a cycle back to commonTest(kmpworker).
+            implementation(project(":kmpworker-testing-android"))
         }
 
         androidInstrumentedTest.dependencies {
@@ -132,6 +132,10 @@ kotlin {
                 implementation(libs.androidx.test.core)
                 implementation(libs.robolectric)
                 implementation(libs.androidx.work.testing)
+                // The published capability catalog and report of the reusable backend
+                // conformance suite (issue #10). The Android backend runs the guarantees
+                // that are expressible through the public SPI against that catalog.
+                implementation(project(":kmpworker-testing"))
             }
         }
     }

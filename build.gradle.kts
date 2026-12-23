@@ -12,7 +12,8 @@ plugins {
 }
 
 // Shared detekt config for every module that applies the plugin (kmpworker-core, kmpworker,
-// kmpworker-http, kmpworker-ksp, kmpworker-annotations, kmpworker-testing) — avoids
+// kmpworker-http, kmpworker-ksp, kmpworker-annotations, kmpworker-testing-android,
+// kmpworker-testing) — avoids
 // repeating the same config{}/baseline{} block in each module's build.gradle.kts. Each
 // module still applies `alias(libs.plugins.detekt)` itself since there's no buildSrc/
 // convention-plugin layer in this repo.
@@ -130,6 +131,7 @@ val expectedMavenArtifacts = listOf(
     "kmpworker-ksp",
     "kmpworker-testing",
     "kmpworker-testing-android",
+    "kmpworkmanager-testing",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -637,6 +639,7 @@ val verifyMavenStaging by tasks.registering {
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
 
     outputs.upToDateWhen { false }
@@ -680,6 +683,7 @@ tasks.register<Zip>("generateFullMavenZip") {
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(verifyMavenStaging)
     
