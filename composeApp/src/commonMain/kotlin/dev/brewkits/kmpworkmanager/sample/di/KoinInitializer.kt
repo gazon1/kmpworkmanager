@@ -5,7 +5,7 @@ import org.koin.core.context.startKoin
 import org.koin.core.module.Module
 
 /**
- * Advanced Koin initialization function for Multiplatform targets (Android, iOS)
+ * Advanced Koin initialization function for Multiplatform targets (Android, JVM desktop)
  * that require both common and platform-specific dependencies.
  *
  * @param platformModule The Koin module containing platform-specific implementations.

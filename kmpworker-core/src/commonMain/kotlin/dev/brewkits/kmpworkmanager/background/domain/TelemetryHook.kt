@@ -8,8 +8,17 @@ package dev.brewkits.kmpworkmanager.background.domain
  *
  * All methods have default no-op implementations — override only what you need.
  *
- * The built-in Android engine registers this hook through its facade configuration.
- * Core's custom-backend runtime does not invoke telemetry hooks in SPI v1.
+ * The hook is owned by the runtime that reports the events. A runtime created for an injected
+ * backend receives the hook through its factory call and reports the worker lifecycle of that
+ * runtime only: no process-wide telemetry state is involved and two runtimes never share a
+ * hook. The built-in Android engine registers the same hook through its facade configuration;
+ * its OS-created workers keep using the legacy compatibility bridge, because WorkManager and
+ * AlarmManager execute them outside any runtime.
+ *
+ * Events reported by the runtime: `onTaskStarted` before a worker runs, `onTaskCompleted` for a
+ * finished run (successful or terminally failed) and `onTaskFailed` for a failed or retried run.
+ * Chain events stay backend-specific: only the backend that owns the chain engine knows when a
+ * chain completed, failed or was skipped.
  *
  * **Thread safety:** All callbacks are invoked from background coroutine dispatchers.
  * Implementations must be thread-safe and must NOT suspend or block (use fire-and-forget
@@ -94,7 +103,12 @@ interface TelemetryHook {
         val platform: String,
         /** true = WorkerResult.Success, false = WorkerResult.Failure. */
         val success: Boolean,
-        /** Wall-clock duration of doWork() in milliseconds. */
+        /**
+         * Duration of the doWork() call in milliseconds.
+         *
+         * The runtime measures it with a monotonic clock, so a system clock change does not
+         * distort it. Creating and closing the worker are not part of the duration.
+         */
         val durationMs: Long,
         /** WorkerResult.Failure.message, or null on success. */
         val errorMessage: String? = null
@@ -106,6 +120,11 @@ interface TelemetryHook {
         val stepIndex: Int? = null,
         val platform: String,
         val error: String,
+        /**
+         * Duration of the doWork() call in milliseconds, measured with a monotonic clock.
+         *
+         * Creating and closing the worker are not part of the duration.
+         */
         val durationMs: Long,
         /** Number of times this chain has been retried so far. */
         val retryCount: Int

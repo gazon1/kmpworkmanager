@@ -272,7 +272,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                     // A Windowed trigger's `latest` IS a deadline, so honour it as one even when
                     // the caller passed no explicit deadlineMs. WorkManager cannot enforce
                     // `latest` itself; stamping it here lets BaseKmpWorker skip a run the OS
-                    // delayed past the window (iOS ChainExecutor already does this for chains).
+                    // delayed past the window.
                     scheduleOneTimeWork(
                         id, TaskTrigger.OneTime(initialDelayMs = delayMs),
                         workerClassName, updatedConstraints, inputJson, policy,

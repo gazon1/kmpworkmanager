@@ -16,16 +16,14 @@ import kotlin.test.assertTrue
  * Unit tests for KSP [WorkerProcessor].
  *
  * Covers:
- * - Android and iOS factory code generation
+ * - Android and portable (Core SPI) factory code generation
  * - `providers: MutableMap` pattern (DI-overridable)
  * - Custom worker names and default (class-name) fallback
  * - Multiple workers + mixed-platform compilation
- * - `bgTaskId` extraction and `BgTaskIdProvider` generation
- * - `requiredBgTaskIds` only generated when at least one bgTaskId is non-empty
  * - Auto-generated file header content
  * - No-worker case (no factories generated)
- * - Indirect inheritance: class extends intermediate base that extends AndroidWorker/IosWorker
- * - Wrong base class: @Worker on a class that doesn't extend AndroidWorker or IosWorker
+ * - Indirect inheritance: class extends intermediate base that extends AndroidWorker/Worker
+ * - Wrong base class: @Worker on a class that doesn't extend AndroidWorker or Worker
  * - Stress test: 50 workers in < 30 s
  *
  * **Un-ignored in v3.5.0.** This class carried `@Ignore` since it was written, on the
@@ -45,6 +43,10 @@ import kotlin.test.assertTrue
  * generated iOS factory's KDoc claimed to implement `BgTaskIdProvider` even when it did not)
  * and two in this file's own assertions (see `testCodeGeneration_WrongBaseClass_...` and
  * `testCodeGeneration_ProvidersMapIsMutable`).
+ *
+ * First-party iOS support was retired in v4.0.0 (issue #25/#27): there is no iOS factory
+ * any more, and `@Worker(bgTaskId = ...)` is gone with it. The portable factory
+ * (`WorkerFactoryGenerated`) replaces the old iOS one for JVM backend consumers.
  */
 @Suppress("unused")
 @OptIn(ExperimentalCompilerApi::class)
@@ -57,8 +59,7 @@ class WorkerProcessorTest {
             sources = listOf(
                 workerAnnotationSource(),
                 androidWorkerSource(),
-                iosWorkerSource(),
-                bgTaskIdProviderSource()
+                portableWorkerSource()
             ) + sourceFiles.toList()
             languageVersion = "2.1"
             inheritClassPath = true
@@ -83,7 +84,7 @@ class WorkerProcessorTest {
     /** Stub source snippet declaring the @Worker annotation with all parameters. */
     private fun workerAnnotationSource() = SourceFile.kotlin("WorkerAnnotation.kt", """
         package dev.brewkits.kmpworkmanager.annotations
-        annotation class Worker(val name: String = "", val bgTaskId: String = "", val aliases: Array<String> = [])
+        annotation class Worker(val name: String = "", val aliases: Array<String> = [])
     """.trimIndent())
 
     private fun androidWorkerSource() = SourceFile.kotlin("AndroidWorkerStub.kt", """
@@ -94,18 +95,15 @@ class WorkerProcessorTest {
         }
     """.trimIndent())
 
-    private fun iosWorkerSource() = SourceFile.kotlin("IosWorkerStub.kt", """
-        package dev.brewkits.kmpworkmanager.background.data
-        interface IosWorker
-        interface IosWorkerFactory {
-            fun createWorker(workerClassName: String): IosWorker?
-        }
-    """.trimIndent())
-
-    private fun bgTaskIdProviderSource() = SourceFile.kotlin("BgTaskIdProviderStub.kt", """
+    /**
+     * The portable Core SPI stubs — `Worker` and `WorkerFactory` as they live in
+     * `kmpworker-core`. A JVM backend consumer annotates workers that extend `Worker`.
+     */
+    private fun portableWorkerSource() = SourceFile.kotlin("WorkerStub.kt", """
         package dev.brewkits.kmpworkmanager.background.domain
-        interface BgTaskIdProvider {
-            val requiredBgTaskIds: Set<String>
+        interface Worker
+        interface WorkerFactory {
+            fun createWorker(workerClassName: String): Worker?
         }
     """.trimIndent())
 
@@ -139,27 +137,29 @@ class WorkerProcessorTest {
     }
 
     @Test
-    fun testCodeGeneration_SingleIosWorker() {
+    fun testCodeGeneration_SinglePortableWorker() {
         val source = SourceFile.kotlin("TestWorker.kt", """
-             
-            
-
             package dev.brewkits.test
             import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
+            import dev.brewkits.kmpworkmanager.background.domain.Worker as CoreWorker
 
             @Worker("SyncWorker")
-            class SyncWorker : IosWorker
+            class SyncWorker : CoreWorker
         """.trimIndent())
 
         val result = prepareCompilation(source).compile()
 
         assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-        assertTrue(content.contains("class IosWorkerFactoryGenerated"), "iOS factory class must be generated")
-        assertTrue(content.contains("\"SyncWorker\""),                  "Worker name in providers map")
-        assertTrue(content.contains("SyncWorker()"),                    "Worker constructor in lambda")
+        val content = result.kspGeneratedFile("WorkerFactoryGenerated.kt").readText()
+        assertTrue(content.contains("class WorkerFactoryGenerated"), "Portable factory class must be generated")
+        assertTrue(content.contains("\"SyncWorker\""),               "Worker name in providers map")
+        assertTrue(content.contains("SyncWorker()"),                 "Worker constructor in lambda")
+        // The portable factory must only reference Core SPI types so the generated source
+        // compiles in a JVM source set as well as an Android one.
+        assertFalse(content.contains("AndroidWorker"), "Portable factory must not reference Android-only types")
+        assertFalse(content.contains("IosWorker"),    "There is no iOS worker type any more")
     }
+
 
     @Test
     fun testCodeGeneration_MultipleWorkers() {
@@ -228,166 +228,80 @@ class WorkerProcessorTest {
     }
 
     @Test
-    fun testCodeGeneration_MixedPlatforms() {
+    fun testCodeGeneration_MixedAndroidAndPortableWorkers() {
         val source = SourceFile.kotlin("TestWorkers.kt", """
-             
-            
-            
-
             package dev.brewkits.test
             import dev.brewkits.kmpworkmanager.annotations.Worker
             import dev.brewkits.kmpworkmanager.background.domain.AndroidWorker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
+            import dev.brewkits.kmpworkmanager.background.domain.Worker as CoreWorker
 
             @Worker("AndroidSync") class AndroidSyncWorker : AndroidWorker
-            @Worker("IosSync")     class IosSyncWorker     : IosWorker
+            @Worker("PortableSync") class PortableSyncWorker : CoreWorker
         """.trimIndent())
 
         val result = prepareCompilation(source).compile()
 
         assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
 
-        val androidContent = result.kspGeneratedFile("AndroidWorkerFactoryGenerated.kt").readText()
-        val iosContent     = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
+        val androidContent  = result.kspGeneratedFile("AndroidWorkerFactoryGenerated.kt").readText()
+        val portableContent = result.kspGeneratedFile("WorkerFactoryGenerated.kt").readText()
 
         assertTrue(androidContent.contains("\"AndroidSync\""), "Android factory must contain AndroidSync")
-        assertTrue(iosContent.contains("\"IosSync\""),         "iOS factory must contain IosSync")
+        assertTrue(portableContent.contains("\"PortableSync\""), "Portable factory must contain PortableSync")
 
-        // Cross-platform isolation: Android factory must not contain iOS workers and vice versa
-        assertFalse(androidContent.contains("\"IosSync\""),    "Android factory must NOT contain IosSync")
-        assertFalse(iosContent.contains("\"AndroidSync\""),    "iOS factory must NOT contain AndroidSync")
+        // Isolation between the two factories: an Android worker never leaks into the
+        // portable factory and a portable worker never leaks into the Android one.
+        assertFalse(androidContent.contains("\"PortableSync\""), "Android factory must NOT contain PortableSync")
+        assertFalse(portableContent.contains("\"AndroidSync\""), "Portable factory must NOT contain AndroidSync")
     }
 
-    // ── bgTaskId + BgTaskIdProvider ───────────────────────────────────────────
 
+    // ── No iOS residue ────────────────────────────────────────────────────────
+
+    /**
+     * First-party iOS support was retired (issue #25/#27). The processor must not emit
+     * an iOS factory, must not reference `BgTaskIdProvider`, and must not carry a
+     * `bgTaskId` concept at all — the `@Worker` annotation no longer has that parameter.
+     */
     @Test
-    fun testCodeGeneration_IosWorker_WithBgTaskId_ImplementsBgTaskIdProvider() {
-        val source = SourceFile.kotlin("TestWorkers.kt", """
-             
-            
-            
-
-            package dev.brewkits.test
-            import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
-
-            @Worker("SyncWorker", bgTaskId = "com.example.sync-task")
-            class SyncWorker : IosWorker
-        """.trimIndent())
-
-        val result = prepareCompilation(source).compile()
-
-        assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-
-        assertTrue(content.contains("BgTaskIdProvider"),                      "Must implement BgTaskIdProvider")
-        assertTrue(content.contains("requiredBgTaskIds"),                     "Must declare requiredBgTaskIds")
-        assertTrue(content.contains("com.example.sync-task"),                 "Must include the bgTaskId value")
-    }
-
-    @Test
-    fun testCodeGeneration_IosWorker_WithoutBgTaskId_NoBgTaskIdProvider() {
+    fun testCodeGeneration_NoIosResidue() {
         val source = SourceFile.kotlin("TestWorker.kt", """
-             
-            
-
-            package dev.brewkits.test
-            import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
-
-            @Worker("SyncWorker")   // no bgTaskId
-            class SyncWorker : IosWorker
-        """.trimIndent())
-
-        val result = prepareCompilation(source).compile()
-
-        assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-
-        assertFalse(content.contains("BgTaskIdProvider"), "Must NOT implement BgTaskIdProvider when no bgTaskId")
-        assertFalse(content.contains("requiredBgTaskIds"), "Must NOT declare requiredBgTaskIds when no bgTaskId")
-    }
-
-    @Test
-    fun testCodeGeneration_IosWorker_MultipleBgTaskIds() {
-        val source = SourceFile.kotlin("TestWorkers.kt", """
-             
-            
-            
-
-            package dev.brewkits.test
-            import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
-
-            @Worker("SyncWorker",   bgTaskId = "com.example.sync")
-            class SyncWorker : IosWorker
-
-            @Worker("UploadWorker", bgTaskId = "com.example.upload")
-            class UploadWorker : IosWorker
-        """.trimIndent())
-
-        val result = prepareCompilation(source).compile()
-
-        assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-
-        assertTrue(content.contains("com.example.sync"),   "First bgTaskId must be present")
-        assertTrue(content.contains("com.example.upload"), "Second bgTaskId must be present")
-        assertTrue(content.contains("BgTaskIdProvider"),   "Must implement BgTaskIdProvider")
-    }
-
-    @Test
-    fun testCodeGeneration_IosWorker_MixedBgTaskIds_OnlyNonEmptyInSet() {
-        // One worker has bgTaskId, the other doesn't — only the non-empty one appears in requiredBgTaskIds
-        val source = SourceFile.kotlin("TestWorkers.kt", """
-             
-            
-            
-
-            package dev.brewkits.test
-            import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
-
-            @Worker("SyncWorker",   bgTaskId = "com.example.sync")
-            class SyncWorker : IosWorker
-
-            @Worker("CacheWorker")  // no bgTaskId
-            class CacheWorker : IosWorker
-        """.trimIndent())
-
-        val result = prepareCompilation(source).compile()
-
-        assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-
-        assertTrue(content.contains("BgTaskIdProvider"),   "Must implement BgTaskIdProvider (at least one has bgTaskId)")
-        assertTrue(content.contains("com.example.sync"),   "Non-empty bgTaskId must be in requiredBgTaskIds")
-        assertFalse(content.contains("setOf(\"\")"),        "Empty bgTaskId must NOT appear in requiredBgTaskIds")
-    }
-
-    @Test
-    fun testCodeGeneration_AndroidWorker_BgTaskIdIgnored() {
-        // Android workers don't use bgTaskId — it should be ignored silently
-        val source = SourceFile.kotlin("TestWorker.kt", """
-             
-            
-
             package dev.brewkits.test
             import dev.brewkits.kmpworkmanager.annotations.Worker
             import dev.brewkits.kmpworkmanager.background.domain.AndroidWorker
 
-            @Worker("SyncWorker", bgTaskId = "com.example.sync")
+            @Worker("SyncWorker")
             class SyncWorker : AndroidWorker
         """.trimIndent())
 
         val result = prepareCompilation(source).compile()
 
         assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("AndroidWorkerFactoryGenerated.kt").readText()
 
-        assertFalse(content.contains("BgTaskIdProvider"), "Android factory must NOT implement BgTaskIdProvider")
-        assertFalse(content.contains("requiredBgTaskIds"), "Android factory must NOT have requiredBgTaskIds")
+        val generated = result.outputDirectory.parentFile
+            ?.walkTopDown()
+            ?.filter { it.isFile && it.name.endsWith(".kt") && it.path.contains("${File.separator}ksp${File.separator}") }
+            ?.toList() ?: emptyList()
+
+        assertTrue(
+            generated.none { it.name == "IosWorkerFactoryGenerated.kt" },
+            "No iOS factory may be generated"
+        )
+        assertTrue(
+            generated.none { it.readText().contains("BgTaskIdProvider") },
+            "No generated file may reference BgTaskIdProvider"
+        )
+        assertTrue(
+            generated.none { it.readText().contains("requiredBgTaskIds") },
+            "No generated file may declare requiredBgTaskIds"
+        )
     }
+
+
+
+
+
+
 
     // ── No-worker case ────────────────────────────────────────────────────────
 
@@ -568,30 +482,31 @@ class WorkerProcessorTest {
     }
 
     @Test
-    fun testCodeGeneration_IndirectIosInheritance_GeneratesFactory() {
+    fun testCodeGeneration_IndirectPortableInheritance_GeneratesFactory() {
         val source = SourceFile.kotlin("TestWorker.kt", """
             package dev.brewkits.test
             import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
+            import dev.brewkits.kmpworkmanager.background.domain.Worker as CoreWorker
 
-            open class BaseIosWorker : IosWorker
+            open class BasePortableWorker : CoreWorker
 
-            @Worker("DeepIosWorker")
-            class DeepIosWorker : BaseIosWorker()
+            @Worker("DeepPortableWorker")
+            class DeepPortableWorker : BasePortableWorker()
         """.trimIndent())
 
         val result = prepareCompilation(source).compile()
 
         assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-        assertTrue(content.contains("\"DeepIosWorker\""),
-            "Indirectly-inherited IosWorker must appear in generated factory")
+        val content = result.kspGeneratedFile("WorkerFactoryGenerated.kt").readText()
+        assertTrue(content.contains("\"DeepPortableWorker\""),
+            "Indirectly-inherited Worker must appear in generated factory")
     }
+
 
     // ── Wrong base class ──────────────────────────────────────────────────────
 
     /**
-     * @Worker on a class that doesn't extend AndroidWorker or IosWorker must NOT generate
+     * @Worker on a class that doesn't extend AndroidWorker or Worker must NOT generate
      * a factory entry and must emit a KSP warning (not an error — compilation continues).
      *
      * Without this, a developer who misplaces @Worker on a plain class would get no factory
@@ -603,7 +518,7 @@ class WorkerProcessorTest {
             package dev.brewkits.test
             import dev.brewkits.kmpworkmanager.annotations.Worker
 
-            // Deliberately NOT extending AndroidWorker or IosWorker
+            // Deliberately NOT extending AndroidWorker or Worker
             @Worker("BrokenWorker")
             class BrokenWorker
         """.trimIndent())
@@ -616,7 +531,7 @@ class WorkerProcessorTest {
             "Wrong base class should be a KSP warning, not a compile error")
 
         // KSP warns via logger.warn — check the message output
-        assertTrue(result.messages.contains("doesn't extend AndroidWorker or IosWorker"),
+        assertTrue(result.messages.contains("doesn't extend Worker (or AndroidWorker)"),
             "Must emit KSP warning for @Worker on a class not extending the required base")
 
         // No factory should be generated for this broken worker.
@@ -694,25 +609,26 @@ class WorkerProcessorTest {
     }
 
     @Test
-    fun testCodeGeneration_IosWorker_WithAlias_BothNamesInFactory() {
+    fun testCodeGeneration_PortableWorker_WithAlias_BothNamesInFactory() {
         val source = SourceFile.kotlin("TestWorker.kt", """
             package dev.brewkits.test
             import dev.brewkits.kmpworkmanager.annotations.Worker
-            import dev.brewkits.kmpworkmanager.background.data.IosWorker
+            import dev.brewkits.kmpworkmanager.background.domain.Worker as CoreWorker
 
             @Worker(name = "NewFetchWorker", aliases = ["OldFetchWorker"])
-            class FetchWorker : IosWorker
+            class FetchWorker : CoreWorker
         """.trimIndent())
 
         val result = prepareCompilation(source).compile()
 
         assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode)
-        val content = result.kspGeneratedFile("IosWorkerFactoryGenerated.kt").readText()
-        assertTrue(content.contains("\"NewFetchWorker\""), "Canonical name must be in iOS factory")
-        assertTrue(content.contains("\"OldFetchWorker\""), "Alias must also be in iOS factory")
+        val content = result.kspGeneratedFile("WorkerFactoryGenerated.kt").readText()
+        assertTrue(content.contains("\"NewFetchWorker\""), "Canonical name must be in the portable factory")
+        assertTrue(content.contains("\"OldFetchWorker\""), "Alias must also be in the portable factory")
         assertTrue(content.substringAfter("\"OldFetchWorker\"").substringBefore("\n").contains("FetchWorker()"),
             "Alias entry must instantiate the same class as the canonical entry")
     }
+
 
     @Test
     fun testCodeGeneration_MultipleAliases_AllNamesInFactory() {

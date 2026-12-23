@@ -5,14 +5,14 @@ We welcome contributions to KMP WorkManager! Whether it's fixing a bug, improvin
 ## 🚀 How to Contribute
 
 ### 1. Report Bugs or Suggest Features
-Open an issue on our [GitHub tracker](https://github.com/brewkits/kmpworkmanager/issues). Please include platform details (Android/iOS version) and a minimal way to reproduce the issue.
+Open an issue on our [GitHub tracker](https://github.com/brewkits/kmpworkmanager/issues). Please include platform details (Android API level or JVM version) and a minimal way to reproduce the issue.
 
 **Found a security vulnerability?** Do not open a public issue — see [SECURITY.md](SECURITY.md) for the private reporting process.
 
 ### 2. Development Setup
 - **JDK 17+**
 - **Android Studio Hedgehog+**
-- **Xcode 15+** (for iOS/macOS)
+- **Android SDK** (for the Android modules and the emulator tests)
 
 ```bash
 git clone https://github.com/brewkits/kmpworkmanager.git
@@ -21,7 +21,7 @@ cd kmpworkmanager
 ```
 
 ### 3. Workflow
-1. **Branch**: Create a branch from `main` (e.g., `fix/ios-timeout-hang`).
+1. **Branch**: Create a branch from `main` (e.g., `fix/timeout-hang`).
 2. **Commit**: Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat: add battery guard`).
 3. **Test**: Run `./gradlew :kmpworker-core:build :kmpworker:allTests` before pushing. We aim for 100% coverage on critical scheduling paths.
 4. **PR**: Open a Pull Request. Ensure your code follows the [Kotlin Coding Conventions](https://kotlinlang.org/docs/coding-conventions.html).
@@ -30,7 +30,7 @@ cd kmpworkmanager
 
 ## 🔒 Public API Stability
 
-`kmpworker`, `kmpworker-http`, `kmpworker-annotations`, and `kmpworker-testing` use [Kotlin's binary-compatibility-validator](https://github.com/Kotlin/binary-compatibility-validator) to catch accidental public API changes. If your change touches a public class/function/property in any of these modules:
+`kmpworker`, `kmpworker-http`, `kmpworker-annotations`, `kmpworker-testing`, and `kmpworker-jvm` use [Kotlin's binary-compatibility-validator](https://github.com/Kotlin/binary-compatibility-validator) to catch accidental public API changes. If your change touches a public class/function/property in any of these modules:
 
 1. Run `./gradlew apiDump` to regenerate the `.api` snapshot.
 2. Commit the updated `.api` file alongside your change.
@@ -52,7 +52,7 @@ If you touch persisted state (File Storage, SharedPreferences), please add an in
 
 ## 📝 Documentation Guidelines
 - Public APIs must have **KDoc**.
-- Explain the *why* and any platform-specific quirks (especially for iOS).
+- Explain the *why* and any platform-specific quirks (especially for the Android facade and the JVM backend).
 - Include a `@sample` block for complex APIs like `TaskChain`.
 
 ---

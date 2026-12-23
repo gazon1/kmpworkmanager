@@ -300,27 +300,6 @@ try {
 </application>
 ```
 
-### iOS: App Transport Security
-
-```xml
-<!-- Info.plist -->
-<key>NSAppTransportSecurity</key>
-<dict>
-    <key>NSAllowsArbitraryLoads</key>
-    <false/>
-    <key>NSExceptionDomains</key>
-    <dict>
-        <key>api.example.com</key>
-        <dict>
-            <key>NSIncludesSubdomains</key>
-            <true/>
-            <key>NSRequiresCertificateTransparency</key>
-            <true/>
-        </dict>
-    </dict>
-</dict>
-```
-
 ---
 
 ## Security Checklist
@@ -336,7 +315,7 @@ Before deploying to production:
 
 ### Configuration
 - [ ] Network Security Config (Android) configured
-- [ ] App Transport Security (iOS) enabled
+- [ ] TLS certificate pinning configured for high-trust endpoints
 - [ ] Minimum TLS version 1.2+ enforced
 - [ ] Certificate pinning for critical endpoints (optional)
 
@@ -373,7 +352,7 @@ and flagged 1 as unverified:
 | Raw URL (with query string) written into persisted execution history | `HttpSyncWorker.kt` | Now uses `SecurityValidator.sanitizedURL()` before persisting, matching `HttpRequestWorker`. |
 | No response-size cap on parallel/chunked downloads | `ParallelHttpDownloadWorker.kt` | Added the same `effectiveMaxBytes` check used by `HttpDownloadWorker` to both the chunked and sequential-fallback code paths. |
 
-**Unverified — not fixed:** whether the iOS Darwin/NSURLSession engine layer independently
+**Unverified — not fixed:** whether the HTTP engine layer independently
 follows a redirect before Ktor's own `followRedirects = false` + `installSecureRedirectFollowing()`
 interceptor ever sees it. This could not be confirmed from source inspection alone; it needs a
 real integration test against a redirecting endpoint before being treated as a confirmed gap.
@@ -412,7 +391,7 @@ Tracked in [`docs/ROADMAP.md`](./ROADMAP.md).
 - [OWASP Top 10](https://owasp.org/www-project-top-ten/)
 - [OWASP Mobile Security](https://owasp.org/www-project-mobile-security/)
 - [Android Security Best Practices](https://developer.android.com/topic/security/best-practices)
-- [iOS Security Guide](https://support.apple.com/guide/security/welcome/web)
+- [OWASP TLS Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html)
 - [Kotlin Security](https://kotlinlang.org/docs/security.html)
 
 ---
@@ -423,7 +402,7 @@ Tracked in [`docs/ROADMAP.md`](./ROADMAP.md).
 - ✅ Fixed unbounded response-body read in token-refresh flow (`TokenRefresh.kt`)
 - ✅ Fixed raw URL leaking into execution history in `HttpSyncWorker`
 - ✅ Added response-size cap to `ParallelHttpDownloadWorker` (chunked + sequential paths)
-- 🔄 Flagged: iOS redirect-handling at the Darwin/NSURLSession layer is unverified
+- 🔄 Flagged: redirect-handling at the engine layer is unverified
 
 ### v2.3.1 (February 2026)
 - ✅ Added comprehensive SSRF protection

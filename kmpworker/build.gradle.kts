@@ -60,8 +60,8 @@ kotlin {
 
     jvmToolchain(17)
 
-    // Legacy iOS sources are retained pending #27–#29. Supported builds use
-    // Android and the JVM Core dependency, which intentionally has no Native variant.
+    // This artifact is Android-only. The platform-neutral SPI and the JVM runtime live in
+    // `kmpworker-core`, which intentionally has no Native (Apple) variant.
 
     targets.all {
         compilations.all {

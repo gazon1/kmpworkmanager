@@ -377,7 +377,6 @@ class HttpDownloadWorker(
      *
      * Uses Okio's platform-native digest implementations:
      *   - Android / JVM: `java.security.MessageDigest`
-     *   - iOS / K-Native: `CommonCrypto` (Apple) under the hood.
      * Bounded RAM regardless of file size — we read into a fixed 8 KiB sink, the
      * `HashingSource` updates state as bytes flow through.
      */

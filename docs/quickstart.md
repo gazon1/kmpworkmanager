@@ -6,7 +6,7 @@ Let's get KMP WorkManager running in your project. Should take about 5 minutes.
 
 - [Installation](#installation)
 - [Android Setup](#android-setup)
-- [iOS Setup](#ios-setup)
+- [JVM Desktop Setup](#jvm-desktop-setup)
 - [Your First Task](#your-first-task)
 - [Create a Worker](#create-a-worker)
 - [Next Steps](#next-steps)
@@ -99,128 +99,31 @@ androidMain.dependencies {
 
 ---
 
-## iOS Setup
+## JVM Desktop Setup
 
-### Step 1: Configure Info.plist
+### Step 1: Dependencies
 
-Since v2.4.1, KMP WorkManager supports **Dynamic Task IDs** on iOS — you no longer
-need to declare each individual task ID. Only the two library dispatcher IDs are
-required in `BGTaskSchedulerPermittedIdentifiers`:
-
-```xml
-<key>BGTaskSchedulerPermittedIdentifiers</key>
-<array>
-    <string>kmp_master_dispatcher_task</string>
-    <string>kmp_chain_executor_task</string>
-</array>
-
-<key>UIBackgroundModes</key>
-<array>
-    <string>processing</string>
-    <string>fetch</string>
-    <string>remote-notification</string>
-</array>
-```
-
-Any task ID you pass to `scheduler.enqueue(...)` (e.g. `user-123-sync`) is routed
-through the master dispatcher's internal queue and executed when iOS fires the
-master dispatcher slot. See [iOS Dynamic Task Scheduling](ios-dynamic-task-scheduling.md)
-for the full mechanism.
-
-### Step 2: Initialize in AppDelegate
-
-Create or update your `iOSApp.swift`. You must register **both** dispatcher
-identifiers with `BGTaskScheduler`. The library provides `handleMasterDispatcherTask`
-and `handleChainExecutorTask` so you don't write any boilerplate.
-
-> **No DI framework required since v3.3.0.** `SetupKt` below is **your own** Kotlin
-> file exposing top-level functions to Swift — not a library API. Using Koin or Hilt?
-> Bind `KmpWorkManager.getInstance()` inside your own module instead; see
-> [`MIGRATION_V3.3.0.md`](./MIGRATION_V3.3.0.md).
->
-> ```kotlin
-> // iosMain/Setup.kt
-> fun initKmpWorkManager() =
->     KmpWorkManager.initialize(workerFactory = IosWorkerFactoryGenerated())
->
-> fun kmpScheduler() = KmpWorkManager.getInstance().backgroundTaskScheduler
-> fun kmpDispatcher() = KmpWorkManager.getInstance().dynamicTaskDispatcher
-> fun kmpChainExecutor() = KmpWorkManager.getInstance().chainExecutor
-> ```
-
-```swift
-import SwiftUI
-import BackgroundTasks
-import composeApp
-
-@main
-struct iOSApp: App {
-
-    init() {
-        SetupKt.initKmpWorkManager()
-
-        // Register background tasks
-        registerBackgroundTasks()
-    }
-
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
-    }
-
-    private func registerBackgroundTasks() {
-        let scheduler = SetupKt.kmpScheduler()
-        let dispatcher = SetupKt.kmpDispatcher()
-        let chainExecutor = SetupKt.kmpChainExecutor()
-
-        // 1. Master dispatcher — handles every dynamic task ID
-        //    (everything not pre-registered as its own BGTask identifier).
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "kmp_master_dispatcher_task",
-            using: nil
-        ) { task in
-            IosBackgroundTaskHandler.shared.handleMasterDispatcherTask(
-                task: task,
-                dispatcher: dispatcher,
-                scheduler: scheduler
-            )
-        }
-
-        // 2. Chain executor — handles batched task chains.
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "kmp_chain_executor_task",
-            using: nil
-        ) { task in
-            IosBackgroundTaskHandler.shared.handleChainExecutorTask(
-                task: task,
-                chainExecutor: chainExecutor
-            )
-        }
-    }
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0") // JVM backend (includes Core)
 }
 ```
 
-> **Both handlers are required.** `kmp_master_dispatcher_task` is what wakes
-> up your dynamic tasks; without it registered, every task ID not declared
-> explicitly in `Info.plist` will never fire. `BGTaskScheduler` also throws
-> `NSInternalInconsistencyException` if an identifier appears in
-> `BGTaskSchedulerPermittedIdentifiers` but has no handler registered.
+### Step 2: Create the runtime
 
-### Step 3: Handle App Lifecycle
+The JVM backend runs inside your application's own process. Create one runtime and keep
+it alive:
 
-Add this extension to handle background task scheduling when app enters background:
+```kotlin
+import dev.brewkits.kmpworkmanager.backend.BackendRuntime
+import dev.brewkits.kmpworkmanager.jvm.JvmBackend
 
-```swift
-extension iOSApp {
-    func scenePhase(_ phase: ScenePhase) {
-        if phase == .background {
-            // iOS will execute scheduled tasks when app is in background
-            print("App entered background - BGTasks can now execute")
-        }
-    }
-}
+val runtime = BackendRuntime.create(JvmBackend(), WorkerFactoryGenerated())
+val scheduler = runtime.scheduler
 ```
+
+> **The JVM backend is in-process.** It does not survive process death and it does not
+> use an OS scheduler. If the work must survive a restart, use the Android backend.
 
 ---
 
@@ -337,16 +240,18 @@ class SyncWorkerAndroid : AndroidWorker {
 }
 ```
 
-### 3. iOS Wrapper (iosMain)
+### 3. Portable Wrapper (commonMain / jvmMain)
+
+A portable worker works with the Android facade and the JVM backend alike:
 
 ```kotlin
 import dev.brewkits.kmpworkmanager.annotations.Worker
-import dev.brewkits.kmpworkmanager.background.data.IosWorker
+import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 
-@Worker(name = "SyncWorker", bgTaskId = "periodic-sync-task")
-class SyncWorkerIos : IosWorker {
+@Worker(name = "SyncWorker")
+class SyncWorkerPortable : Worker {
     override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult =
         SyncWorker().doWork(input, env)
 }
@@ -354,7 +259,7 @@ class SyncWorkerIos : IosWorker {
 
 *Note: The `name` value (`"SyncWorker"`) must match the `workerClassName` you pass to `scheduler.enqueue(...)`. Setting it explicitly also protects against silent breakage if ProGuard/R8 renames the wrapper class.*
 
-*By annotating these with `@Worker`, the KSP processor generates `AndroidWorkerFactoryGenerated` and `IosWorkerFactoryGenerated`, which you already passed to `KmpWorkManager.initialize()` on both platforms.*
+*By annotating these with `@Worker`, the KSP processor generates `AndroidWorkerFactoryGenerated` and `WorkerFactoryGenerated`, which you pass to the initialization of the backend you use.*
 
 ---
 
@@ -365,7 +270,7 @@ That's it! You now have KMP WorkManager set up. Here's what you can do next:
 1. **[Explore all triggers](constraints-triggers.md)** - Learn about 9 different trigger types
 2. **[Build task chains](task-chains.md)** - Execute sequential and parallel workflows
 3. **[Configure constraints](constraints-triggers.md#constraints)** - Fine-tune when tasks run
-4. **[Platform-specific setup](platform-setup.md)** - Advanced Android & iOS configuration
+4. **[Platform-specific setup](platform-setup.md)** - Advanced Android & JVM Desktop configuration
 5. **[API Reference](api-reference.md)** - Complete API documentation
 
 ---
@@ -379,13 +284,11 @@ That's it! You now have KMP WorkManager set up. Here's what you can do next:
 3. **Check constraints**: Tasks won't run if constraints aren't met (e.g., no network)
 4. **Check Doze mode**: Test with `adb shell dumpsys battery unplug` and `adb shell dumpsys deviceidle force-idle`
 
-### iOS: Background Tasks Not Executing
+### JVM: Tasks Not Running
 
-1. **Check Info.plist**: Ensure `kmp_master_dispatcher_task` and `kmp_chain_executor_task` are registered.
-2. **Check AppDelegate**: Verify `registerBackgroundTasks()` is called.
-3. **App must be in background**: BGTasks only run when app is backgrounded.
-4. **Test with simulator**: Use `e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"kmp_master_dispatcher_task"]` in LLDB.
-5. **Check worker registration**: Ensure worker is registered in `IosWorkerFactory`.
+1. **Check the runtime is alive**: the backend is in-process - a closed runtime stops executing work.
+2. **Check the worker factory**: the worker name must match the `workerClassName` passed to `enqueue(...)`.
+3. **Check the executor**: a busy JVM delays the work.
 
 ### Tasks Running But No Events
 

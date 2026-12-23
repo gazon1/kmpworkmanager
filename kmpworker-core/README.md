@@ -9,7 +9,7 @@ Declare the Core dependency in a JVM project.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-core:3.5.0")
+    implementation("dev.brewkits:kmpworkmanager-core:4.0.0")
 }
 ```
 
@@ -23,10 +23,19 @@ The [external JVM backend sample](../samples/external-backend) implements a back
 and runs against the published Maven coordinates. Run it with
 `scripts/test-core-consumer.sh` from the repository root.
 
+Core also owns the platform-neutral calendar contract: `RecurrenceRule` names a wall-clock
+recurrence (`Daily`, `Weekly`) and `RecurrenceCalculator` calculates the next boundary from an
+explicit current time and time zone - pure arithmetic, no system clock, no system zone. A
+backend asks Core when the next run is and keeps the timer lifecycle for itself. The decision
+is recorded in
+[ADR-002](../docs/decisions/2026-12-23-core-calendar-recurrence.md).
+
 Android and JVM Desktop are the supported first-party platforms.
 The Android implementation and its existing `KmpWorkManager.initialize` API live in
-`dev.brewkits:kmpworkmanager`, which exposes Core transitively. A built-in Desktop
-scheduler is tracked by #8.
+`dev.brewkits:kmpworkmanager`, which exposes Core transitively. The official in-process
+JVM Desktop backend lives in [`dev.brewkits:kmpworkmanager-jvm`](../kmpworker-jvm/README.md)
+and depends on Core only; its capability table is in
+[docs/jvm-backend.md](../docs/jvm-backend.md).
 
 ## Logging
 
@@ -48,10 +57,11 @@ through the Android artifact. Core uses the portable `BackendRuntime` entry poin
 and `BackendConfiguration` plus an optional explicit logger/event store.
 
 The previous `Constraints.exactAlarmIOSBehavior` constructor/property and
-`BackendConfiguration.minFreeDiskSpaceBytes` cannot appear in Core. This is a breaking
-facade migration for the next major release. The Android facade retains the
-existing `KmpWorkManagerConfig` constructor, and portable Android constraints
-retain their meaning. The existing tolerant JSON configuration ignores the former iOS
-setting in persisted JSON. The legacy iOS sources and API snapshots are retained
-for the retirement work tracked by #27–#29. They are excluded from the active build
-graph because Core has no Native variant.
+`BackendConfiguration.minFreeDiskSpaceBytes` constructor/property were removed in 4.0.0:
+both settings were iOS-only, and the Core contract does not carry platform-specific
+policy. Recompile consumers against the new artifacts and drop those arguments when
+creating or copying constraints and backend configuration.
+
+The Android facade retains the existing `KmpWorkManagerConfig` constructor, and the
+portable Android constraints retain their meaning. The legacy iOS sources and API
+snapshots were retired together with the 4.0.0 platform change.

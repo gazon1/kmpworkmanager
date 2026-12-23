@@ -2,7 +2,7 @@
 
 ## Overview
 
-KMP WorkManager provides 5 production-ready built-in workers that cover common background task scenarios. These workers are implemented in pure Kotlin Multiplatform code and work identically on Android and iOS.
+KMP WorkManager provides 5 production-ready built-in workers that cover common background task scenarios. These workers are implemented in pure Kotlin Multiplatform code and behave identically on Android and on the JVM backend.
 
 **Purpose**: Demo/reference implementations showing how to build native workers. For production apps with complex requirements, consider implementing custom workers using platform-specific libraries.
 
@@ -44,65 +44,24 @@ KmpWorkManager.initialize(
 
 ---
 
-## iOS Setup
+## JVM Desktop Setup
 
-For iOS apps using built-in workers, you need to configure background task identifiers:
-
-### 1. Update Info.plist
-
-Because KMP WorkManager natively supports **Dynamic Task IDs**, you no longer need to add built-in worker IDs to `Info.plist`. Just ensure your master dispatcher and chain executor IDs are configured as outlined in the Quickstart guide:
-
-```xml
-<key>BGTaskSchedulerPermittedIdentifiers</key>
-<array>
-    <string>kmp_master_dispatcher_task</string>
-    <string>kmp_chain_executor_task</string>
-</array>
-```
-
-### 2. Update Worker Factory (iOS Sample App)
-
-If you're using a custom `IosWorkerFactory`, integrate `BuiltinWorkerRegistry`:
+The built-in workers are plain portable `Worker` implementations, so the JVM backend
+uses them without any platform-specific wiring. Register them in your worker factory:
 
 ```kotlin
 import dev.brewkits.kmpworkmanager.workers.BuiltinWorkerRegistry
 
-class IosWorkerFactory {
-    fun createWorker(workerClassName: String): IosWorker? {
-        return when (workerClassName) {
-            // Your custom workers
-            "MyCustomWorker" -> MyCustomWorker()
-
-            else -> {
-                // Try builtin workers
-                val builtinWorker = BuiltinWorkerRegistry.createWorker(workerClassName)
-                if (builtinWorker != null) {
-                    WorkerAdapter(builtinWorker)
-                } else {
-                    null
-                }
-            }
-        }
-    }
-}
-
-// Adapter to wrap library Worker as IosWorker
-private class WorkerAdapter(private val worker: Worker) : IosWorker {
-    override suspend fun doWork(
-        input: String?,
-        env: dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
-    ): dev.brewkits.kmpworkmanager.background.domain.WorkerResult {
-        return worker.doWork(input, env)
+class MyWorkerFactory : WorkerFactory {
+    override fun createWorker(workerClassName: String): Worker? = when (workerClassName) {
+        "MyCustomWorker" -> MyCustomWorker()
+        else -> BuiltinWorkerRegistry.createWorker(workerClassName)
     }
 }
 ```
 
-### 3. (No Info.plist or scheduler changes required)
-
-Built-in workers are scheduled with the same `scheduler.enqueue(...)` API as your
-own workers. Whatever task ID you pass — including IDs you generate at runtime
-such as `"upload-photo-${userId}"` — is routed through the master dispatcher
-declared in section 1. **You do not need to maintain a per-worker allow-list.**
+Built-in workers are scheduled with the same `scheduler.enqueue(...)` API as your own
+workers.
 
 ---
 
@@ -323,7 +282,7 @@ scheduler.enqueue(
     inputJson = inputJson,
     constraints = Constraints(
         requiresCharging = true,
-        // DEVICE_IDLE has no iOS equivalent (Android-only) — see docs/constraints-triggers.md
+        // DEVICE_IDLE is an Android-only constraint — see docs/constraints-triggers.md
         systemConstraints = setOf(SystemConstraint.DEVICE_IDLE)
     )
 )
@@ -340,8 +299,11 @@ scheduler.enqueue(
 - Compression statistics logging
 
 **Platform Implementations**:
-- **Android**: java.util.zip.ZipOutputStream
-- **iOS**: Foundation APIs (basic), recommend ZIPFoundation for production
+- **Android**: `java.util.zip.ZipOutputStream`
+- **JVM**: `java.util.zip.ZipOutputStream`
+
+> The compression worker lives in the Android facade, so it is not available to the
+> JVM backend.
 
 ---
 
@@ -495,8 +457,8 @@ For full integration tests (HTTP, file I/O), use platform-specific test suites:
 # Android integration tests
 ./gradlew :kmpworker:connectedAndroidTest
 
-# iOS integration tests
-./gradlew :kmpworker:iosTest
+# JVM integration tests
+./gradlew :kmpworker-http:jvmTest
 ```
 
 ---
@@ -514,7 +476,7 @@ For heavy operations, require charging:
 ```kotlin
 constraints = Constraints(
     requiresCharging = true,
-    systemConstraints = setOf(SystemConstraint.DEVICE_IDLE) // Android only — no iOS equivalent
+    systemConstraints = setOf(SystemConstraint.DEVICE_IDLE) // Android only
 )
 ```
 
@@ -556,7 +518,7 @@ These are **demo/reference implementations** with some limitations:
 ### HttpDownloadWorker
 - No resume support
 - No parallel chunk downloads
-- No background download delegation (iOS URLSession background)
+- No background download delegation (the OS does not take over the transfer)
 
 ### HttpUploadWorker
 - Loads entire file into memory (not streaming)
@@ -564,7 +526,7 @@ These are **demo/reference implementations** with some limitations:
 - No resume support
 
 ### FileCompressionWorker
-- iOS implementation is basic (recommends ZIPFoundation for production)
+- Lives in the Android facade, so it is not available to the JVM backend
 - No encryption support
 - No password protection
 - No multi-volume archives
@@ -632,9 +594,9 @@ commonMain.dependencies {
 }
 ```
 
-`kmpworkmanager-http` pulls in Ktor 3.1.x (OkHttp engine on Android, Darwin on iOS),
-Okio, and kotlinx-serialization transitively. `FileCompressionWorker` lives in the core
-artifact and needs no extra dependency.
+`kmpworkmanager-http` pulls in Ktor 3.1.x (the OkHttp engine on both Android and the
+JVM), Okio, and kotlinx-serialization transitively. `FileCompressionWorker` lives in the
+Android facade and needs no extra dependency.
 
 Register the HTTP workers with `HttpWorkerRegistry` (see "Quick Start" above).
 
@@ -665,12 +627,6 @@ Error: File does not exist: /storage/file.jpg
 Error: Request timed out
 ```
 **Solution**: Increase `timeoutMs` in config. Check network speed.
-
-### Compression failed (iOS)
-```
-Warning: iOS ZIP compression requires ZIPFoundation library
-```
-**Solution**: Current iOS implementation is basic. For production, integrate ZIPFoundation library.
 
 ---
 

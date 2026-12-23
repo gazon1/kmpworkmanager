@@ -8,7 +8,7 @@ Common issues and solutions for KMP WorkManager.
 
 - [Installation Issues](#installation-issues)
 - [Android Issues](#android-issues)
-- [iOS Issues](#ios-issues)
+- [JVM Desktop Issues](#jvm-desktop-issues)
 - [Task Execution Issues](#task-execution-issues)
 - [Performance Issues](#performance-issues)
 - [Security Issues](#security-issues)
@@ -117,9 +117,10 @@ if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
 }
 ```
 
-**On iOS**, a missing permission is not the cause — iOS has no exact-alarm primitive at all.
-`TaskTrigger.Exact` shows a local notification by default and does not run worker code unless
-the user taps it. See `docs/IOS_BGTASK_LIMITS.md` §5 and `docs/iOS-EXACT-ALARM-GUIDE.md`.
+**On the JVM backend**, there is no OS alarm primitive at all. `TaskTrigger.Exact` is
+honoured only as far as the in-process timer allows: the JVM backend fires the task on the
+calling JVM's own clock, and nothing survives the process. Do not treat it as a durable
+exact-time guarantee — see [JVM Desktop Issues](#jvm-desktop-issues).
 
 ### Heavy Tasks Failing
 
@@ -149,82 +150,76 @@ scheduler.enqueue(
 
 ---
 
-## iOS Issues
+## JVM Desktop Issues
+
+The JVM backend is an **in-process** backend: it schedules work on the JVM that hosts it.
+There is no operating-system scheduler, no wake-up after the process exits, and no durable
+queue. These are the most common surprises.
 
 ### Tasks Never Execute
 
-**Problem:** Background tasks scheduled but iOS never runs them
+**Problem:** A task is accepted by the scheduler but the worker never runs.
 
 **Common Causes:**
-1. **App Force-Quit:** iOS cancels all BGTasks when app is force-quit
-2. **Low Power Mode:** Severely delays or prevents background execution
-3. **Task Not Registered:** Missing `kmp_master_dispatcher_task` or `kmp_chain_executor_task` in `BGTaskSchedulerPermittedIdentifiers` in Info.plist
-4. **Insufficient Time:** Task requires more time than iOS allows (30s refresh, 60s processing)
+1. **Process exited.** Everything scheduled in-process dies with the JVM. A desktop app that
+   is closed never runs its pending tasks.
+2. **Thread pool exhausted.** The backend runs workers on a bounded dispatcher; a long
+   blocking worker can starve the pool.
+3. **Constraints not met.** The JVM backend supports only a subset of constraints — see the
+   capability table in [platform-setup.md](./platform-setup.md).
+4. **Task rejected.** Unsupported operations come back as `ScheduleResult.REJECTED_OS_POLICY`
+   rather than as a silent success.
 
 **Solutions:**
 
-1. **Verify Info.plist Registration:**
-   ```xml
-   <key>BGTaskSchedulerPermittedIdentifiers</key>
-   <array>
-       <string>kmp_master_dispatcher_task</string>
-       <string>kmp_chain_executor_task</string>
-   </array>
-   ```
-
-2. **Test in Simulator:**
-   ```bash
-   # Simulate task launch in Xcode debugger
-   e -l objc -- (void)[[BGTaskScheduler sharedScheduler] \
-     _simulateLaunchForTaskWithIdentifier:@"your-task-id"]
-   ```
-
-3. **Check System Conditions:**
-   - Device is plugged in (helps)
-   - Not in Low Power Mode
-   - App not force-quit
-   - Good cellular/Wi-Fi connection
-
-4. **Use Longer Timeout:**
+1. **Check the schedule result.** Treat a non-`ACCEPTED` result as a hard failure:
    ```kotlin
-   // Use BGProcessingTask instead of BGAppRefreshTask
-   val taskType = BGTaskType.PROCESSING // 5-10 min instead of 30s
+   val result = scheduler.enqueue(
+       id = "sync",
+       trigger = TaskTrigger.OneTime(),
+       workerClassName = "SyncWorker"
+   )
+   if (result != ScheduleResult.ACCEPTED) {
+       Logger.e("sync", "not scheduled: $result")
+   }
    ```
 
-### Chains Fail After 30 Seconds
+2. **Keep the host JVM alive** for as long as you expect deferred work to run. Desktop apps
+   that quit on window close will never deliver it.
 
-**Problem:** Long task chains aborted mid-execution
+3. **Do not rely on OS-managed background transfer.** The JVM backend cannot claim
+   process-death survival; run long transfers in a foreground thread you control.
 
-**Solution:** Chains are batched. Use continuation callback (v2.3.1+):
+### Exact Timing Is Only Best-Effort
+
+**Problem:** `TaskTrigger.Exact` runs later than requested.
+
+**Solution:** the JVM backend has no OS alarm service, so exact timing degrades to a plain
+in-process timer. Under load, or when the JVM is busy, the delay grows. Treat the exact
+trigger as "as soon as possible" on the JVM and reserve real exact alarms for Android.
+
+### Chains Fail After the Host JVM Dies
+
+**Problem:** A chain stops mid-execution.
+
+**Solution:** chains are executed step by step in the same process. If the JVM exits between
+two steps, the remaining steps are lost — there is no chain recovery or atomicity guarantee on
+the JVM backend. Restart the chain from your own durable storage if you need that guarantee.
+
+### Desktop Build Fails to Resolve Dependencies
+
+**Problem:** the JVM variant of an artifact cannot be found.
+
+**Solution:** every published module ships an explicit `-jvm` variant. If your build only
+declares `dev.brewkits:kmpworkmanager-core`, the Gradle metadata should still select the
+JVM variant automatically; if it does not, declare the JVM artifact explicitly:
+
 ```kotlin
-val executor = ChainExecutor(
-    workerFactory = factory,
-    taskType = BGTaskType.PROCESSING, // Longer timeout
-    onContinuationNeeded = {
-        // Schedule next BGTask to continue chain
-        val request = BGProcessingTaskRequest(identifier: "chain-continuation")
-        BGTaskScheduler.shared.submit(request)
-    }
-)
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-core:4.0.0")
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+}
 ```
-
-### iOS Simulator Not Working
-
-**Problem:** Tasks don't run in iOS Simulator
-
-**Note:** BGTaskScheduler behavior differs in simulator:
-- Tasks must be manually simulated
-- Timing is not realistic
-- Use device for realistic testing
-
-**Simulator Testing:**
-```bash
-# In Xcode LLDB console during debug:
-e -l objc -- (void)[[BGTaskScheduler sharedScheduler] \
-  _simulateLaunchForTaskWithIdentifier:@"task-id"]
-```
-
----
 
 ## Task Execution Issues
 
@@ -246,10 +241,10 @@ class MyWorkerFactory : AndroidWorkerFactory {
 }
 ```
 
-**iOS Solution:**
+**JVM Solution:**
 ```kotlin
-class MyWorkerFactory : IosWorkerFactory {
-    override fun createWorker(workerClassName: String): IosWorker? {
+class MyWorkerFactory : WorkerFactory {
+    override fun createWorker(workerClassName: String): Worker? {
         return when (workerClassName) {
             "MyWorker" -> MyWorker() // Add this line
             else -> null
@@ -267,9 +262,14 @@ class MyWorkerFactory : IosWorkerFactory {
 // Enable debug logging
 Logger.setMinLevel(Logger.Level.DEBUG_LEVEL)
 
-// Check chain progress (iOS)
-val progress = fileStorage.loadChainProgress(chainId)
-Logger.d("Chain", "progress: ${progress?.currentStep}/${progress?.totalSteps}")
+// Check chain progress (JVM backend)
+when (val result = runtime.operations.queryTasks(BackendTaskQuery())) {
+    is BackendResult.Success ->
+        result.value.forEach { Logger.d("Chain", "${it.id} is ${it.state}") }
+    is BackendResult.Unsupported -> Logger.w("Chain", "querying is not supported")
+    is BackendResult.Rejected -> Logger.e("Chain", "query rejected: ${result.reason}")
+    is BackendResult.Failure -> Logger.e("Chain", "query failed", result.cause)
+}
 ```
 
 **Common Causes:**
@@ -337,12 +337,14 @@ adb shell dumpsys activity service WorkManagerService
 adb logcat | grep "KmpWorker"
 ```
 
-**iOS Debugging:**
+**JVM Debugging:**
 ```kotlin
-// Check execution metrics
-val metrics = executor.getExecutionMetrics()
-Logger.i("Duration: ${metrics.duration}ms")
-Logger.i("Time usage: ${metrics.timeUsagePercentage}%")
+// Inspect the recent execution history
+when (val result = runtime.operations.getExecutionHistory(limit = 20)) {
+    is BackendResult.Success ->
+        result.value.forEach { Logger.i("History", "${it.taskId} -> ${it.result}") }
+    else -> Logger.w("History", "not available: $result")
+}
 ```
 
 **Common Causes:**
@@ -363,10 +365,11 @@ Logger.i("Time usage: ${metrics.timeUsagePercentage}%")
 
 **Check:**
 ```kotlin
-// iOS queue size
-val queueSize = fileStorage.getQueueSize()
+// JVM queue size
+val queueSize = (runtime.operations.queryTasks(BackendTaskQuery()) as? BackendResult.Success)
+    ?.value?.size ?: 0
 if (queueSize > 1000) {
-    Logger.w("Large queue: $queueSize chains")
+    Logger.w("Large queue: $queueSize tasks")
 }
 ```
 
@@ -452,8 +455,8 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.work.runtime.ktx)
         }
-        iosMain.dependencies {
-            // iOS platform dependencies
+        jvmMain.dependencies {
+            // JVM platform dependencies
         }
     }
 }
@@ -494,7 +497,7 @@ Before asking for help, try:
 - [ ] Check platform logs (Logcat/Console)
 - [ ] Verify dependencies are up to date
 - [ ] Test on physical device (not just simulator)
-- [ ] Check permissions in manifest/Info.plist
+- [ ] Check permissions in the Android manifest
 - [ ] Review worker factory registration
 - [ ] Verify constraints are met
 - [ ] Clear app data and test fresh install
@@ -502,5 +505,5 @@ Before asking for help, try:
 
 ---
 
-**Last Updated:** February 16, 2026
-**Version:** 2.3.1
+**Last Updated:** December 23, 2026
+**Version:** 4.0.0

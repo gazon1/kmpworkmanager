@@ -21,6 +21,11 @@ standalone coverage is 74.5% and HTTP coverage is 77.5%.
 
 CI uploads both reports alongside the HTTP report.
 
+The JVM backend module `:kmpworker-jvm` (added for [#8](https://github.com/gazon1/kmpworkmanager/issues/8))
+ships 44 JVM tests - the ported Sing scheduler suite plus the SPI conformance tests - and is
+measured by its own Kover report. It has no coverage floor yet; the other modules' floors stay
+where they are until the backend's own baseline is taken.
+
 ## Historical summary before the Core extraction
 
 | Area | Tests | Line coverage | How it is measured |
@@ -28,7 +33,6 @@ CI uploads both reports alongside the HTTP report.
 | `kmpworker` — JVM/Android side | 253 | 74.3% measured, **≥ 70%** (CI-enforced floor) | Kover |
 | `kmpworker-http` | 105 | 77.5% measured, **≥ 74%** (CI-enforced floor) | Kover |
 | `kmpworker` — `commonMain` | 485 | included in the Kover figures above | Kover, via the JVM/Android target |
-| `kmpworker` — `iosMain` | 625 | **not measured** | — |
 | `kmpworker-ksp` | 29 | not measured | — |
 | `kmpworker-testing` | 8 | not measured | — |
 
@@ -49,51 +53,16 @@ CI publishes the same HTML as a downloadable artifact on every push to `main`
 
 ---
 
-## The iOS gap
+## The retired iOS half
 
-**Kover cannot instrument Kotlin/Native.** It works by instrumenting JVM bytecode, and
-`iosMain` never becomes JVM bytecode. So the largest and most intricate part of this library
-— roughly 12,200 lines implementing the queue, chain executor, file storage and BGTask
-integration that exist *because* iOS has no WorkManager — has **no line-coverage number at
-all**.
+The iOS source set was removed in 4.0.0. Until then it was the part of the library
+Kover could not measure: Kover instruments JVM bytecode, and `iosMain` never became
+JVM bytecode, so the queue, chain executor, file storage and BGTask integration carried
+**no line-coverage number at all** - only a test count.
 
-What can be said about it factually:
-
-- It carries **625 tests**, more than any other single source set in the project.
-- Those tests include the failure modes that matter most for a background-task library:
-  `QA_PersistenceResilienceTest` (a 100-step chain killed at step 50 resumes at exactly step
-  50), `AppendOnlyQueueCrcCorruptionTest`, `QueueCorruptionTest`,
-  `QA_IosChainReplaceConcurrencyTest`, `IosRaceConditionTest`, `GracefulShutdownTest`.
-- Two stress tests (`IosStorageStressTest`, `IosDynamicTaskDispatcherTest`) are excluded from
-  the default run because they are flaky on constrained CI runners.
-
-What **cannot** be said: any percentage. A test count is not coverage — it says nothing about
-which branches are reached.
-
-### Why not just turn on Kotlin/Native coverage?
-
-Because the flag no longer exists. This was measured in v3.5.0 rather than assumed.
-
-The advice found in older articles is to pass `-Xbinary-test-coverage` (or, earlier still,
-`-Xcoverage` + `-Xlibrary-to-cover`) to the Kotlin/Native compiler, which emits LLVM profiling
-data that `llvm-profdata` + `llvm-cov` turn into a report. Passing either flag to the compilers
-installed for this project produces:
-
-```
-warning: flag is not supported by this version of the compiler: -Xbinary-test-coverage
-warning: flag is not supported by this version of the compiler: -Xcoverage
-```
-
-Reproduced against `kotlinc-native` **2.1.21** (the version this project builds with) and
-against **2.4.0** and **2.4.10**; neither flag appears in `kotlinc-native -X` for any of the
-three. So this is not a "not enabled yet" situation and upgrading Kotlin does not fix it:
-there is currently no supported compiler-level coverage instrumentation for Kotlin/Native,
-and an iOS line-coverage percentage for this library cannot be produced by that route.
-
-If a coverage number for `iosMain` is ever required, the remaining options are to re-run the
-same logic through a JVM target purely for measurement (which measures a different binary), or
-to wait for the toolchain. Neither is planned. Until then this document reports iOS strength
-as test counts and named failure modes, and says so explicitly instead of inventing a percentage.
+With iOS removed, every published source set is JVM- or Android-based, and Kover measures
+all of them. The historical table above keeps the old numbers for the record; the current
+figures are in the reports themselves.
 
 ---
 

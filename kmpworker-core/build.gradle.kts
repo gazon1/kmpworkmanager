@@ -19,11 +19,30 @@ kotlin {
     jvmToolchain(17)
     withSourcesJar()
 
+    targets.all {
+        compilations.all {
+            compileTaskProvider.configure {
+                compilerOptions {
+                    freeCompilerArgs.add("-Xexpect-actual-classes")
+                }
+            }
+        }
+    }
+
     sourceSets {
         commonMain.dependencies {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.json)
+            // The calendar recurrence contract is part of Core's public API: a rule names a
+            // weekday and a wall-clock time, and the calculation speaks LocalDateTime and
+            // TimeZone. The dependency is `api` because those types appear in the signatures
+            // a consumer sees - kotlinx-datetime is platform-neutral, like Core itself.
+            api(libs.kotlinx.datetime)
             implementation(libs.kotlinx.atomicfu)
+            // Okio for cross-platform file I/O. `api` because `platformFileSystem` is part of
+            // Core's public API and exposes `okio.FileSystem` in its signature. Okio is
+            // platform-neutral (JVM/Android/Native), so Core stays portable.
+            api(libs.okio)
             // Kermit: internal multiplatform logging engine (issue #14). `implementation` keeps
             // Kermit types out of the published public API; the dev.brewkits Logger facade wraps
             // it. Kermit is platform-neutral and dependency-free, so Core stays portable: the

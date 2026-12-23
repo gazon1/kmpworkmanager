@@ -1,11 +1,11 @@
 # Platform Setup Guide
 
-Comprehensive guide for configuring KMP WorkManager on Android and iOS.
+Comprehensive guide for configuring KMP WorkManager on Android and JVM Desktop.
 
 ## Table of Contents
 
 - [Android Setup](#android-setup)
-- [iOS Setup](#ios-setup)
+- [JVM Desktop Setup](#jvm-desktop-setup)
 - [Testing Background Tasks](#testing-background-tasks)
 - [Troubleshooting](#troubleshooting)
 
@@ -264,336 +264,83 @@ scheduler.enqueue(
 
 ---
 
-## iOS Setup
+## JVM Desktop Setup
 
-> [!WARNING]
-> **Critical iOS Limitations - Read Before Implementing**
+> [!NOTE]
+> **The JVM backend is in-process.**
 >
-> iOS background tasks are **fundamentally different** from Android:
->
-> 1. **Opportunistic Execution**: The system decides when to run tasks. Tasks may be delayed hours or never run.
-> 2. **Strict Time Limits**: BGAppRefreshTask has ~30 seconds max, BGProcessingTask has ~60 seconds.
-> 3. **Force-Quit Termination**: All background tasks are **immediately killed** when user force-quits the app.
-> 4. **Limited Constraints**: iOS only supports network constraints. Charging, battery, and storage constraints are not available.
->
-> **Do NOT use iOS background tasks for**:
-> - Time-critical operations
-> - Long-running processes (> 30s)
-> - Operations that must complete reliably
->
-> See **[iOS Best Practices](ios-best-practices.md)** for detailed guidance and **[iOS Migration Guide](ios-migration.md)** for converting Android patterns to iOS.
+> The JVM backend schedules work on the JVM's own executor. It does **not** use an OS
+> scheduler, does not survive process death and does not provide OS-managed background
+> transfer. Use the Android backend when the work must survive a restart.
 
-### 1. Info.plist Configuration
+### 1. Dependencies
 
-Since v2.4.1, KMP WorkManager routes every task ID you pass to
-`scheduler.enqueue(...)` through one of two internal dispatcher tasks. You only
-need to declare those two IDs in `BGTaskSchedulerPermittedIdentifiers` — no
-per-task entries:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <!-- Background Task Identifiers -->
-    <key>BGTaskSchedulerPermittedIdentifiers</key>
-    <array>
-        <string>kmp_master_dispatcher_task</string>
-        <string>kmp_chain_executor_task</string>
-    </array>
-
-    <!-- Background Modes -->
-    <key>UIBackgroundModes</key>
-    <array>
-        <string>processing</string>
-        <string>fetch</string>
-        <string>remote-notification</string>
-    </array>
-
-    <!-- Disable Scene-based lifecycle (if using traditional AppDelegate) -->
-    <key>UIApplicationSceneManifest</key>
-    <dict>
-        <key>UIApplicationSupportsMultipleScenes</key>
-        <false/>
-    </dict>
-</dict>
-</plist>
-```
-
-> **Optional — per-task identifiers.** If you'd like a specific task ID to be
-> scheduled directly by iOS (instead of being queued through the master
-> dispatcher), you may add that ID to the array above **and** register its own
-> handler with `handleSingleTask` (see §4 below). Most apps do not need this —
-> the master dispatcher is sufficient for arbitrary dynamic task IDs.
-
----
-
-### 2. Xcode Project Settings
-
-Open your Xcode project and verify:
-
-1. **Signing & Capabilities**:
-   - Add "Background Modes" capability
-   - Enable "Background fetch" and "Background processing"
-
-2. **Build Settings**:
-   - Set `INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO` (if using AppDelegate)
-   - Ensure deployment target is iOS 13.0 or higher
-
-3. **General**:
-   - Verify bundle identifier matches your configuration
-
----
-
-### 3. Create Worker Factory (Required)
-
-Before initializing, you must create a worker factory:
+Add to your `build.gradle.kts`:
 
 ```kotlin
-// iosMain/background/MyWorkerFactory.kt
-class MyWorkerFactory : IosWorkerFactory {
-    override fun createWorker(workerClassName: String): IosWorker? {
-        return when (workerClassName) {
-            "SyncWorker" -> SyncWorker()
-            "UploadWorker" -> UploadWorker()
-            "HeavyProcessingWorker" -> HeavyProcessingWorker()
-            else -> {
-                Logger.e(LogTags.FACTORY, "Unknown worker: $workerClassName")
-                null
-            }
-        }
-    }
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")  // JVM backend (includes Core)
+    // Optional - only if you use the built-in HTTP workers.
+    implementation("dev.brewkits:kmpworkmanager-http:4.0.0")
 }
 ```
 
-Register factory in your iOS module:
+### 2. Create the runtime
+
+The backend owns its own lifecycle. Create one runtime per application and keep it
+alive for as long as the application runs:
 
 ```kotlin
-// iosMain/di/IOSModule.kt
-val iosModule = module {
-    // The library is DI-agnostic — initialize it, then expose what you need.
-    KmpWorkManager.initialize(workerFactory = MyWorkerFactory())
+import dev.brewkits.kmpworkmanager.backend.BackendRuntime
+import dev.brewkits.kmpworkmanager.jvm.JvmBackend
 
-    single<BackgroundTaskScheduler> { KmpWorkManager.getInstance().backgroundTaskScheduler }
-
-    // Your other iOS-specific dependencies...
-}
+val runtime = BackendRuntime.create(JvmBackend(), MyWorkerFactory())
+val scheduler = runtime.scheduler
 ```
 
----
+### 3. Worker implementation
 
-### 4. AppDelegate Setup
-
-Create or update `iOSApp.swift`:
-
-```swift
-import SwiftUI
-import BackgroundTasks
-import composeApp  // Your shared framework name
-
-@main
-struct iOSApp: App {
-
-    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
-    }
-}
-
-class AppDelegate: NSObject, UIApplicationDelegate {
-
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
-    ) -> Bool {
-
-        // No DI framework required since v3.3.0. `SetupKt` is your own Kotlin file
-        // exposing top-level functions to Swift — see the `composeApp` demo.
-        SetupKt.initKmpWorkManager()
-
-        // Register background tasks
-        registerBackgroundTasks()
-
-        // Request notification permissions
-        requestNotificationPermissions()
-
-        return true
-    }
-
-    private func registerBackgroundTasks() {
-        let scheduler = SetupKt.kmpscheduler()
-        let chainExecutor = SetupKt.kmpchainExecutor()
-        let dispatcher = SetupKt.kmpdynamicTaskDispatcher()
-
-        // 1. Master dispatcher — wakes up every dynamic task ID that is NOT
-        //    declared as its own BGTask identifier in Info.plist. Required.
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "kmp_master_dispatcher_task",
-            using: nil
-        ) { task in
-            IosBackgroundTaskHandler.shared.handleMasterDispatcherTask(
-                task: task,
-                dispatcher: dispatcher,
-                scheduler: scheduler
-            )
-        }
-
-        // 2. Chain executor — batches task-chain execution. Required.
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "kmp_chain_executor_task",
-            using: nil
-        ) { task in
-            IosBackgroundTaskHandler.shared.handleChainExecutorTask(
-                task: task,
-                chainExecutor: chainExecutor
-            )
-        }
-
-        // 3. (Optional) Per-task identifiers. Only needed if you've also added
-        //    these specific IDs to `BGTaskSchedulerPermittedIdentifiers` to let
-        //    iOS schedule them directly instead of via the master dispatcher.
-        //    Skip this whole block unless you have a specific reason for it.
-        //
-        // let executor = SetupKt.kmpsingleTaskExecutor()
-        // BGTaskScheduler.shared.register(
-        //     forTaskWithIdentifier: "periodic-sync-task",
-        //     using: nil
-        // ) { task in
-        //     IosBackgroundTaskHandler.shared.handleSingleTask(
-        //         task: task,
-        //         scheduler: scheduler,
-        //         executor: executor
-        //     )
-        // }
-    }
-
-    private func requestNotificationPermissions() {
-        UNUserNotificationCenter.current().requestAuthorization(
-            options: [.alert, .sound, .badge]
-        ) { granted, error in
-            if granted {
-                print("Notification permission granted")
-            } else if let error = error {
-                print("Notification permission error: \(error)")
-            }
-        }
-    }
-
-    func applicationDidEnterBackground(_ application: UIApplication) {
-        // Background tasks can now execute
-        print("App entered background")
-    }
-}
-```
-
----
-
-### 5. Worker Implementation
-
-Create worker classes in `iosMain/background/workers/`:
+Implement the portable `Worker` interface - the same interface the Android facade uses,
+so a worker can be shared between the two targets:
 
 ```kotlin
-// SyncWorker.kt
-class SyncWorker : IosWorker {
-    override suspend fun doWork(
-        input: String?,
-        env: WorkerEnvironment
-    ): WorkerResult {
-        return try {
-            // IMPORTANT: Must complete within 25 seconds for BGAppRefreshTask
-            // or within a few minutes for BGProcessingTask
-            Logger.i(LogTags.WORKER, "iOS SyncWorker started")
+import dev.brewkits.kmpworkmanager.annotations.Worker
+import dev.brewkits.kmpworkmanager.background.domain.Worker
+import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 
-            delay(2000) // Simulate work
-
-            WorkerResult.Success("✅ iOS sync complete")
-        } catch (e: Exception) {
-            Logger.e(LogTags.WORKER, "iOS sync failed", e)
-            WorkerResult.Failure(e.message ?: "Unknown error")
-        }
+@Worker(name = "SyncWorker")
+class SyncWorker : Worker {
+    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
+        if (env.isCancelled()) return WorkerResult.Failure("Cancelled")
+        return WorkerResult.Success("Synced")
     }
 }
 ```
 
-**Important:** Workers must be registered in your `MyWorkerFactory` (see Step 3 above).
-
----
-
-### 6. iOS-Specific Features
-
-#### BGAppRefreshTask vs BGProcessingTask
+With `kmpworker-ksp` applied, the portable factory is generated for you:
 
 ```kotlin
-// Light task (BGAppRefreshTask - 25 seconds max)
-scheduler.enqueue(
-    id = "quick-sync",
-    trigger = TaskTrigger.Periodic(15_MINUTES),
-    workerClassName = "SyncWorker",
-    constraints = Constraints(
-        isHeavyTask = false // Uses BGAppRefreshTask
-    )
-)
-
-// Heavy task (BGProcessingTask - several minutes)
-scheduler.enqueue(
-    id = "ml-training",
-    trigger = TaskTrigger.OneTime(),
-    workerClassName = "MLTrainingWorker",
-    constraints = Constraints(
-        isHeavyTask = true // Uses BGProcessingTask
-    )
-)
+val runtime = BackendRuntime.create(JvmBackend(), WorkerFactoryGenerated())
 ```
 
-#### Quality of Service (QoS)
+### 4. Shutdown
 
-`Constraints.qos` accepts an iOS priority hint, but is currently a **no-op on both
-platforms** — nothing reads it to influence scheduling yet (see
-`docs/constraints-triggers.md`). Use `TaskRequest.priority`/`isHeavyTask` for real effect:
+Close the runtime when the application terminates, so pending work is released cleanly:
 
 ```kotlin
-scheduler.enqueue(
-    id = "high-priority-sync",
-    trigger = TaskTrigger.Periodic(15_MINUTES),
-    workerClassName = "SyncWorker",
-    constraints = Constraints(
-        qos = Qos.UserInitiated // Accepted, but currently has no effect
-    )
-)
+runtime.close()
 ```
 
-#### Silent Push Notifications
+### 5. JVM-specific notes
 
-For remote-triggered tasks, configure APNS:
+* The backend runs on the JVM's own threads - there is no background daemon and no
+  process-death recovery.
+* File downloads and uploads use the JVM file system; the partial-file policy of the
+  HTTP workers is unchanged.
+* There is no push channel and no telemetry hook on the JVM backend.
 
-1. Enable "Remote notifications" in Background Modes
-2. Send silent push with `content-available: 1`
-3. Handle in `didReceiveRemoteNotification`:
-
-```swift
-func application(
-    _ application: UIApplication,
-    didReceiveRemoteNotification userInfo: [AnyHashable : Any],
-    fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
-) {
-    let scheduler = SetupKt.kmpScheduler()
-
-    // Trigger background task
-    Task {
-        await scheduler.enqueue(
-            id: "push-triggered-sync",
-            trigger: TaskTriggerOneTime(initialDelayMs: 0),
-            workerClassName: "SyncWorker",
-            input: nil,
-            constraints: Constraints()
-        )
-        completionHandler(.newData)
-    }
-}
-```
+Full details: [`docs/jvm-backend.md`](jvm-backend.md).
 
 ---
 
@@ -642,47 +389,33 @@ adb shell dumpsys alarm | grep -A 20 "Next alarm clock"
 
 ---
 
-### iOS Testing
+### JVM Desktop Testing
 
-#### 1. Simulator Testing with LLDB
+#### 1. Run the work directly
 
-In Xcode, run the app and pause at a breakpoint, then in LLDB console:
+The fastest loop is a plain unit test - the backend runs in the same JVM as the test:
 
-```lldb
-# Force execute a task via the Master Dispatcher
-e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"kmp_master_dispatcher_task"]
-
-# Force execute the Chain Executor
-e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"kmp_chain_executor_task"]
+```kotlin
+val runtime = BackendRuntime.create(JvmBackend(), SampleWorkerFactory())
+runtime.scheduler.enqueue(
+    id = "sync",
+    trigger = TaskTrigger.OneTime(initialDelayMs = 0),
+    workerClassName = "SyncWorker"
+)
 ```
 
-#### 2. Scheme Arguments
+#### 2. Inspect the state
 
-Add launch arguments in Xcode scheme:
-
-1. Product → Scheme → Edit Scheme
-2. Run → Arguments → Arguments Passed On Launch
-3. Add: `-BGTaskSchedulerSimulateEarlyTermination`
-
-This simulates app termination during background task execution.
-
-#### 3. Monitor Console Logs
-
-```bash
-# View iOS device logs
-xcrun simctl spawn booted log stream --predicate 'subsystem == "com.apple.BGTaskScheduler"' --level debug
-
-# Or use Console.app to filter by BGTaskScheduler
+```kotlin
+runtime.scheduler.observeTaskState("sync").collect { state -> println(state) }
+runtime.scheduler.queryTasks()
 ```
 
-#### 4. Physical Device Testing
+#### 3. Verify with the published consumer
 
-1. **Connect device to Xcode**
-2. **Run app and send to background** (Home button)
-3. **Wait or trigger via LLDB** (connect debugger to running app)
-4. **Check logs in Xcode Console**
-
-**Important**: BGTasks only run on physical devices when app is truly in background and system decides to execute them. Testing requires patience or LLDB simulation.
+```sh
+scripts/test-jvm-backend-consumer.sh
+```
 
 ---
 
@@ -738,10 +471,9 @@ xcrun simctl spawn booted log stream --predicate 'subsystem == "com.apple.BGTask
 
 3. Verify `AlarmReceiver` is registered in `AndroidManifest.xml`
 
-> **On iOS this is not a permission bug to fix.** iOS has no exact-alarm primitive at all —
-> by default `TaskTrigger.Exact` only shows a local notification and does not run your worker
-> code unless the user taps it. Read `docs/IOS_BGTASK_LIMITS.md` §5 before assuming this is
-> something to configure your way out of.
+> **On the JVM backend, exact alarms do not exist.** The JVM backend advertises no
+> `EXACT_TIME` capability - an exact trigger is rejected with an explicit unsupported
+> result. Use `TaskTrigger.OneTime` or `TaskTrigger.Windowed` there.
 
 ---
 
@@ -770,119 +502,30 @@ xcrun simctl spawn booted log stream --predicate 'subsystem == "com.apple.BGTask
 
 ---
 
-### iOS Issues
+### JVM Desktop Issues
 
-#### Background Tasks Not Executing
+#### Tasks Not Running
 
-**Problem**: BGTasks never run on device
-
-**Solutions**:
-
-1. **Verify Info.plist configuration**:
-   - `BGTaskSchedulerPermittedIdentifiers` must contain both
-     `kmp_master_dispatcher_task` and `kmp_chain_executor_task`
-   - IDs are case-sensitive
-
-2. **Check AppDelegate registration**: both dispatcher handlers must be
-   registered **before** the first BGTask request is submitted (i.e. during
-   `application(_:didFinishLaunchingWithOptions:)`). Missing either one is the
-   most common cause of "task never fires" — see the AppDelegate snippet in
-   §4 above.
-
-3. **App must be in background**:
-   - Press Home button to background app
-   - Wait several minutes or hours (iOS decides when to run)
-   - Use LLDB to force execution for testing
-
-4. **Check system logs**:
-   ```bash
-   log stream --predicate 'subsystem == "com.apple.BGTaskScheduler"' --level debug
-   ```
-
----
-
-#### Tasks Timeout After 25 Seconds
-
-**Problem**: BGAppRefreshTask terminates after 25 seconds
+**Problem**: A scheduled task never executes.
 
 **Solutions**:
 
-1. **Use BGProcessingTask for longer work**:
-   ```kotlin
-   constraints = Constraints(isHeavyTask = true)
-   ```
+1. Check that the runtime is still alive - the backend is in-process, so a closed
+   runtime stops executing work.
+2. Check that the worker factory resolves the worker name. The name must match the
+   `workerClassName` passed to `enqueue(...)`.
+3. A busy JVM delays the executor. Long-running work blocks other tasks - use a
+   dedicated thread pool or the Android backend for heavy work.
 
-2. **Optimize worker to complete faster**:
-   ```kotlin
-   class SyncWorker : IosWorker {
-       override suspend fun doWork(input: String?): Boolean {
-           withTimeout(20_000) { // Complete within 20 seconds
-               // Fast sync logic
-           }
-           return true
-       }
-   }
-   ```
+#### Process Restarted, Work Lost
 
-3. **Split work into chains**:
-   ```kotlin
-   scheduler
-       .beginWith(TaskRequest(workerClassName = "QuickSync1"))
-       .then(TaskRequest(workerClassName = "QuickSync2"))
-       .enqueue()
-   ```
+**Problem**: Tasks are gone after the application restarts.
 
----
+**Solution**: This is expected. The JVM backend has no durable queue and no
+process-death recovery. Use the Android backend (WorkManager) or implement a backend
+with its own persistence.
 
-#### Worker Not Found
 
-**Problem**: `IosWorkerFactory` returns null
-
-**Solutions**:
-
-1. **Register worker in factory**:
-   ```kotlin
-   object IosWorkerFactory {
-       fun createWorker(className: String): IosWorker? {
-           return when (className) {
-               "SyncWorker" -> SyncWorker()
-               else -> null
-           }
-       }
-   }
-   ```
-
-2. **Check worker class name spelling** (case-sensitive)
-
-3. **Verify worker implements `IosWorker` interface**
-
----
-
-#### Periodic Tasks Not Re-scheduling
-
-**Problem**: Task runs once but doesn't repeat
-
-**Solution**: The library's `IosBackgroundTaskHandler` automatically re-schedules
-periodic tasks upon successful completion.
-
-- If you use the default dispatcher setup (recommended): periodic dynamic tasks
-  are re-enqueued by `DynamicTaskDispatcher` after each successful run — nothing
-  more to do as long as `handleMasterDispatcherTask` is registered.
-- If you opted into a per-task identifier and registered `handleSingleTask`
-  yourself, the same re-scheduling logic runs inside that handler. Make sure
-  the call signature is correct:
-
-```swift
-IosBackgroundTaskHandler.shared.handleSingleTask(
-    task: task,
-    scheduler: SetupKt.kmpscheduler(),
-    executor: SetupKt.kmpsingleTaskExecutor()
-)
-```
-
----
-
-## Best Practices
 
 ### Android
 
@@ -894,15 +537,12 @@ IosBackgroundTaskHandler.shared.handleSingleTask(
 
 ---
 
-### iOS
+### JVM Desktop
 
-1. **Keep BGAppRefreshTask workers under 20 seconds**
-2. **Use BGProcessingTask (`isHeavyTask = true`) for heavy work**
-3. **Use `IosBackgroundTaskHandler` to automate re-scheduling and metadata resolution**
-4. **Register task handlers BEFORE scheduling tasks**
-5. **Test on physical devices** (simulator behavior differs)
-6. **Use LLDB commands for testing** (don't wait hours for iOS to trigger)
-7. **Metadata is persisted automatically** in `Library/Application Support` (IosFileStorage)
+1. **Treat the JVM backend as in-process.** Anything that must survive a restart needs
+   the Android backend or a custom backend with its own persistence.
+2. **Keep workers short**, or run heavy work on a dedicated executor.
+3. **Close the runtime** on shutdown so pending work is released cleanly.
 
 ---
 

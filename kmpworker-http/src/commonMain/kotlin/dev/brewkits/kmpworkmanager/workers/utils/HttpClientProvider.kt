@@ -84,6 +84,6 @@ object HttpClientProvider {
 
 /**
  * Platform-specific HttpClient creation with optimized engine configuration.
- * Implemented via expect/actual for Android (OkHttp) and iOS (Darwin).
+ * Implemented via expect/actual for Android (OkHttp) and the JVM (OkHttp).
  */
 internal expect fun createPlatformHttpClient(): HttpClient

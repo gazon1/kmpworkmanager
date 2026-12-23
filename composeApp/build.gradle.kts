@@ -12,6 +12,11 @@ plugins {
 kotlin {
     androidTarget()
 
+    // The desktop sample target. It runs the sample UI on a plain JVM and drives the JVM
+    // backend (dev.brewkits:kmpworkmanager-jvm) - never the Android backend, which needs
+    // an Android device.
+    jvm()
+
     jvmToolchain(17)
 
     targets.all {
@@ -23,10 +28,6 @@ kotlin {
             }
         }
     }
-    
-    // Legacy iOS sources are retained pending #27–#29. Supported builds use
-    // Android and the JVM Core dependency, which intentionally has no Native variant.
-
     
     sourceSets {
         androidMain.dependencies {
@@ -40,7 +41,20 @@ kotlin {
             implementation(libs.androidx.work.runtime.ktx)
             // Coroutines support for Guava ListenableFuture
             implementation(libs.kotlinx.coroutines.guava)
+            // The Android facade: WorkManager/AlarmManager backend plus the Android-specific
+            // worker factory. It is deliberately NOT a dependency of commonMain - the desktop
+            // target cannot use it, and pulling it in would drag AndroidX into a JVM build.
+            api(project(":kmpworker"))
         }
+
+        jvmMain.dependencies {
+            // The desktop backend: an in-process JVM implementation of the Core SPI.
+            implementation(project(":kmpworker-jvm"))
+            // Compose Desktop (Skiko, AWT/Swing). `currentOs` keeps the dependency honest:
+            // it resolves to the desktop artifact for the machine that builds it.
+            implementation(compose.desktop.currentOs)
+        }
+
         commonMain.dependencies {
             implementation(compose.runtime)
             implementation(compose.foundation)
@@ -59,7 +73,9 @@ kotlin {
             implementation(libs.kotlinx.datetime)
             // Kotlinx Serialization for JSON processing
             implementation(libs.kotlinx.serialization.json)
-            api(project(":kmpworker"))
+            // The platform-neutral Core: the scheduler SPI, the worker contracts and the
+            // worker configs the shared UI code talks about.
+            api(project(":kmpworker-core"))
             // Ktor-based built-in HTTP workers (split out of core in v3.0.0)
             api(project(":kmpworker-http"))
             // Kermit LogWriter/Logger API for the sample's own logging facade and the LogStore
@@ -83,6 +99,17 @@ kotlin {
                 // test with NoSuchMethodException before it even reaches app code.
                 implementation(libs.androidx.espresso.core)
             }
+        }
+    }
+}
+
+compose.desktop {
+    application {
+        mainClass = "dev.brewkits.kmpworkmanager.sample.MainKt"
+        nativeDistributions {
+            targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
+            packageName = "KMPWorkManagerSample"
+            packageVersion = "1.0.0"
         }
     }
 }

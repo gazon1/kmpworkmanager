@@ -24,14 +24,14 @@ subprojects {
             baseline = file("detekt-baseline.xml")
             // detekt's default task only looks at src/main/kotlin — this repo mixes plain
             // JVM modules (kmpworker-ksp) with Kotlin Multiplatform modules (commonMain/
-            // androidMain/iosMain). Listing every possible source dir here is harmless for
+            // androidMain/jvmMain). Listing every possible source dir here is harmless for
             // modules missing some of them (nonexistent dirs just contribute nothing).
             source.setFrom(
                 "src/main/kotlin",
                 "src/commonMain/kotlin",
                 "src/jvmMain/kotlin",
                 "src/androidMain/kotlin",
-                "src/iosMain/kotlin"
+                "src/jvmCommonMain/kotlin"
             )
         }
     }
@@ -58,6 +58,18 @@ subprojects {
 // Task to clean root build directory
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
+}
+
+// The platform dependency boundary guard (issue #31). It fails when an Apple or Kotlin/Native
+// dependency leaks into the supported Android + JVM artifacts, and it carries its own negative
+// and positive regression fixtures so it cannot silently stop checking anything.
+apply(from = rootProject.file("gradle/verify-platform-boundary.gradle.kts"))
+
+// A single entry point for CI and for local verification: the guard plus its regression test.
+tasks.register("verifySupportedPlatforms") {
+    group = "verification"
+    description = "Verify that the supported artifacts carry no Apple or Kotlin/Native dependency."
+    dependsOn("verifyPlatformBoundary", "verifyPlatformBoundarySelfTest")
 }
 
 // Point git at the committed .githooks/ directory so the commit-msg guard
@@ -119,15 +131,20 @@ subprojects {
 val expectedMavenArtifacts = listOf(
     "kmpworkmanager-core",
     "kmpworkmanager-core-jvm",
+    "kmpworkmanager-jvm",
+    "kmpworkmanager-jvm-jvm",
     "kmpworkmanager",
     "kmpworkmanager-android",
     "kmpworkmanager-http",
     "kmpworkmanager-http-android",
+    "kmpworkmanager-http-jvm",
     "kmpworker-annotations",
     "kmpworker-annotations-android",
+    "kmpworker-annotations-jvm",
     "kmpworker-ksp",
     "kmpworker-testing",
     "kmpworker-testing-android",
+    "kmpworker-testing-jvm",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -145,13 +162,21 @@ val verifyCorePublication by tasks.registering {
                 "org.jetbrains.kotlin" -> name in setOf("kotlin-stdlib", "kotlin-stdlib-common")
                 "org.jetbrains.kotlinx" -> name.removeSuffix("-jvm") in setOf(
                     "kotlinx-coroutines-core", "kotlinx-serialization-json",
-                    "kotlinx-serialization-core", "atomicfu"
+                    "kotlinx-serialization-core", "atomicfu",
+                    // The calendar recurrence contract is part of Core's public API, so the
+                    // platform-neutral date and time library travels with it.
+                    "kotlinx-datetime"
                 )
                 // Kermit is the logging engine behind the dev.brewkits Logger facade. It is a
                 // pure-Kotlin, platform-neutral artifact without transitive dependencies, so it
                 // does not weaken the point of this allowlist: Core must not drag in a platform
                 // SDK. The writer that reaches Logcat lives in the host artifact, not here.
                 "co.touchlab" -> name.removeSuffix("-jvm") in setOf("kermit")
+                // Okio is the cross-platform file I/O library behind Core's public
+                // `platformFileSystem` accessor. It is platform-neutral
+                // (JVM/Android/Native), so it does not weaken the point of this allowlist:
+                // Core must not drag in a platform SDK.
+                "com.squareup.okio" -> name.removeSuffix("-jvm") in setOf("okio")
                 else -> false
             }
         val artifacts = listOf("kmpworkmanager-core", "kmpworkmanager-core-jvm")
@@ -206,6 +231,413 @@ tasks.register("verifyAndroidFacadePublication") {
     dependsOn(":kmpworker:verifyAndroidFacadePublication")
 }
 
+// The JVM backend is a separate artifact on purpose: it must build and run on a plain JVM,
+// without an Android SDK and without Apple tooling, and it must depend on the published Core
+// contract and nothing else. This task checks the second half of that promise against the
+// staged publication instead of against the build script, because the build script is exactly
+// the thing that could drift.
+// ── The JVM backend publication ─────────────────────────────────────────────────
+//
+// Kotlin Multiplatform publishes this module twice:
+//
+//   dev.brewkits:kmpworkmanager-jvm      the root publication (multiplatform metadata)
+//   dev.brewkits:kmpworkmanager-jvm-jvm  the JVM variant a JVM consumer resolves
+//
+// The two artifacts name themselves in different places, and a check that assumes
+// otherwise either fails on a healthy publication or passes on a broken one:
+//
+//   - the root publication names itself in the component block of its Gradle metadata
+//     and sends a JVM consumer to the JVM artifact through available-at;
+//   - the JVM publication metadata is a redirect back to the root module, so its
+//     component block names the ROOT module - the JVM artifact names itself in its
+//     POM and in the staged file names.
+//
+// The verification below therefore derives the expectation per artifact instead of
+// reusing one artifact coordinates for both.
+//
+// The checks live in a function so that the self-test can run the very same code
+// against a deliberately corrupted copy of the staging directory. A check that only
+// ever sees a healthy publication cannot prove that it would reject a broken one.
+private fun verifyJvmBackendArtifacts(staging: File, versionName: String) {
+    data class Publication(
+        val artifact: String,
+        val coreDependency: String,
+        /** The module the component block of the Gradle metadata names. */
+        val componentModule: String,
+        /** The module the component block redirects to, if any. */
+        val redirect: String?
+    )
+
+    val publications = listOf(
+        Publication(
+            artifact = "kmpworkmanager-jvm",
+            coreDependency = "kmpworkmanager-core",
+            componentModule = "kmpworkmanager-jvm",
+            redirect = null
+        ),
+        Publication(
+            artifact = "kmpworkmanager-jvm-jvm",
+            coreDependency = "kmpworkmanager-core-jvm",
+            // Kotlin Multiplatform writes the target publication metadata as a redirect to
+            // the root module, so the component block names the root module here.
+            componentModule = "kmpworkmanager-jvm",
+            redirect = "kmpworkmanager-jvm"
+        )
+    )
+
+    publications.forEach { publication ->
+        val directory = File(staging, publication.artifact + "/" + versionName)
+        check(directory.isDirectory) { "Missing staged publication for " + publication.artifact }
+        val base = publication.artifact + "-" + versionName
+
+        // ── The POM: this is where the artifact names itself ──────────────────────
+        val pom = File(directory, base + ".pom")
+        check(pom.isFile) { "Missing POM for " + publication.artifact }
+        val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+            .newDocumentBuilder().parse(pom)
+        val root = xml.documentElement
+        check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
+            "Wrong groupId in the POM of " + publication.artifact
+        }
+        check(root.getElementsByTagName("artifactId").item(0).textContent == publication.artifact) {
+            "Wrong artifactId in the POM of " + publication.artifact
+        }
+        check(root.getElementsByTagName("version").item(0).textContent == versionName) {
+            "Wrong version in the POM of " + publication.artifact
+        }
+        val deps = root.getElementsByTagName("dependency")
+        val declared = (0 until deps.length).map { index ->
+            val dep = deps.item(index) as org.w3c.dom.Element
+            dep.getElementsByTagName("groupId").item(0).textContent to
+                dep.getElementsByTagName("artifactId").item(0).textContent
+        }
+        // The Kotlin standard library is the language runtime, not a backend dependency.
+        // Anything else - the Android facade, AndroidX, Ktor - would mean this is not the
+        // plain JVM artifact it claims to be.
+        val allowed = setOf(
+            "dev.brewkits" to publication.coreDependency,
+            "org.jetbrains.kotlin" to "kotlin-stdlib"
+        )
+        check(declared.contains("dev.brewkits" to publication.coreDependency)) {
+            publication.artifact + " must depend on " + publication.coreDependency + ", found " + declared
+        }
+        check(declared.all { it in allowed }) {
+            publication.artifact + " must depend on " + publication.coreDependency + " and the Kotlin " +
+                "standard library only - no Android facade, AndroidX or Ktor - found " + declared
+        }
+        check(File(directory, base + "-sources.jar").isFile) {
+            "Missing sources JAR for " + publication.artifact
+        }
+        check(File(directory, base + "-javadoc.jar").isFile) {
+            "Missing javadoc JAR for " + publication.artifact
+        }
+
+        // ── The Gradle module metadata: the variant resolution ────────────────────
+        val metadataFile = File(directory, base + ".module")
+        check(metadataFile.isFile) { "Missing module metadata for " + publication.artifact }
+        val metadata = groovy.json.JsonSlurper().parse(metadataFile) as Map<*, *>
+        val component = metadata["component"] as Map<*, *>
+        check(component["group"] == "dev.brewkits") {
+            "Wrong group in the module metadata of " + publication.artifact
+        }
+        check(component["module"] == publication.componentModule) {
+            "The module metadata of " + publication.artifact + " must name " +
+                publication.componentModule + ", found " + component["module"]
+        }
+        check(component["version"] == versionName) {
+            "Wrong version in the module metadata of " + publication.artifact
+        }
+        val redirect = component["url"]?.toString()
+        if (publication.redirect == null) {
+            check(redirect == null) {
+                "The root publication must not redirect to another module, found " + redirect
+            }
+        } else {
+            check(redirect != null && redirect.endsWith(publication.redirect + "-" + versionName + ".module")) {
+                "The JVM publication must redirect to " + publication.redirect + ", found " + redirect
+            }
+        }
+        val variants = (metadata["variants"] as List<*>).map { it as Map<*, *> }
+        val jvmVariants = variants.filter {
+            (it["attributes"] as Map<*, *>)["org.jetbrains.kotlin.platform.type"] == "jvm"
+        }
+        check(jvmVariants.isNotEmpty()) {
+            "The publication of " + publication.artifact + " has no JVM variant"
+        }
+        jvmVariants.forEach { variant ->
+            // No foreign dependency may sneak in through the metadata either.
+            (variant["dependencies"] as? List<*>)?.forEach { entry ->
+                val dep = entry as Map<*, *>
+                check(
+                    (dep["group"].toString() == "dev.brewkits" &&
+                        dep["module"].toString() == "kmpworkmanager-core") ||
+                        (dep["group"].toString() == "org.jetbrains.kotlin" &&
+                            dep["module"].toString() == "kotlin-stdlib")
+                ) {
+                    "Unexpected dependency " + dep["group"] + ":" + dep["module"] +
+                        " in the module metadata of " + publication.artifact
+                }
+            }
+            // A JVM consumer of the root publication must land on the JVM artifact.
+            val availableAt = variant["available-at"] as? Map<*, *>
+            if (publication.redirect == null) {
+                check(availableAt != null) {
+                    "The JVM variant of " + publication.artifact +
+                        " must point a JVM consumer at the JVM artifact"
+                }
+                check(
+                    availableAt["group"] == "dev.brewkits" &&
+                        availableAt["module"] == "kmpworkmanager-jvm-jvm" &&
+                        availableAt["version"] == versionName
+                ) {
+                    "The JVM variant of " + publication.artifact +
+                        " must point at kmpworkmanager-jvm-jvm, found " + availableAt
+                }
+            } else {
+                check(availableAt == null) {
+                    "The JVM publication must not redirect further, found " + availableAt
+                }
+            }
+            // The files the variant promises must exist.
+            (variant["files"] as? List<*>)?.forEach { entry ->
+                val file = entry as Map<*, *>
+                check(File(directory, file["url"].toString()).isFile) {
+                    "The module metadata of " + publication.artifact +
+                        " promises the missing file " + file["url"]
+                }
+            }
+        }
+    }
+}
+
+val verifyJvmBackendPublicationSelfTest by tasks.registering {
+    group = "verification"
+    description = "Prove that the JVM backend publication check rejects a broken publication."
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    val scratch = layout.buildDirectory.dir("maven-central-staging-selftest")
+
+    doLast {
+        val pristine = staging.get().asFile
+        // The healthy publication must pass.
+        verifyJvmBackendArtifacts(pristine, versionName)
+
+        fun copyDirectory(source: File, target: File) {
+            source.walkTopDown().forEach { file ->
+                val destination = File(target, file.relativeTo(source).path)
+                if (file.isDirectory) {
+                    destination.mkdirs()
+                } else {
+                    destination.parentFile.mkdirs()
+                    file.copyTo(destination, overwrite = true)
+                }
+            }
+        }
+
+        /**
+         * A scenario: a corruption of the staged publication and the message the check
+         * must answer with. The check has to reject the corrupted copy - a check that
+         * accepts it proves nothing.
+         */
+        data class Scenario(
+            val name: String,
+            val corrupt: (File) -> Unit,
+            val expectedMessage: String
+        )
+
+        val scenarios = listOf(
+            Scenario(
+                name = "the JVM artifact publishes under a wrong artifactId",
+                corrupt = { root ->
+                    val pom = File(
+                        root,
+                        "kmpworkmanager-jvm-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-jvm-" + versionName + ".pom"
+                    )
+                    pom.writeText(
+                        pom.readText().replace(
+                            "<artifactId>kmpworkmanager-jvm-jvm</artifactId>",
+                            "<artifactId>kmpworkmanager-jvm-typo</artifactId>"
+                        )
+                    )
+                },
+                expectedMessage = "Wrong artifactId in the POM of kmpworkmanager-jvm-jvm"
+            ),
+            Scenario(
+                name = "the root artifact publishes under a wrong version",
+                corrupt = { root ->
+                    val pom = File(
+                        root,
+                        "kmpworkmanager-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-" + versionName + ".pom"
+                    )
+                    pom.writeText(
+                        pom.readText().replace(
+                            "<version>" + versionName + "</version>",
+                            "<version>0.0.0-TYPO</version>"
+                        )
+                    )
+                },
+                expectedMessage = "Wrong version in the POM of kmpworkmanager-jvm"
+            ),
+            Scenario(
+                name = "the JVM artifact pulls in a foreign dependency",
+                corrupt = { root ->
+                    val pom = File(
+                        root,
+                        "kmpworkmanager-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-" + versionName + ".pom"
+                    )
+                    pom.writeText(
+                        pom.readText().replace(
+                            "</dependencies>",
+                            "    <dependency>\n" +
+                                "      <groupId>androidx.work</groupId>\n" +
+                                "      <artifactId>work-runtime</artifactId>\n" +
+                                "      <version>2.9.0</version>\n" +
+                                "      <scope>compile</scope>\n" +
+                                "    </dependency>\n" +
+                                "  </dependencies>"
+                        )
+                    )
+                },
+                expectedMessage = "no Android facade, AndroidX or Ktor"
+            ),
+            Scenario(
+                name = "the JVM artifact redirects to the wrong module",
+                corrupt = { root ->
+                    val module = File(
+                        root,
+                        "kmpworkmanager-jvm-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-jvm-" + versionName + ".module"
+                    )
+                    module.writeText(
+                        module.readText().replace(
+                            "\"url\": \"../../kmpworkmanager-jvm/" + versionName +
+                                "/kmpworkmanager-jvm-" + versionName + ".module\"",
+                            "\"url\": \"../../kmpworkmanager-core/" + versionName +
+                                "/kmpworkmanager-core-" + versionName + ".module\""
+                        )
+                    )
+                },
+                expectedMessage = "The JVM publication must redirect to kmpworkmanager-jvm"
+            ),
+            Scenario(
+                name = "the root publication sends a JVM consumer to the wrong artifact",
+                corrupt = { root ->
+                    val module = File(
+                        root,
+                        "kmpworkmanager-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-" + versionName + ".module"
+                    )
+                    module.writeText(
+                        module.readText().replace(
+                            "\"module\": \"kmpworkmanager-jvm-jvm\"",
+                            "\"module\": \"kmpworkmanager-jvm-typo\""
+                        )
+                    )
+                },
+                expectedMessage = "must point at kmpworkmanager-jvm-jvm"
+            ),
+            Scenario(
+                name = "the module metadata of the JVM artifact carries the wrong version",
+                corrupt = { root ->
+                    val module = File(
+                        root,
+                        "kmpworkmanager-jvm-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-jvm-" + versionName + ".module"
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    val metadata =
+                        groovy.json.JsonSlurper().parse(module) as MutableMap<String, Any?>
+                    @Suppress("UNCHECKED_CAST")
+                    val component = metadata["component"] as MutableMap<String, Any?>
+                    component["version"] = "0.0.0-TYPO"
+                    module.writeText(groovy.json.JsonOutput.toJson(metadata))
+                },
+                expectedMessage = "Wrong version in the module metadata of kmpworkmanager-jvm-jvm"
+            ),
+            Scenario(
+                name = "the JVM variant of the module metadata pulls in a foreign dependency",
+                corrupt = { root ->
+                    val module = File(
+                        root,
+                        "kmpworkmanager-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-" + versionName + ".module"
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    val metadata =
+                        groovy.json.JsonSlurper().parse(module) as MutableMap<String, Any?>
+                    @Suppress("UNCHECKED_CAST")
+                    val variants = metadata["variants"] as MutableList<Any?>
+                    val jvmVariant = variants.first { variant ->
+                        @Suppress("UNCHECKED_CAST")
+                        val attributes = variant as Map<String, Any?>
+                        @Suppress("UNCHECKED_CAST")
+                        val variantAttributes = attributes["attributes"] as Map<String, Any?>
+                        variantAttributes[
+                            "org.jetbrains.kotlin.platform.type"
+                        ] == "jvm"
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val jvmVariantMap = jvmVariant as MutableMap<String, Any?>
+                    @Suppress("UNCHECKED_CAST")
+                    val dependencies = (jvmVariantMap["dependencies"] as? MutableList<Any?>)
+                        ?: mutableListOf<Any?>().also { jvmVariantMap["dependencies"] = it }
+                    dependencies.add(
+                        mapOf(
+                            "group" to "androidx.work",
+                            "module" to "work-runtime",
+                            "version" to mapOf("requires" to "2.9.0")
+                        )
+                    )
+                    module.writeText(groovy.json.JsonOutput.toJson(metadata))
+                },
+                expectedMessage = "Unexpected dependency androidx.work:work-runtime"
+            )
+        )
+
+        scenarios.forEach { scenario ->
+            val corrupted = File(scratch.get().asFile, scenario.name.replace(" ", "-"))
+            corrupted.deleteRecursively()
+            copyDirectory(pristine, corrupted)
+            scenario.corrupt(corrupted)
+            val failure = try {
+                verifyJvmBackendArtifacts(corrupted, versionName)
+                null
+            } catch (failure: IllegalStateException) {
+                failure
+            }
+            check(failure != null) {
+                "The publication check accepted a broken publication: " + scenario.name
+            }
+            check(failure!!.message!!.contains(scenario.expectedMessage)) {
+                "The publication check rejected " + scenario.name +
+                    " for the wrong reason: " + failure.message
+            }
+            logger.lifecycle("Rejected as expected: " + scenario.name)
+        }
+    }
+}
+
+val verifyJvmBackendPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify the staged JVM backend publication coordinates and dependencies."
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(verifyJvmBackendPublicationSelfTest)
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    doLast {
+        verifyJvmBackendArtifacts(staging.get().asFile, versionName)
+    }
+}
+
+// Proves that the publication check rejects a broken publication. Without it the
+// check is only ever exercised against a healthy staging directory, which is exactly
+// the situation in which a check that looks right but checks nothing stays green.
 tasks.register("testAndroidFacadePublicationVerification") {
     group = "verification"
     description = "Run the Android publication regression checks."
@@ -218,8 +650,10 @@ val verifyMavenStaging by tasks.registering {
     val stagingDir = layout.buildDirectory.dir("maven-central-staging")
 
     dependsOn(verifyCorePublication)
+    dependsOn(verifyJvmBackendPublication)
     dependsOn("testAndroidFacadePublicationVerification")
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
@@ -260,7 +694,9 @@ tasks.register<Zip>("generateFullMavenZip") {
     // were added underneath without the comment being updated.)
     dependsOn(cleanMavenStaging)
     dependsOn(verifyCorePublication)
+    dependsOn(verifyJvmBackendPublication)
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")

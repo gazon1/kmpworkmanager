@@ -57,13 +57,32 @@ interface BackendOperations {
  * must support concurrent operation calls, keep capabilities constant, and release resources
  * even after a partial start. Start is synchronous so platform application startup can register
  * its callbacks before returning. Asynchronous setup can run in backend-owned scopes.
- * Close releases resources without cancelling durable schedules. Backend callbacks should use
- * the execution host, and must safely handle a closed runtime.
+ *
+ * Close contract:
+ * - **At-most-once.** The runtime calls [close] exactly once per runtime. It is never retried
+ *   after a failure, because the SPI does not require a backend to be re-entrant. A backend must
+ *   therefore release every independently releasable resource even when one cleanup step fails.
+ * - **Failure is reported.** An exception thrown by [close] is reported to the caller of the
+ *   runtime close and rethrown by every later close, so a failed cleanup is never silently
+ *   reported as a successful close.
+ * - **Close releases resources without cancelling durable schedules.** An explicit cancel
+ *   operation is what removes durable work. A caller-owned store, connection pool or scope is
+ *   never closed by the runtime.
+ *
+ * Backend callbacks should use the execution host, and must safely handle a closed runtime.
  */
 interface PlatformBackend : BackendOperations {
     val descriptor: BackendDescriptor
     val capabilities: BackendCapabilities
     fun start(context: BackendContext)
+
+    /**
+     * Releases the resources this backend instance owns.
+     *
+     * Called at most once per runtime. The implementation must release every independently
+     * releasable resource even when one cleanup step fails, and must not cancel or delete
+     * durable schedules: an explicit cancel operation removes those.
+     */
     suspend fun close()
 }
 

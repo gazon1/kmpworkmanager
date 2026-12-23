@@ -12,7 +12,6 @@ import dev.brewkits.kmpworkmanager.utils.Logger
  * val config = KmpWorkManagerConfig(
  *     logLevel = Logger.Level.INFO,  // Only log INFO and above in production
  *     customLogger = MyCustomLogger(),
- *     minFreeDiskSpaceBytes = 25_000_000L  // 25MB for older/low-storage devices
  * )
  *
  * KmpWorkManager.initialize(
@@ -24,10 +23,6 @@ import dev.brewkits.kmpworkmanager.utils.Logger
  *
  * @param logLevel Minimum log level to output. Default: INFO (production-friendly)
  * @param customLogger Custom logger implementation for routing logs to analytics/crash reporting. Default: null
- * @param minFreeDiskSpaceBytes Minimum free disk space required before writing task data (iOS only).
- *   Default: 50MB. Reduce to 25MB for apps targeting older or low-storage devices (32GB/64GB).
- *   The scheduler rejects writes when free space falls below this threshold to prevent
- *   corruption on nearly-full devices.
  * @param androidForegroundNotificationTitle (Android only) Title shown in the system notification
  *   when the OS promotes a non-heavy task to a foreground service (e.g. under memory pressure).
  *   `null` falls back to the string resource `kmp_worker_notification_title` (overridable per
@@ -37,7 +32,6 @@ import dev.brewkits.kmpworkmanager.utils.Logger
 data class KmpWorkManagerConfig(
     val logLevel: Logger.Level = Logger.Level.INFO,
     val customLogger: CustomLogger? = null,
-    val minFreeDiskSpaceBytes: Long = 50_000_000L,
     val androidForegroundNotificationTitle: String? = null,
 
     /**
@@ -54,6 +48,12 @@ data class KmpWorkManagerConfig(
      * )
      * ```
      *
+     * The hook is owned by the runtime that uses it. For an injected backend the runtime reports
+     * the worker lifecycle itself (started, completed, failed) and the hook stays private to that
+     * runtime: two runtimes never share a hook and no process-wide telemetry state is used.
+     * The built-in Android engine keeps using the legacy compatibility bridge for the workers
+     * that WorkManager and AlarmManager create outside any runtime.
+     *
      * Default: null (no telemetry)
      */
     val telemetryHook: TelemetryHook? = null,
@@ -65,8 +65,7 @@ data class KmpWorkManagerConfig(
      * the task returns `Failure(shouldRetry = true)` without running, preserving
      * battery for foreground use.
      *
-     * - **iOS**: enforced in `ChainExecutor` before each task execution.
-     * - **Android**: supplementary guard on top of WorkManager's built-in
+     * - **Android**: enforced before each task execution, on top of WorkManager's built-in
      *   `REQUIRE_BATTERY_NOT_LOW` constraint (which triggers around 15–20%).
      *   Use this to enforce a stricter threshold (e.g. 10%) for non-critical tasks.
      *

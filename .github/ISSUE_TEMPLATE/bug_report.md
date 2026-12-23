@@ -40,12 +40,12 @@ assignees: ''
 
 **Platform:**
 - [ ] Android
-- [ ] iOS
+- [ ] JVM (Desktop)
 
 **Platform Details:**
 - Android API Level:
-- iOS Version:
-- Device/Simulator:
+- JVM version:
+- Device/Emulator:
 
 **Modules used:**
 - [ ] kmpworker
@@ -67,7 +67,7 @@ assignees: ''
 
 ```
 // Paste relevant logs or stack traces here.
-// On iOS, background storage/queue failures are logged via the structured Logger —
+// Background storage/queue failures are logged via the structured Logger —
 // include the surrounding lines, not just the failing one.
 
 ```

@@ -19,7 +19,6 @@ import dev.brewkits.kmpworkmanager.workers.config.FileCompressionConfig
  *
  * **Platform Support:**
  * - Android: Uses java.util.zip.ZipOutputStream
- * - iOS: Uses platform ZIP APIs
  *
  * **Configuration Example:**
  * ```json
@@ -60,7 +59,7 @@ class FileCompressionWorker : Worker {
 
 /**
  * Platform-specific compression function.
- * Must be implemented in androidMain and iosMain source sets.
+ * Must be implemented in the androidMain source set.
  *
  * Returns WorkerResult with compression statistics
  *

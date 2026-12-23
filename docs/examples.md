@@ -608,12 +608,12 @@ class MyWorker : Worker {
 - Override `getAlarmReceiverClass()` for custom alarm handling
 - Use `ContentUri` triggers for media monitoring
 
-### iOS
+### JVM Desktop
 
-- Minimum periodic interval: 15 minutes
-- Tasks may be batched by iOS (up to 3 per BGTask)
-- Configure dispatcher task IDs in `Info.plist` (dynamic task IDs are handled automatically)
-- Handle timeout protection (20s per task, 50s per chain)
+- The JVM backend is in-process: it does not survive process death.
+- No OS-level batching, timeout budget or background window applies.
+- Constraints that depend on an operating system (network, charging, battery) are not
+  declared by the JVM backend.
 
 ---
 

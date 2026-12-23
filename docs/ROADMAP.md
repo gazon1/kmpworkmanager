@@ -5,9 +5,23 @@ forward-looking commitment; the changelog is the rear-view mirror.
 
 Status legend: ✅ done · 🚧 in progress · ⏳ planned · 💭 idea / unscheduled.
 
+> **Platform scope changed in 4.0.0.** The library now supports **Android and JVM
+> (desktop) only** - the iOS backend was removed in 4.0.0 (issues #27-#31). The
+> entries below that describe iOS behaviour are kept as a *historical record* of what
+> shipped in earlier releases; they no longer describe a supported platform and the
+> classes they mention no longer exist. See
+> [`MIGRATION_V4.0.0.md`](./MIGRATION_V4.0.0.md) for the migration path, and
+> [`future-backends/ios-backend-guide.md`](./future-backends/ios-backend-guide.md) for
+> how an iOS backend could be re-implemented **outside** Core as an independent SPI
+> implementation.
+
 ---
 
 ## v3.4.0 — Jetpack WorkManager parity — ✅ shipped
+
+> *Historical:* this milestone was implemented on Android **and** iOS. The iOS half was
+> removed with the iOS backend in 4.0.0; the Android half shipped unchanged and the
+> shared API is now implemented by the Android facade and the JVM backend.
 
 Four features native WorkManager users expect, implemented on **both** platforms:
 
@@ -105,9 +119,9 @@ Still open from the same parity analysis, in rough priority order:
   including the terminal-id-loses-filterability limitation and the executing-chain-still-has-
   a-definition case).
 - ⏳ **`ExistingPolicy.APPEND`** — append steps to a chain that is already queued or
-  running. Android maps to `ExistingWorkPolicy.APPEND`/`APPEND_OR_REPLACE` directly; iOS
-  needs real design work, and **an earlier analysis of this got it wrong in a way worth
-  recording**:
+  running. Android maps to `ExistingWorkPolicy.APPEND`/`APPEND_OR_REPLACE` directly; the
+  JVM backend would need its own design work, and **an earlier analysis of this got it wrong
+  in a way worth recording** (the iOS implementation it refers to was removed in 4.0.0):
 
   > *Claim:* "`ChainExecutor` re-reads `loadChainDefinition()` fresh from disk before each
   > step, so appending to the end is race-free."
@@ -145,10 +159,10 @@ Still open from the same parity analysis, in rough priority order:
   the finishing-chain race and progress-index renumbering right — exactly the kind of change
   likely to introduce a THIRD subtle bug in this file if rushed. Revisit as its own dedicated
   milestone with real design + review time, not as a same-session add-on.
-- 💭 **`setNextScheduleTimeOverride()`** — **not feasible on iOS.** BGTaskScheduler offers
-  no way to override a registered task's next run; only cancel + reschedule, which is
-  what `cancel()` + `enqueue()` already do. Android-only, so it fails the
-  "both platforms or it isn't parity" bar below.
+- 💭 **`setNextScheduleTimeOverride()`** — **Android-only.** No other supported backend
+  (and no OS scheduler the JVM backend could use) offers a way to override a registered
+  task's next run; only cancel + reschedule, which is what `cancel()` + `enqueue()` already do.
+  Android-only, so it fails the "every supported platform or it isn't parity" bar below.
 
 **A second parity pass (2026-09-02) found 6 more real, verified-in-code gaps** — none of
 these were previously documented as "impossible on iOS"/"impossible on Android", they were
@@ -247,7 +261,7 @@ the task after 5 wakes), but it does burn BGTask quota while it lasts.
 ## Next up (post-3.3.1) — the "irreplaceable, even for native-only teams" bar
 
 **Theme:** every milestone through 3.3.1 below made the library more correct or
-more DX-friendly for teams *already* using it across both platforms. These two
+more DX-friendly for teams *already* using it across the supported platforms.
 are chosen against a sharper bar: would a team building for **one platform
 only** — no shared-code motive at all — still pick this library over the
 platform's raw API? "Shared code" is worth nothing to that team, so the pitch
@@ -351,7 +365,7 @@ already has these features in production; KMP catches up here.
 - ✅ `IosBackgroundDownloadWorker` + `IosBackgroundUrlSessionManager` —
   experimental scaffold for downloads that survive **full app termination**
   via `URLSessionConfiguration.background`. Host integration required, see
-  [`docs/IOS_BACKGROUND_URL_SESSION.md`](./IOS_BACKGROUND_URL_SESSION.md).
+  `docs/IOS_BACKGROUND_URL_SESSION.md` (removed in 4.0.0).
   The worker returns `Success` as soon as the OS accepts the request;
   completion is delivered later via `TaskEventBus`.
 
@@ -535,45 +549,24 @@ v2.6 polishes the rough edges that surface during on-call.
 ### 2. Threat model + SRE runbook
 - ⏳ `docs/THREAT_MODEL.md` — STRIDE table for the scheduler, persistence
   layer, and built-in HTTP workers. Spell out what the library does and does
-  NOT defend against (DNS rebinding, malicious worker, App Group container
+  NOT defend against (DNS rebinding, malicious worker, cross-process reads, ...).
   cross-app reads, …).
 - ⏳ `docs/SRE_RUNBOOK.md` — "task X is silently not running, what do I check?"
-  decision tree. Should cover: low-power-mode rejection, BGTaskScheduler
-  budget exhaustion, alarm permission revocation, FGS type mismatch on
-  Android 14+.
+  decision tree. Should cover: alarm permission revocation, FGS type mismatch on
+  Android 14+, and the JVM backend in-process-only guarantees (a scheduled task
+  is lost when the host JVM exits).
 
-### 3. iOS Live Activity helper — ✅ shipped in 3.2.0
-- ✅ `IosLiveActivityBridge` (expect/actual) — lightweight Kotlin/Native bridge that subscribes
-  to `TaskProgressBus` and delivers `WorkerProgress` events to Swift callbacks on the main
-  thread. Swift host owns all `ActivityKit` types; no ActivityKit symbols leak into Kotlin.
-  iOS actual uses `CoroutineScope(Dispatchers.Main + SupervisorJob)`; Android is a no-op stub.
-  See [`docs/IOS_LIVE_ACTIVITIES.md`](./IOS_LIVE_ACTIVITIES.md) for full Swift integration guide.
-- ⚠️ **Scope limit (verified in code)**: this only relays progress while the app process is
-  alive — `TaskProgressBus` is an in-memory `SharedFlow`, not persisted. It cannot update a
-  Live Activity after the app is killed. Real post-kill updates need `BGContinuedProcessingTask`
-  (see §1 below), which isn't GA yet — don't build against this bridge expecting it to survive
-  process death.
+### 3. iOS Live Activity helper - REMOVED in 4.0.0
+- Shipped in 3.2.0 as `IosLiveActivityBridge` (expect/actual) and removed together with the
+  iOS backend in 4.0.0. The ActivityKit integration lived in the iOS-only artifact, so nothing
+  survives in Core or in the Android/JVM modules. If you need progress reporting on Android, use
+  the notification/foreground-service workers; on the JVM, observe `TaskState` flows.
 
-### 3b. App Group storage — ✅ read-only sharing shipped in 3.4.0, live sync not started
-- ✅ `KmpWorkManager.initialize(appGroupIdentifier = ...)` threads one shared `IosFileStorage`
-  (rooted at the App Group container) through `ChainExecutor`/`DynamicTaskDispatcher`/
-  `NativeTaskScheduler`. Fails fast with `IllegalArgumentException` on a missing/misconfigured
-  entitlement rather than silently falling back to private storage. See
-  [`docs/IOS_APP_GROUP_STORAGE.md`](./IOS_APP_GROUP_STORAGE.md).
-- 🚫 **Still explicitly out of scope**: live cross-process state sharing / running the
-  scheduler in more than one process against the same container. `ChainJobRegistry`
-  (in-memory `Job` map), `IosFileStorage`'s progress-flush debounce buffer, and the dynamic
-  queue's `AtomicInt` size counters are all single-process by construction — sharing the
-  storage *location* (done above) does not make it safe to run the scheduler in two processes
-  at once. Making that safe needs a Darwin-notification-driven cache-invalidation redesign
-  across all three, which is its own milestone, not a bolt-on. Until then: **one process runs
-  the scheduler; other processes (widgets/extensions) may only read** from the shared
-  container via their own `IosFileStorage(baseDirectory = ...)`.
-- ⚠️ Also unresolved: `BackgroundDownloadStateStore` (background-URLSession completion
-  tracking) is not wired to `appGroupIdentifier` — it always writes to the main app's private
-  Application Support directory. Combining this with the App Group storage above (so an
-  extension could see pending/complete background transfers, not just scheduled tasks) is
-  future work, not done in 3.4.0.
+### 3b. App Group storage - REMOVED in 4.0.0
+- Shipped (read-only sharing) in 3.4.0 and removed with the iOS backend in 4.0.0. App Group
+  containers are an Apple-only concept and must never leak into Core; the boundary guard
+  (`./gradlew verifySupportedPlatforms`) now fails the build if Apple-only dependencies or
+  imports appear in the platform-neutral modules.
 
 ### 4. Per-task QoS profiles
 - ⏳ Introduce `TaskQoSProfile` enum:
@@ -612,14 +605,10 @@ See [v3.3 — DI-agnostic init](#v33--di-agnostic-init-koin-removal) below.
   verified on the download side; the upload tests confirm config round-trip and that the
   worker still succeeds with the field set, not the timing itself.
 
-### 7. iOS ZIP compression via zlib cinterop — ✅ shipped in 3.2.0
-- ✅ `FileCompressionWorker.ios.kt` rewritten with a real PKZIP/DEFLATE writer backed by
-  system `platform.zlib` — no external Swift packages. Streams input in 64 KiB chunks via
-  `deflate()` for O(1) RAM footprint. Output passes PKZIP local-header magic (`0x04034b50`)
-  and EOCD signature checks. `allowIosUncompressedFallback` deprecated and ignored.
-  `FileCompressionWorker` is now **Stable on both platforms**.
-
----
+### 7. iOS ZIP compression via zlib cinterop - REMOVED in 4.0.0
+- Shipped in 3.2.0 (`FileCompressionWorker.ios.kt`, `platform.zlib` cinterop) and removed with
+  the iOS backend in 4.0.0. `FileCompressionWorker` now exists only in the Android facade; the
+  JVM and common modules do not ship a compression worker.
 
 ## v3.3 — DI-agnostic init (Koin removal) — ✅ shipped in 3.3.0
 
@@ -758,47 +747,23 @@ failures across all of #71/finding-1/finding-2/finding-3/findings-4-5's PRs
 projects and warrant a major-version bump. None are scheduled — call this a
 "directional roadmap."
 
-### 1. iOS 26 — `BGContinuedProcessingTask` support
+### 1. iOS 26 - `BGContinuedProcessingTask` support - OUT OF SCOPE since 4.0.0
 
-> **Status: ⏳ Planned — pending iOS 26 GM & Kotlin/Native binding availability.**
-> iOS 26 was announced at WWDC 2025. API is in Developer Beta; not stable until Q4 2026.
+> **Status: dropped as a Core/library feature.** The iOS backend was removed in 4.0.0.
+> `BGContinuedProcessingTask` is an Apple-only API and must not be reintroduced into Core or
+> into the published Android/JVM artifacts.
 
-`BGContinuedProcessingTask` (new in `BackgroundTasks` framework, iOS 26) is the premier
-background API for **user-initiated, long-running jobs** — file exports, video transcoding,
-bulk photo upload — that must complete even after the user backgrounds the app.
+If an iOS platform is needed again, it must be delivered as a **separate backend module** that
+depends only on the published Core/SPI artifact and implements `PlatformBackend` /
+`BackendOperations` - including any `BGContinuedProcessingTask` support it wants to advertise.
+The contract for that module (module layout, capability mapping, host-app integration,
+production-readiness evidence) is specified in
+[`future-backends/ios-backend-guide.md`](./future-backends/ios-backend-guide.md).
 
-**Why it matters for KMP WorkManager:**
-- Unlike `BGProcessingTask`, this task fires **immediately** when a user-initiated action
-  sends the app to the background — no opportunistic scheduling delay.
-- Conforms to `NSProgressReporting` — **mandatory progress reporting**, which maps
-  naturally onto our existing `WorkerProgress` + `TaskProgressBus` contract.
-- Optional **GPU access** (`requiredResources = .gpu`) — critical for camera-app video
-  encoding pipelines that today must stay in foreground.
-- iOS system displays task progress to the user and allows manual cancellation.
-
-**Planned implementation:**
-- `IosBackgroundContinuedTaskWorker` — new built-in worker wrapping `BGContinuedProcessingTask`.
-- `BGContinuedProcessingTaskConfig` — config with `localizedTitle`, `localizedSubtitle`,
-  `requiresGpu: Boolean`, `submissionStrategy` (fail / queue).
-- `BGTaskScheduler` handler registration mirrors the existing `IosBackgroundDownloadWorker`
-  pattern but uses the new request type.
-- Progress relay: `task.progress` (NSProgress) ← `WorkerProgress.percentage` via
-  `IosLiveActivityBridge` so Dynamic Island updates flow automatically.
-- Expiration handler: saves `ChainProgress` snapshot and calls `task.setTaskCompletedWithSuccess(false)`.
-- **Not supported on iOS Simulator** — physical device required (same constraint as
-  `IosBackgroundDownloadWorker`).
-
-**Blockers before implementation:**
-1. iOS 26 GM / public release (expected Q4 2026).
-2. Kotlin/Native interop headers for `BGContinuedProcessingTask` (will ship with
-   Kotlin 2.2+ native toolchain update targeting iOS 26 SDK).
-3. Verification that `BGTaskScheduler.shared.supportedResources` is queryable from
-   Kotlin/Native without crashing on iOS < 26.
-
-### 1. ChainExecutor → explicit state machine
-- 💭 The current `ChainExecutor` (1,505 lines) hides its lifecycle inside
-  imperative coroutine code; recovery from process death depends on subtle
-  ordering of progress writes vs. step execution. A typed state machine
+### 1. Chain execution - explicit state machine
+- The iOS `ChainExecutor` was removed in 4.0.0 together with the iOS backend. The
+  equivalent concern now lives in the shared chain runner (Android facade) and the JVM
+  backend chain planner, where the lifecycle is still implicit. A typed state machine
   (`enum ChainState { PENDING, EXECUTING_STEP(idx), AWAITING_RETRY(idx, until), … }`)
   with a transition log unlocks:
   - **Fuzz testing** — generate random transition sequences and assert that
@@ -811,15 +776,16 @@ bulk photo upload — that must complete even after the user backgrounds the app
 
 ### 2. wasmJs target
 - 💭 Add `wasmJs()` target so the Compose-Web demo app can use the same
-  scheduler/contracts as Android/iOS. The web scheduler would be a thin
+  scheduler/contracts as the Android/JVM targets. The web scheduler would be a thin
   `setTimeout`-backed implementation that respects the same `Constraints` API
   but obviously cannot persist past page reload. Useful for documenting the
-  API in a runnable playground.
+  API in a runnable playground. Not scheduled - out of the supported matrix today
+  (Android + JVM only).
 
 ### 3. ~~Gradle plugin `io.brewkits.kmpworker`~~ — superseded by #82
-Originally proposed a Gradle plugin generating/validating `Info.plist` +
-`AndroidManifest.xml` declarations from `@Worker` annotations. Superseded:
-iOS already fails loudly via the KSP-generated `BgTaskIdProvider`, and a
+Originally proposed a Gradle plugin generating/validating host-app manifest
+declarations from `@Worker` annotations. Superseded: a
+Gradle plugin can't reliably validate the Android side
 Gradle plugin can't reliably validate the Android side (`@Worker` is
 `SOURCE`-retention; `foregroundServiceType` is a computed `open val`, not a
 literal a plugin could resolve). See
@@ -830,8 +796,8 @@ above for the shipped replacement (manifest-mismatch diagnostics inside
 ### 4. Flutter parity — Group 3 built-in workers (long tail)
 - 💭 **Image processing worker** — resize (maxWidth/maxHeight + maintain aspect
   ratio), crop(x, y, w, h), format convert (JPEG ↔ PNG ↔ WEBP), quality 0-100.
-  Requires platform-specific image decoder bindings (`UIImage` on iOS,
-  `BitmapFactory` on Android) — non-trivial cinterop scope.
+  Requires platform-specific image decoder bindings (`BitmapFactory` on Android) -
+  non-trivial scope.
 - 💭 **Typed result classes** — `DownloadResult`, `ParallelUploadResult` as
   data classes with computed properties (`successCount`, `failedCount`,
   `totalBytes`) instead of raw `JsonObject?`. Cleaner consumer ergonomics but

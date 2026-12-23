@@ -71,3 +71,42 @@ fun validateChainRequest(request: BackendChainRequest): BackendResult.Rejected? 
     }
     return null
 }
+
+/**
+ * Capability-free contradictions of a request: combinations that no backend can honour
+ * because the request itself is self-contradictory.
+ *
+ * These are rejected before the backend is called, so an unsupported combination is never
+ * silently downgraded to a partially honoured request:
+ * - a deadline on periodic work: a periodic task runs indefinitely by design, so a
+ *   one-shot deadline has no meaning and would be dropped by every backend;
+ * - a deadline that already passed: the task can never start, so the runtime rejects it
+ *   explicitly instead of letting the backend accept work that is guaranteed to be skipped.
+ *
+ * Backend-specific combination limits (for example an exact alarm that cannot carry
+ * WorkManager constraints) stay with the backend: it returns
+ * [BackendResult.Unsupported] and the runtime preserves that result.
+ */
+@InternalKmpWorkManagerApi
+fun BackendTaskRequest.unsupportedCombination(): BackendResult.Unsupported? = when {
+    trigger is TaskTrigger.Periodic && deadlineEpochMillis != null ->
+        BackendResult.Unsupported(
+            TASK_DEADLINE,
+            "Periodic work does not support a deadline: the task repeats indefinitely"
+        )
+    else -> null
+}
+
+/** Rejects a request whose deadline already passed: it can never start. */
+@InternalKmpWorkManagerApi
+fun BackendTaskRequest.expiredDeadline(): BackendResult.Rejected? {
+    val deadline = deadlineEpochMillis ?: return null
+    return if (deadline <= currentTimeMillis()) {
+        BackendResult.Rejected(
+            RejectionReason.DEADLINE_ALREADY_PASSED,
+            "Deadline $deadline is in the past"
+        )
+    } else {
+        null
+    }
+}

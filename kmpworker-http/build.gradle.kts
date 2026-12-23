@@ -30,8 +30,8 @@ kover {
 }
 
 // Generates a single Kotlin constant exposing this module's own published version, so the
-// HTTP clients' User-Agent header can never drift from VERSION_NAME again. Before this, both
-// HttpClientProvider.android.kt and HttpClientProvider.ios.kt hardcoded a literal
+// HTTP clients' User-Agent header can never drift from VERSION_NAME again. Before this, the
+// platform-specific HttpClientProvider implementations hardcoded a literal
 // "KmpWorkManager/2.3.4" that nobody updated across 13 subsequent releases (found during a
 // senior review pass, still reading 2.3.4 at 3.3.1).
 val generateLibraryVersion by tasks.registering {
@@ -65,12 +65,33 @@ kotlin {
         publishLibraryVariants("release")
     }
 
+    // A real JVM target — the HTTP workers are portable, so a desktop/JVM consumer gets the
+    // same download/upload/request workers the Android build does.
+    jvm()
+
+    // A source set shared by the two JVM-family targets (Android and desktop JVM). The
+    // OkHttp-backed HttpClient lives here, so the two platforms cannot drift apart on
+    // timeouts, redirects, headers, error mapping or TLS pinning.
+    //
+    // OkHttp — not Ktor CIO — is the engine of record for this module: certificate pinning
+    // is a documented part of these workers' TLS contract and CIO cannot express it.
+    //
+    // The group is declared through the hierarchy template (rather than a hand-rolled
+    // dependsOn) so Gradle knows the source set is intentional and stops warning about
+    // manual dependsOn edges on top of the default template.
+    @OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
+    applyDefaultHierarchyTemplate {
+        common {
+            group("jvmCommon") {
+                withAndroidTarget()
+                withJvm()
+            }
+        }
+    }
+
     withSourcesJar()
 
     jvmToolchain(17)
-
-    // Legacy iOS sources are retained pending #27–#29. Supported builds use
-    // Android and the JVM Core dependency, which intentionally has no Native variant.
 
     targets.all {
         compilations.all {
@@ -87,15 +108,12 @@ kotlin {
             kotlin.srcDir(generateLibraryVersion)
         }
 
-        androidMain.dependencies {
-            // Ktor Client - OkHttp engine for Android
-            implementation(libs.ktor.client.okhttp)
-        }
-
         commonMain.dependencies {
             // Core engine + Worker contracts, configs, SecurityValidator (api: types are
-            // exposed on built-in worker constructors and return values).
-            api(project(":kmpworker"))
+            // exposed on built-in worker constructors and return values). The dependency is
+            // Core, not the Android facade: the HTTP workers are platform-neutral and must
+            // not drag AndroidX WorkManager into a JVM consumer's classpath.
+            api(project(":kmpworker-core"))
             // Kotlinx Coroutines
             implementation(libs.kotlinx.coroutines.core)
             // Kotlinx Serialization for JSON processing
@@ -127,6 +145,12 @@ kotlin {
                 implementation(libs.androidx.test.core)
                 implementation(libs.robolectric)
             }
+        }
+
+        // The OkHttp engine is JVM-only (ktor-client-okhttp publishes no Kotlin metadata
+        // variant), so it can only live in a JVM-family source set — never in commonMain.
+        sourceSets.getByName("jvmCommonMain").dependencies {
+            implementation(libs.ktor.client.okhttp)
         }
     }
 }
