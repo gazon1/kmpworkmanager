@@ -22,6 +22,7 @@ import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import dev.brewkits.kmpworkmanager.utils.currentTimeMillis
 import java.io.File
 import java.time.Clock
 import java.time.Instant as JavaInstant
@@ -457,32 +458,33 @@ class JvmBackendTest {
     }
 
     @Test
-    fun `a task whose deadline passed is skipped`() = runTest {
-        // The deadline is a wall-clock moment, so the test owns the clock: the task is
-        // expired from the start, without asking the system what time it is.
-        val clock = MovableClock(baseMs = 1_000_000)
+    fun `a task whose deadline passed is refused before the backend is called`() = runTest {
+        // The deadline is a wall-clock moment: a request whose deadline has passed can never
+        // start, so the runtime refuses it before the backend is asked to schedule anything.
         val worker = RecordingWorker { WorkerResult.Success() }
         val runtime = BackendRuntime.create(
-            JvmBackend(clock = clock, scope = backgroundScope),
+            JvmBackend(scope = backgroundScope),
             factoryOf(worker)
         )
         try {
-            assertIs<BackendResult.Success<ScheduleReceipt>>(
-                runtime.operations.enqueue(
-                    BackendTaskRequest(
-                        "expired",
-                        TaskTrigger.OneTime(),
-                        "Echo",
-                        deadlineEpochMillis = 999_000
-                    )
+            val result = runtime.operations.enqueue(
+                BackendTaskRequest(
+                    "expired",
+                    TaskTrigger.OneTime(),
+                    "Echo",
+                    deadlineEpochMillis = currentTimeMillis() - 60_000
                 )
+            )
+            assertIs<BackendResult.Rejected>(result)
+            assertEquals(
+                RejectionReason.DEADLINE_ALREADY_PASSED,
+                (result as BackendResult.Rejected).reason
             )
             advanceTimeBy(1.seconds)
             runCurrent()
             assertEquals(0, worker.runs.get(), "a task past its deadline ran anyway")
             val history = runtime.operations.getExecutionHistory(10).value()
-            assertEquals(1, history.size)
-            assertEquals(ExecutionStatus.SKIPPED, history.single().status)
+            assertEquals(0, history.size, "a refused task must not leave an execution behind")
         } finally {
             runtime.close()
         }
@@ -972,12 +974,15 @@ class JvmBackendTest {
 
     @Test
     fun `a run-now of a task whose deadline passed is refused`() = runTest {
+        // The runtime refuses a request whose deadline has already passed, so the backend is
+        // asked directly here: the deadline of a *registered* task still applies to a run-now.
+        val clock = MovableClock(baseMs = 1_000_000)
         val worker = RecordingWorker { WorkerResult.Success() }
-        val backend = JvmBackend(clock = MovableClock(baseMs = 1_000_000), scope = backgroundScope)
+        val backend = JvmBackend(clock = clock, scope = backgroundScope)
         val runtime = BackendRuntime.create(backend, factoryOf(worker))
         try {
             assertIs<BackendResult.Success<ScheduleReceipt>>(
-                runtime.operations.enqueue(
+                backend.enqueue(
                     BackendTaskRequest(
                         "stale",
                         TaskTrigger.OneTime(),
@@ -1036,6 +1041,9 @@ class JvmBackendTest {
 
     @Test
     fun `a run-now of a task whose deadline is still ahead runs the worker`() = runTest {
+        // The deadline has to be ahead of the wall clock as well: the runtime refuses a request
+        // whose deadline has passed, before the backend ever sees it.
+        val deadline = currentTimeMillis() + 3_600_000
         val worker = RecordingWorker { WorkerResult.Success() }
         val backend = JvmBackend(clock = MovableClock(baseMs = 1_000_000), scope = backgroundScope)
         val runtime = BackendRuntime.create(backend, factoryOf(worker))
@@ -1047,7 +1055,7 @@ class JvmBackendTest {
                         // The task waits an hour: only the run-now may run the worker.
                         TaskTrigger.OneTime(initialDelayMs = 3_600_000),
                         "Echo",
-                        deadlineEpochMillis = 1_000_000 + 3_600_000
+                        deadlineEpochMillis = deadline
                     )
                 )
             )
@@ -1062,8 +1070,10 @@ class JvmBackendTest {
 
     @Test
     fun `a task whose deadline passes before the worker starts is skipped`() = runTest {
-        // A clock the test moves on its own: the deadline is still ahead when the run-now is
-        // asked for and behind it when the worker would start.
+        // Two clocks: the deadline is ahead of the wall clock, so the runtime accepts the
+        // request, and the backend clock - which the test moves on its own - is behind the
+        // deadline when the worker would start.
+        val deadline = currentTimeMillis() + 3_600_000
         val clock = MovableClock()
         val worker = RecordingWorker { WorkerResult.Success() }
         val backend = JvmBackend(clock = clock, scope = backgroundScope)
@@ -1075,7 +1085,7 @@ class JvmBackendTest {
                         "late",
                         TaskTrigger.OneTime(initialDelayMs = 600_000),
                         "Echo",
-                        deadlineEpochMillis = 120_000
+                        deadlineEpochMillis = deadline
                     )
                 )
             )
@@ -1084,7 +1094,7 @@ class JvmBackendTest {
             assertEquals(BackendResult.Success(Unit), backend.runNow("late"))
 
             // ... and it passes before the worker starts.
-            clock.offsetMs = 180_000
+            clock.offsetMs = deadline + 1
             advanceTimeBy(1.seconds)
             runCurrent()
 
