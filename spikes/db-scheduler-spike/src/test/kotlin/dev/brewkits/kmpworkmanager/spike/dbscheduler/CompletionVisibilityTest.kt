@@ -15,10 +15,17 @@ import kotlin.test.assertTrue
  */
 class CompletionVisibilityTest {
 
+    /**
+     * The execution host is invoked on a db-scheduler executor thread while the test thread
+     * observes it, so the shared state has to be thread-safe: a plain `var`/ArrayList would be a
+     * data race and the assertions would flake (the write may never become visible to the reader).
+     */
     private class Registry : BackendExecutionHost {
         val known = mutableSetOf("worker")
+
+        @Volatile
         var unknownKeySeen: String? = null
-        val invocations = mutableListOf<String>()
+        val invocations = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         override suspend fun execute(request: BackendExecutionRequest): WorkerResult {
             invocations += request.workerKey
@@ -103,7 +110,7 @@ class CompletionVisibilityTest {
                 SpikeSupport.awaitUntil(20_000) {
                     registry.invocations.count { it == "worker" } == 1
                 },
-                "the other item must be dispatched: ${registry.invocations}",
+                "the other item must be dispatched: ${registry.invocations}; rows=${backend.rawRows()}",
             )
             assertEquals(
                 1,
