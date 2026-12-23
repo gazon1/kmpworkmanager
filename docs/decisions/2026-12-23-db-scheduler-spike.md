@@ -59,6 +59,16 @@ embedding application, not by the engine.
 - The spike owns the DDL in `SqliteSchema` (adapted from db-scheduler's own SQLite test schema,
   Apache-2.0) and applies it idempotently at startup, always committing — even when the
   `DataSource` hands out connections with autocommit disabled.
+- **One table name for the schema and for the engine.** The configured table name is used for the
+  DDL, for the indexes and for the engine's own `.tableName(...)` setting; a schema created under
+  one name while the engine looks under another would silently lose every registration. The name
+  is validated before it is substituted into SQL (a plain SQL identifier only: letters, digits and
+  underscore, not starting with a digit), so a configuration value can never inject SQL.
+  `SchemaOwnershipTest` proves that a custom table name is used end to end and that an invalid
+  name is rejected before any statement runs.
+- Index names are derived from the table name (`<table>_execution_time_idx`,
+  `<table>_last_heartbeat_idx`): SQLite index names live in the schema namespace, so a fixed name
+  would collide as soon as a second scheduler table exists in the same file.
 - The future JVM backend owns the same DDL plus a migration strategy: the table must be created
   if absent, and upgraded in place when the engine version changes. The backend must never
   silently drop or recreate a user's table, and the table name must stay configurable.
@@ -73,7 +83,7 @@ The mapping below is the one exercised by the spike. "Engine" means db-scheduler
 
 | Core / SPI concept | db-scheduler equivalent | Notes and gaps |
 |---|---|---|
-| `BackendTaskRequest.id` | `task_instance` (scoped by `task_name`) | Stable id; the primary key is `(task_name, task_instance)`. Two task names are needed (one-time vs periodic), so the id is unique per trigger kind. |
+| `BackendTaskRequest.id` | `task_instance` (scoped by `task_name`) | Stable id, but **not** globally unique in the engine: the primary key is `(task_name, task_instance)` and the engine needs two task names (one-time vs periodic). See [Task identity across trigger kinds](#task-identity-across-trigger-kinds). |
 | `BackendTaskRequest.workerKey` / `inputJson` / `attempt` | JSON payload in `task_data` | The spike persists a versioned `WorkEnvelope`; the engine has no notion of a worker key. |
 | `TaskTrigger.OneTime(initialDelayMs)` | `Tasks.oneTime` + `execution_time = now + delay` | Executed once; removed on success (`OnCompleteRemove`). |
 | `TaskTrigger.Exact(atEpochMillis)` | one-time task, `execution_time = epoch` | Supported directly. |
@@ -90,10 +100,61 @@ The mapping below is the one exercised by the spike. "Engine" means db-scheduler
 | `Constraints` (network, battery, storage, idle, QoS, heavy) | — | Not supported. The engine executes when it executes. Constraint evaluation would have to be built on top (e.g. reject or defer in the handler). |
 | `deadlineEpochMillis` | — | No native support; the engine has no "skip if too late" concept. |
 | `tags`, tag cancellation | — | Not supported by the engine; the backend needs its own tag index for group cancellation. |
-| cancel by id | `scheduler.cancel(taskInstanceId)` | Cancelling a *currently executing* item throws `TaskInstanceCurrentlyExecutingException` — the request is acknowledged but the running execution is not interrupted. |
+| cancel by id | `scheduler.cancel(taskInstanceId)` over **every** task name the id is mapped onto | The SPI cancels by id and carries no trigger, so the adapter has to look at both scheduler task names. Cancelling a *currently executing* item throws `TaskInstanceCurrentlyExecutingException` — the request is acknowledged but the running execution is not interrupted. |
 | task query / state observation | `getScheduledExecution` (single item only) | No KMP-shaped query or state model. The backend must maintain its own metadata table and map it to `TaskState`. |
 | execution history | `last_success` / `last_failure` / `consecutive_failures` columns | Engine-level counters only; the library's own history/event store remains separate. |
 | chains (`BackendChainRequest`) | — | Not supported. A chain engine (or a backend-side continuation row) is required. |
+
+## Task identity across trigger kinds
+
+**The SPI contract is a globally unique user id; the engine's key is not.** `BackendTaskRequest.id`
+is the identity of a work item, and `PlatformBackend.cancel(id)` addresses it without a trigger,
+so the id must identify exactly one registration. db-scheduler, on the other hand, keys a row by
+`(task_name, task_instance)`, and the spike needs two task names (`kmp-one-time` for one-time
+triggers, `kmp-periodic` for periodic ones) because `Tasks.oneTime` and
+`Tasks.recurringWithPersistentSchedule` are different task descriptors. The same user id can
+therefore exist as two independent engine rows.
+
+This was characterised, not assumed (`TaskIdentityTest`):
+
+- `the engine identifies a task by task name and instance id` — the same instance id under the two
+  task names produces **two** rows. The engine offers no cross-task-name identity.
+- `REPLACE across trigger kinds leaves a single registration for the id`,
+  `KEEP across trigger kinds keeps the existing registration`,
+  `UPDATE across trigger kinds replaces the registration instead of leaving two` and
+  `every enqueue of the same id leaves exactly one registration` — the spike adapter resolves the
+  id to **one** registration: before registering, it looks for the id under the other task name
+  and resolves the conflict (KEEP keeps the existing registration; REPLACE/UPDATE cancel the
+  foreign registration and register the new one).
+- The resolution is **not atomic**: removing the old row and writing the new one are two
+  statements on the engine's own connections, so the old registration can still start in between.
+  The spike does not claim atomicity that the engine does not provide.
+- A cross-trigger UPDATE degrades to a replacement (`replaced = true`, `updated = false`): the
+  trigger kind *is* the schedule, so UPDATE's "preserve the schedule" promise cannot survive a
+  change of the trigger kind.
+
+**The production adapter must resolve cross-trigger identity before a durable backend ships.**
+The spike's resolution is a proof of feasibility, not a design: a production adapter needs an
+explicit, atomic identity story (one scheduler task name with a trigger field in the payload, or a
+backend-owned identity registry), plus a policy for the conflict window. Until that exists, the
+globally-unique-id contract of the SPI is **not** proven end to end.
+
+## Cancellation semantics
+
+`cancel(id)` addresses a user id, so the adapter checks **both** scheduler task names and only
+reports success when nothing is registered under the id any more (`CancellationTest`):
+
+| Situation | Result |
+|---|---|
+| One-time registration | cancelled; no row left behind |
+| Periodic registration | cancelled; no row left behind |
+| Unknown id | not cancelled, `NOT_FOUND` |
+| Execution currently running | not cancelled, `WORK_ITEM_CURRENTLY_EXECUTING`; the row stays visible (the engine refuses to cancel a picked row) |
+| Repeated cancel | the second call reports `NOT_FOUND` |
+| The same id registered under both task names | the conflict is reported explicitly (`multipleRegistrations = true`) instead of silently picking one of the rows; both rows are removed |
+
+Unexpected engine failures are not swallowed: only `TaskInstanceNotFoundException` (removed
+concurrently) and `TaskInstanceCurrentlyExecutingException` are translated into a rejection.
 
 ## Scheduling semantics, recovery and misfires
 
@@ -193,6 +254,14 @@ This is a product decision, not a limitation of db-scheduler:
   missed-heartbeat limit, polling interval, failure handler).
 - Nothing is published by this ADR. The next step is a separate issue for the `:kmpworker-jvm`
   artifact that turns the spike adapter into a backend implementing the SPI.
+- **The globally unique id contract of the SPI is not yet proven.** The engine keys a row by
+  `(task_name, task_instance)`, so a user id can exist as two independent rows. The spike adapter
+  resolves this, but not atomically and only within one process. A production adapter must pick an
+  explicit identity design (single task name with a trigger field in the payload, or a backend-owned
+  identity registry) before the durable backend ships; the spike deliberately does not build that
+  registry.
+- The cross-trigger replacement is two engine statements, so a registration can still start in the
+  conflict window. The production adapter has to make this window explicit (or close it).
 
 ## Verification
 
@@ -226,6 +295,15 @@ The suite covers, per file:
 - `CoroutineBridgeTest` — the suspending Core worker contract is bridged safely: no leaked
   threads, cancellation is never reported as success, `close()` returns promptly, and a blocking
   worker does not starve other items.
+- `TaskIdentityTest` — the identity of a work item across trigger kinds: the engine's
+  `(task_name, task_instance)` key, and the adapter's resolution of a user id to exactly one
+  registration.
+- `CancellationTest` — cancellation by user id for one-time and periodic registrations, an
+  unknown id, a running execution, a repeated cancel, and an id registered under both task names;
+  a cancel is only reported as successful when no row is left behind.
+- `SchemaOwnershipTest` — the configured table name is used for the schema, the indexes and the
+  engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays
+  idempotent and is committed even with autocommit disabled.
 
 ## Follow-ups
 
@@ -237,4 +315,8 @@ The suite covers, per file:
   application to provide a `DataSource`.
 - Revisit multi-process support only with a design for coordinated cancellation, shared metadata
   and a server-grade database.
+- Decide the identity model of the JVM backend (one scheduler task name with the trigger in the
+  payload, or a backend-owned identity registry) and make the cross-trigger replacement atomic.
+- Decide how a cancel that hits a running execution is surfaced in the SPI (the engine refuses to
+  remove a picked row; the request stays acknowledged but the work keeps running).
 

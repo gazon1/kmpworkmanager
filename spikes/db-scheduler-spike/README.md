@@ -23,6 +23,13 @@ any release artifact, and no shipped module depends on it or on db-scheduler.
 - The transaction and lifecycle boundaries: the engine owns its connections, never closes the
   `DataSource`, and never joins a caller transaction.
 - Misfire behaviour, single- vs multi-process behaviour, and payload/schema versioning.
+- The identity of a work item across trigger kinds: the engine keys a row by
+  `(task_name, task_instance)`, so one user id can exist as two independent rows. The spike
+  characterises this and resolves it to a single registration - without claiming atomicity.
+- Cancellation by user id (which carries no trigger): one-time, periodic, unknown, running,
+  repeated, and the case where one id is registered under both scheduler task names.
+- Schema ownership: the configured table name is used for the DDL, the indexes and the engine,
+  and an invalid name is rejected before it can reach SQL.
 
 ## Running it
 
@@ -66,7 +73,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 |---|---|
 | `DurableSpikeBackend.kt` | Thin adapter from the real Core SPI types onto db-scheduler. This is the mapping the ADR documents; it is not a backend implementation. |
 | `WorkEnvelope.kt` / `EnvelopeCodec.kt` / `EnvelopeSerializer.kt` | The versioned JSON payload contract. No Java serialization is used: the payload is plain JSON with an explicit schema version, and an unknown version fails visibly instead of being coerced. |
-| `SqliteSupport.kt` | The application-owned `DataSource` and the application-owned `scheduled_tasks` schema (DDL adapted from db-scheduler's own SQLite test schema, Apache-2.0). |
+| `SqliteSupport.kt` | The application-owned `DataSource` and the application-owned scheduler schema (DDL adapted from db-scheduler's own SQLite test schema, Apache-2.0). The table name is configurable, validated as a plain SQL identifier, and used for the DDL, the indexes and the engine alike. |
 | `CrashHarness.kt` | Child-process entry point for the crash scenarios (`enqueue` and `run` modes). It ends with `Runtime.halt` so no clean shutdown happens. |
 | `src/test/…` | The scenarios listed in the ADR's verification section. |
 
@@ -85,4 +92,7 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | `MisfirePolicyTest` | A periodic item that missed several runs executes once, not once per missed run. |
 | `CompletionVisibilityTest` | A completed one-time item is removed and never resurrected; an unknown worker key fails visibly. |
 | `CoroutineBridgeTest` | The suspending worker contract is bridged safely: no leaked threads, cancellation is never reported as success, `close()` returns promptly, and a blocking worker does not starve other items. |
+| `TaskIdentityTest` | The engine's `(task_name, task_instance)` key is characterised, and the adapter resolves one user id to exactly one registration across trigger kinds (KEEP keeps, REPLACE/UPDATE replace). |
+| `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. |
+| `SchemaOwnershipTest` | The configured table name is used for the schema, the indexes and the engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays idempotent and is committed even with autocommit disabled. |
 
