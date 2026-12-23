@@ -129,6 +129,34 @@ class AndroidPersistenceTest {
     }
 
     @Test
+    fun concurrentSavesDuringRewrite_acrossInstances_keepAppendedEvents() = runTest {
+        val storeA = AndroidEventStore(context)
+        val storeB = AndroidEventStore(context)
+        val seedId = storeA.saveEvent(TaskCompletionEvent("Seed", true, ""))
+        val appended = 40
+        val barrier = Barrier(2)
+
+        val saver = launch {
+            barrier.await()
+            repeat(appended) { index ->
+                storeB.saveEvent(TaskCompletionEvent("Appended$index", true, ""))
+            }
+        }
+        val rewriter = launch {
+            barrier.await()
+            // Rewrites the whole file from a snapshot - the operation that used to drop
+            // events appended by the other instance while the rewrite was in flight.
+            storeA.markEventConsumed(seedId)
+        }
+        saver.join()
+        rewriter.join()
+
+        assertEquals(appended + 1, storeA.getEventCount())
+        assertEquals(appended, storeA.getUnconsumedEvents().size)
+        assertEquals(appended + 1, storeB.getEventCount())
+    }
+
+    @Test
     fun concurrentMarkConsumed_acrossInstances_doesNotLoseUpdates() = runTest {
         val storeA = AndroidEventStore(context)
         val storeB = AndroidEventStore(context)
