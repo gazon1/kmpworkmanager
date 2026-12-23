@@ -62,9 +62,14 @@ kotlin {
             api(project(":kmpworker"))
             // Ktor-based built-in HTTP workers (split out of core in v3.0.0)
             api(project(":kmpworker-http"))
+            // Kermit LogWriter/Logger API for the sample's own logging facade and the LogStore
+            // bridge (issue #15). Same catalog version as :kmpworker; sample-only, never shipped
+            // in the published library artifact.
+            implementation(libs.kermit)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
+            implementation(libs.kotlinx.coroutines.test)
         }
         val androidInstrumentedTest by getting {
             dependencies {

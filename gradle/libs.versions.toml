@@ -14,6 +14,13 @@ composeMultiplatform = "1.8.2"
 junit = "4.13.2"
 kotlin = "2.1.21"
 
+# Kermit multiplatform logging engine. PINNED at 2.0.6 on purpose: 2.0.8/2.1.0 are compiled
+# with Kotlin 2.2 metadata (@Metadata mv 2.2.0) and 2.2.x with Kotlin 2.3 (mv 2.3.0), which the
+# Kotlin 2.1.21 toolchain cannot consume (JVM metadata rejection + Native klib ABI mismatch).
+# 2.0.6 is the newest release whose metadata is Kotlin 2.0.x (mv 2.0.0). Do not bump until the
+# project's Kotlin is upgraded; see issue #14.
+kermit = "2.0.6"
+
 koin = "4.0.0"
 kotest = "5.8.0"
 kotlinCompileTesting = "0.8.0"
@@ -54,6 +61,7 @@ androidx-activity-compose = { module = "androidx.activity:activity-compose", ver
 androidx-lifecycle-viewmodelCompose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "androidx-lifecycle" }
 androidx-lifecycle-runtimeCompose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose", version.ref = "androidx-lifecycle" }
 
+kermit = { module = "co.touchlab:kermit", version.ref = "kermit" }
 koin-core = { module = "io.insert-koin:koin-core", version.ref = "koin" }
 koin-android = { module = "io.insert-koin:koin-android", version.ref = "koin" }
 koin-compose = { module = "io.insert-koin:koin-compose", version.ref = "koin" }

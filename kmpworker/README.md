@@ -364,13 +364,48 @@ scheduler.enqueue(
 
 ### Logging
 
+The library exposes a small, stable logging facade (`dev.brewkits.kmpworkmanager.utils.Logger`) backed internally by [Kermit](https://github.com/touchlab/Kermit). Kermit types are an implementation detail and do not appear in the public API.
+
 ```kotlin
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LogTags
 
 Logger.i(LogTags.WORKER, "Task completed successfully")
 Logger.e(LogTags.SCHEDULER, "Failed to schedule", exception)
+
+// Lazy overloads: the message lambda is only evaluated when the level is enabled.
+Logger.v(LogTags.QUEUE) { "Queue depth: ${queue.size}" }
 ```
+
+**Levels and filtering.** Five levels, in increasing severity: `VERBOSE`, `DEBUG_LEVEL`, `INFO`, `WARN`, `ERROR` (methods `v/d/i/w/e`). The standalone `Logger` facade defaults to `VERBOSE` (log everything), but `KmpWorkManager.initialize` applies `KmpWorkManagerConfig.logLevel`, whose own default is `INFO`. In normal library usage the effective threshold is therefore `INFO` unless you lower it:
+
+```kotlin
+val config = KmpWorkManagerConfig(logLevel = Logger.Level.DEBUG_LEVEL)
+// or at runtime:
+Logger.setMinLevel(Logger.Level.INFO)
+```
+
+**Custom loggers (exclusive routing).** Implement `CustomLogger` to route records to analytics/crash reporting. When a custom logger is installed it is the *only* destination — the platform writer is bypassed (routing is exclusive, not additive). Pass `null` to restore native platform output:
+
+```kotlin
+class AnalyticsLogger : CustomLogger {
+    override fun log(level: Logger.Level, tag: String, message: String, throwable: Throwable?) {
+        // ...
+    }
+}
+Logger.setCustomLogger(AnalyticsLogger())   // platform output is bypassed
+Logger.setCustomLogger(null)                // restores Logcat / iOS unified logging
+```
+
+The original `Throwable` is passed through to `CustomLogger.log` (not a pre-stringified stack trace).
+
+**Platform output.** The facade is platform-neutral: it lives in Core (`dev.brewkits:kmpworkmanager-core`) and publishes every record to the sink supplied by the host artifact — `dev.brewkits.kmpworkmanager.utils.PlatformLogSink`, discovered through `java.util.ServiceLoader`. Core therefore pulls in no platform SDK, and the host decides where the text ends up.
+
+On Android the facade registers a sink that writes to Logcat: the caller's tag becomes the Logcat tag, the message text is passed through unchanged, and the original `Throwable` is handed to `android.util.Log` as a throwable. `%`, `%@`, and `%s` in caller-supplied messages are therefore emitted literally and are never interpreted as format specifiers. When no host sink is present (Core used on its own, e.g. on the JVM), records go to stdout.
+
+**Dependency/version note.** Kermit is pinned at `co.touchlab:kermit:2.0.6` and is a Core dependency. Newer releases (2.0.8/2.1.0 and 2.2.x) are compiled with Kotlin 2.2/2.3 metadata, which this project's Kotlin 2.1.21 toolchain cannot consume; 2.0.6 is the newest release built with compatible (Kotlin 2.0.x) metadata. The version is centralized in `gradle/libs.versions.toml`.
+
+**Sample app sink.** The `composeApp` sample demonstrates an application-owned log sink: it configures its own Kermit logger with the platform writer plus a `LogStoreBridge` (a Kermit `LogWriter`) that forwards records into the in-app `LogStore`/log viewer through a bounded, ordered queue with an explicit coroutine scope and `shutdown()` lifecycle. That bridge and the `LogStore`/viewer remain sample-only code; nothing sample-specific is shipped in the library artifact.
 
 ## Platform Support Matrix
 

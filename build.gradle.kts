@@ -147,6 +147,11 @@ val verifyCorePublication by tasks.registering {
                     "kotlinx-coroutines-core", "kotlinx-serialization-json",
                     "kotlinx-serialization-core", "atomicfu"
                 )
+                // Kermit is the logging engine behind the dev.brewkits Logger facade. It is a
+                // pure-Kotlin, platform-neutral artifact without transitive dependencies, so it
+                // does not weaken the point of this allowlist: Core must not drag in a platform
+                // SDK. The writer that reaches Logcat lives in the host artifact, not here.
+                "co.touchlab" -> name.removeSuffix("-jvm") in setOf("kermit")
                 else -> false
             }
         val artifacts = listOf("kmpworkmanager-core", "kmpworkmanager-core-jvm")

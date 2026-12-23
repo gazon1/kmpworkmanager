@@ -24,6 +24,12 @@ kotlin {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.atomicfu)
+            // Kermit: internal multiplatform logging engine (issue #14). `implementation` keeps
+            // Kermit types out of the published public API; the dev.brewkits Logger facade wraps
+            // it. Kermit is platform-neutral and dependency-free, so Core stays portable: the
+            // engine owns severity filtering and the writer list, while the host artifact owns
+            // the platform sink (see dev.brewkits.kmpworkmanager.utils.PlatformLogSink).
+            implementation(libs.kermit)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)

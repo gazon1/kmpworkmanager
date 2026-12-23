@@ -28,6 +28,18 @@ The Android implementation and its existing `KmpWorkManager.initialize` API live
 `dev.brewkits:kmpworkmanager`, which exposes Core transitively. A built-in Desktop
 scheduler is tracked by #8.
 
+## Logging
+
+Core ships the logging facade (`dev.brewkits.kmpworkmanager.utils.Logger`) that the Android
+facade re-exports. It is a thin wrapper over [Kermit](https://github.com/touchlab/Kermit) — the
+engine owns severity filtering and the writer list, and no Kermit type appears in the public API.
+
+Core is platform-neutral, so it does not bind to a platform logging API. Every record is published
+to the sink supplied by the host artifact
+(`dev.brewkits.kmpworkmanager.utils.PlatformLogSink`, discovered through `java.util.ServiceLoader`),
+which keeps Core free of platform dependencies. A JVM application that depends on Core alone can
+install its own sink the same way; without one, records go to stdout.
+
 ## Migration boundary
 
 The package names of portable SPI and worker/domain declarations are preserved.

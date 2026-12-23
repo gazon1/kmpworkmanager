@@ -45,7 +45,7 @@ private fun KmpWorkManagerConfig.backendConfiguration() = BackendConfiguration(m
 private fun KmpWorkManagerConfig.backendLogger() = BackendLogger { level, tag, message, cause ->
     if (level.ordinal >= logLevel.ordinal) {
         customLogger?.log(level, tag, message, cause)
-            ?: LoggerPlatform.log(level, "[$tag] $message${cause?.let { "\n${it.stackTraceToString()}" }.orEmpty()}")
+            ?: LoggerPlatform.log(level, tag, message, cause)
     }
 }
 
