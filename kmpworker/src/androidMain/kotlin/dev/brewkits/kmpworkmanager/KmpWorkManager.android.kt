@@ -97,6 +97,12 @@ internal class AndroidServiceRegistry(
      *
      * Both constructors are cheap — their directory resolution is itself `by lazy`, so no
      * file I/O happens on the main thread during init.
+     *
+     * These globals are the legacy compatibility bridge of the built-in Android path only:
+     * WorkManager and AlarmManager create the workers themselves, outside any runtime, so they
+     * have no runtime context to read an instance-scoped store from. An injected backend never
+     * touches them; its runtime owns its event store, its telemetry hook and its configuration.
+     * See `docs/runtime-ownership.md` for the full ownership table.
      */
     fun createEagerServices() {
         TaskEventManager.initialize(eventStore)

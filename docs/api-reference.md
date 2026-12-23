@@ -113,6 +113,13 @@ val config = KmpWorkManagerConfig(
 )
 ```
 
+**Ownership:** the hook belongs to the runtime that reports the events. A runtime created for an
+injected backend (`KmpWorkManagerRuntime.create(...)`) reports the worker lifecycle itself and
+keeps the hook private to that runtime, so two runtimes never share it and no process-wide
+telemetry state is involved. The built-in Android engine keeps using the legacy compatibility
+bridge for the workers that WorkManager and AlarmManager create outside any runtime. See
+[runtime ownership](runtime-ownership.md#4-telemetry-ownership).
+
 ---
 
 ### ExecutionRecord

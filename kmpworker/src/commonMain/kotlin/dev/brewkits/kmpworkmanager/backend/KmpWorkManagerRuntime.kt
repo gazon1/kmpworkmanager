@@ -27,6 +27,15 @@ interface KmpWorkManagerRuntime : BackendRuntime {
     override suspend fun close()
 
     companion object {
+        /**
+         * Creates an independent runtime for a caller-supplied backend.
+         *
+         * The runtime owns the backend instance, the worker factory, the event streams and the
+         * telemetry hook taken from [config]. Nothing is shared with another runtime: two
+         * runtimes can run side by side with the same task ids and worker keys.
+         *
+         * The caller owns the returned runtime and must close it.
+         */
         suspend fun create(
             backend: PlatformBackend,
             workerFactory: WorkerFactory,
@@ -34,7 +43,8 @@ interface KmpWorkManagerRuntime : BackendRuntime {
             eventStore: EventStore? = null
         ): KmpWorkManagerRuntime = FacadeRuntime(
             BackendRuntime.create(
-                backend, workerFactory, config.backendConfiguration(), config.backendLogger(), eventStore
+                backend, workerFactory, config.backendConfiguration(), config.backendLogger(), eventStore,
+                telemetry = config.telemetryHook
             )
         )
     }

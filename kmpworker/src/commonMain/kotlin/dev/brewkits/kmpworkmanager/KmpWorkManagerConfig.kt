@@ -54,6 +54,12 @@ data class KmpWorkManagerConfig(
      * )
      * ```
      *
+     * The hook is owned by the runtime that uses it. For an injected backend the runtime reports
+     * the worker lifecycle itself (started, completed, failed) and the hook stays private to that
+     * runtime: two runtimes never share a hook and no process-wide telemetry state is used.
+     * The built-in Android engine keeps using the legacy compatibility bridge for the workers
+     * that WorkManager and AlarmManager create outside any runtime.
+     *
      * Default: null (no telemetry)
      */
     val telemetryHook: TelemetryHook? = null,

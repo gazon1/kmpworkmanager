@@ -29,9 +29,14 @@ interface BackendRuntimeIntegration : BackendRuntime {
             logger: BackendLogger,
             completionEvents: SharedFlow<TaskCompletionEvent>,
             progressEvents: SharedFlow<TaskProgressEvent>
-        ): BackendRuntimeIntegration = RuntimeImpl(
-            backend, workerFactory, configuration, logger,
-            externalCompletions = completionEvents, externalProgress = progressEvents
-        )
+        ): BackendRuntimeIntegration {
+            val runtime = RuntimeImpl(
+                backend, workerFactory, configuration, logger,
+                externalCompletions = completionEvents, externalProgress = progressEvents
+            )
+            // One backend instance per runtime, exactly like [BackendRuntime.create].
+            BackendOwnership.acquire(backend)
+            return runtime
+        }
     }
 }

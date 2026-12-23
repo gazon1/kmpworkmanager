@@ -251,8 +251,8 @@ public abstract interface class dev/brewkits/kmpworkmanager/backend/BackendRunti
 }
 
 public final class dev/brewkits/kmpworkmanager/backend/BackendRuntime$Companion {
-	public final fun create (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/persistence/EventStore;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public static synthetic fun create$default (Ldev/brewkits/kmpworkmanager/backend/BackendRuntime$Companion;Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/persistence/EventStore;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun create (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/persistence/EventStore;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Lkotlinx/coroutines/CoroutineScope;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun create$default (Ldev/brewkits/kmpworkmanager/backend/BackendRuntime$Companion;Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;Ldev/brewkits/kmpworkmanager/backend/BackendConfiguration;Ldev/brewkits/kmpworkmanager/backend/BackendLogger;Ldev/brewkits/kmpworkmanager/persistence/EventStore;Ldev/brewkits/kmpworkmanager/background/domain/TelemetryHook;Lkotlinx/coroutines/CoroutineScope;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 }
 
 public final class dev/brewkits/kmpworkmanager/backend/BackendTaskQuery {
