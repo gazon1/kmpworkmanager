@@ -5,6 +5,16 @@ import java.time.DayOfWeek
 /**
  * Wall-clock recurrence for the JVM backend.
  *
+ * ## Scope of this type
+ *
+ * This is the *input* type of the JVM backend, not a calendar contract of the library: the
+ * SPI trigger set stays untouched, and no `TaskTrigger.Daily` or `TaskTrigger.Weekly` is
+ * introduced here. The canonical calendar recurrence contract belongs to Core - see
+ * [#9](https://github.com/gazon1/kmpworkmanager/issues/9) - so the arithmetic behind this type
+ * is internal to this module ([JvmScheduleMath]) and is expected to be replaced by the Core
+ * helper. Until that contract exists, the backend needs *some* way to express "every day at
+ * 03:00 in this time zone", and this type is it.
+ *
  * ## Why this exists next to [dev.brewkits.kmpworkmanager.background.domain.TaskTrigger.Periodic]
  *
  * A fixed interval and a calendar recurrence are different promises, and conflating them is

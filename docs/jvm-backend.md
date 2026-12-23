@@ -104,6 +104,24 @@ backend.enqueueCalendar(
 )
 ```
 
+## Where the calendar arithmetic lives
+
+The recurrence arithmetic is an **integration boundary with
+[#9](https://github.com/gazon1/kmpworkmanager/issues/9)**, which moves the shared calendar
+recurrence math into Core. Until that contract exists, the JVM backend keeps its own copy of
+the arithmetic - and that copy is **internal**:
+
+- The internal helper is not part of the published API, so it cannot become a second public
+  calendar contract competing with the one Core will own.
+- The published surface of this backend is the *input* type JvmCalendarSchedule and the
+  operation enqueueCalendar. The arithmetic behind them is an implementation detail.
+- When the Core contract lands, the internal helper is deleted and the backend calls the Core
+  helper instead. Nothing else in the backend depends on the arithmetic directly: the backend
+  owns the timer lifecycle, Core will own the arithmetic.
+
+No TaskTrigger.Daily or TaskTrigger.Weekly was added to the SPI, and the SPI major version
+is unchanged.
+
 ## Time and time zone
 
 The backend takes a `java.time.Clock` and a `java.time.ZoneId`:

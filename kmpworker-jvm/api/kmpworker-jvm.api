@@ -61,9 +61,3 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Weekly : 
 	public fun toString ()Ljava/lang/String;
 }
 
-public final class dev/brewkits/kmpworkmanager/jvm/JvmScheduleMath {
-	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/jvm/JvmScheduleMath;
-	public final fun delayUntil (Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule;Ljava/time/ZonedDateTime;)Ljava/time/Duration;
-	public final fun nextOccurrence (Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule;Ljava/time/ZonedDateTime;)Ljava/time/ZonedDateTime;
-}
-

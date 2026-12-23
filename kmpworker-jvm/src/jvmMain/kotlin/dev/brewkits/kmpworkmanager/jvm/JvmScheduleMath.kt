@@ -19,8 +19,22 @@ import java.time.ZonedDateTime
  * fields, exactly as a user means "every day at 03:00". Only the resulting boundary is
  * converted to an instant, which is where the time zone rules (including a skipped hour on
  * the spring-forward day) apply.
+ *
+ * ## Why this is internal
+ *
+ * The calendar recurrence contract belongs to Core, not to a backend - see
+ * [#9](https://github.com/gazon1/kmpworkmanager/issues/9), which moves the calendar recurrence
+ * arithmetic and its contract into the platform-neutral Core. This copy is therefore an
+ * *internal* implementation detail of the JVM backend: it is not published, so it cannot
+ * become a second public calendar contract competing with the one Core will own, and it can be
+ * replaced by the Core helper without an API break.
+ *
+ * The integration boundary is explicit: when the Core recurrence contract lands, this object
+ * is deleted and the backend calls the Core helper instead. Nothing else in the backend may
+ * depend on the arithmetic directly - the backend owns the timer lifecycle, Core will own the
+ * arithmetic, exactly as [#9](https://github.com/gazon1/kmpworkmanager/issues/9) requires.
  */
-object JvmScheduleMath {
+internal object JvmScheduleMath {
 
     /** The first firing of [schedule] strictly after [now], in [now]'s zone. */
     fun nextOccurrence(schedule: JvmCalendarSchedule, now: ZonedDateTime): ZonedDateTime? =
