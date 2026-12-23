@@ -5,6 +5,7 @@ Complete guide to all task triggers and execution constraints in KMP WorkManager
 ## Table of Contents
 
 - [Task Triggers](#task-triggers)
+- [Calendar Recurrence](#calendar-recurrence)
 - [Constraints](#constraints)
 - [Platform Support Matrix](#platform-support-matrix)
 - [Use Cases by Trigger](#use-cases-by-trigger)
@@ -366,6 +367,35 @@ Constraints(systemConstraints = setOf(SystemConstraint.DEVICE_IDLE))
 | `BatteryOkay` | `REQUIRE_BATTERY_NOT_LOW` | Android + iOS |
 | `StorageLow` | `ALLOW_LOW_STORAGE` | Android only |
 | `DeviceIdle` | `DEVICE_IDLE` | Android only |
+
+---
+
+## Calendar Recurrence
+
+A wall-clock recurrence - "every day at 03:00", "every Monday at 09:00" - is **not** one of the
+triggers above, and it is deliberately not added to them. `Periodic(24h)` is an interval that
+drifts across a daylight-saving change; a wall-clock time is not an interval.
+
+The recurrence contract lives in Core, not in a backend:
+
+- `RecurrenceRule.Daily(hour, minute)` and `RecurrenceRule.Weekly(dayOfWeek, hour, minute)` name
+  the rule. The wall-clock time is validated when the rule is built.
+- `RecurrenceCalculator` turns a rule into the next boundary. The calculation is pure: the
+  current time and the time zone are explicit parameters, and nothing inside reads the system
+  clock or the system default zone.
+- `BackendRecurrenceRequest` is the request a backend takes for a recurring task. The time zone
+  travels with the request - a wall-clock time without a zone is not a time.
+
+The rules a caller can rely on: the next boundary is always strictly after now; a local time
+that the zone skips runs late rather than never; a local time the zone repeats runs at the first
+pass; missed boundaries are not replayed; and the boundary is derived again after every run, so a
+long run shifts it instead of producing a catch-up burst.
+
+A backend that implements the recurrence declares `BackendCapability.CALENDAR_RECURRENCE` and
+keeps the timer lifecycle - when to wait, when to run the worker, when to ask for the next
+boundary. The decision is recorded in
+[ADR-002](decisions/2026-12-23-core-calendar-recurrence.md); the JVM backend is the first
+consumer, and it is documented in [jvm-backend.md](jvm-backend.md).
 
 ---
 
