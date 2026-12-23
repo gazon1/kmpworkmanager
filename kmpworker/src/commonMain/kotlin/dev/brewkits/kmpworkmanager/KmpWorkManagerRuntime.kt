@@ -4,9 +4,21 @@ import dev.brewkits.kmpworkmanager.background.domain.TelemetryHook
 import dev.brewkits.kmpworkmanager.persistence.ExecutionHistoryStore
 
 /**
- * Lightweight runtime container for configuration values.
+ * Legacy process-wide bridge for the built-in platform path.
  *
- * Converted to a class with global singleton to bypass Kotlin K2 compiler crash
+ * The state here exists for one reason: WorkManager and AlarmManager create the workers
+ * themselves, outside any runtime coroutine, so those workers have no runtime context to route
+ * their event, telemetry, history or battery-guard reads through. The consumers are:
+ * - the telemetry hook and the execution history store: `BaseKmpWorker`, `DefaultAlarmReceiver`
+ *   and the retired iOS executor;
+ * - the execution history store: `NativeTaskScheduler`;
+ * - the minimum battery level: the `BaseKmpWorker` battery guard.
+ *
+ * An injected backend never reads or writes this state: its runtime owns the telemetry hook,
+ * the event store and the configuration, and its execution history comes from its own backend.
+ * See `docs/runtime-ownership.md` for the full ownership table.
+ *
+ * The class is kept as a class with a global singleton to bypass the Kotlin K2 compiler crash
  * on objects with delegated/private properties in commonMain.
  */
 internal class KmpWorkManagerRuntimeContainer {

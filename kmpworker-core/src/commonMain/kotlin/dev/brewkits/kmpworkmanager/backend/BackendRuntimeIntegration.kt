@@ -14,6 +14,14 @@ import kotlinx.coroutines.flow.SharedFlow
  */
 @InternalKmpWorkManagerApi
 interface BackendRuntimeIntegration : BackendRuntime {
+    /**
+     * Starts the backend.
+     *
+     * A failed start is rolled back by the runtime: it stops admitting work, cancels its own
+     * job and closes the backend exactly once. The caller must still close the runtime, which
+     * awaits that rollback, reports a failing cleanup and releases the backend ownership only
+     * when the cleanup succeeded.
+     */
     fun start()
     fun stopAccepting()
     suspend fun <T> dispatch(action: suspend () -> T): T
@@ -22,6 +30,9 @@ interface BackendRuntimeIntegration : BackendRuntime {
 
     @InternalKmpWorkManagerApi
     companion object {
+        // TooGenericExceptionCaught: the construction of the runtime may fail with any
+        // exception, and the ownership must be released in that case.
+        @Suppress("TooGenericExceptionCaught")
         fun prepare(
             backend: PlatformBackend,
             workerFactory: WorkerFactory,
@@ -29,9 +40,21 @@ interface BackendRuntimeIntegration : BackendRuntime {
             logger: BackendLogger,
             completionEvents: SharedFlow<TaskCompletionEvent>,
             progressEvents: SharedFlow<TaskProgressEvent>
-        ): BackendRuntimeIntegration = RuntimeImpl(
-            backend, workerFactory, configuration, logger,
-            externalCompletions = completionEvents, externalProgress = progressEvents
-        )
+        ): BackendRuntimeIntegration {
+            // One backend instance per runtime, exactly like [BackendRuntime.create].
+            // The ownership is claimed before the runtime exists: a rejected runtime must
+            // not leave a child job behind in the caller-owned scope.
+            BackendOwnership.acquire(backend)
+            return try {
+                RuntimeImpl(
+                    backend, workerFactory, configuration, logger,
+                    externalCompletions = completionEvents, externalProgress = progressEvents
+                )
+            } catch (cause: Throwable) {
+                // The runtime could not be created, so nobody owns the backend any more.
+                BackendOwnership.release(backend)
+                throw cause
+            }
+        }
     }
 }

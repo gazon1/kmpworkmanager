@@ -89,15 +89,93 @@ logger and optional event store. The Android compatibility facade retains
 worker registration, event streams, operations and lifecycle. No Koin or platform registry is
 needed. A backend instance belongs to one runtime and must not be reused between runtimes.
 
+### Runtime ownership and isolation
+
+Ownership is by construction, not by convention:
+
+- A backend instance is claimed by the runtime that starts it and released when that runtime
+  closes. Claiming an instance that a live runtime already owns fails with an
+  `IllegalStateException`; the failure is deterministic and happens before the backend is
+  started, so an invalid reuse never produces cross-talk between two runtimes. The claim is
+  compared by identity, never by `equals` or `hashCode`, so a backend that changes its hash
+  code while it is registered is still released when the runtime closes.
+- The runtime owns its worker factory, configuration, event streams, event store usage,
+  telemetry hook, observations and coroutine scope. Configuration is immutable per runtime, so
+  one runtime can never change the configuration of another one.
+- Caller-owned objects stay caller-owned. A caller-supplied `CoroutineScope` is never cancelled
+  by a runtime close (the runtime only cancels its own child job), and a caller-supplied
+  `EventStore` is never closed by the runtime.
+- Two runtimes can be used concurrently, including with identical task ids and worker keys.
+  Each of them uses only its own backend, worker factory, event subscribers, history and
+  configuration. Closing one runtime does not cancel, close, reconfigure or suppress the other.
+- The built-in Android engine remains a per-app singleton with its duplicate-initialization
+  guard. That guard is an Android registration policy, not a Core restriction: independent Core
+  runtimes are not limited to one instance per process.
+
+The full ownership table, including the legacy process-wide state of the built-in Android path
+and its consumers, is documented in [runtime ownership](../runtime-ownership.md).
+
 `start(context)` is synchronous so the host can register native callbacks during application
 startup. A backend that requires asynchronous setup can start that setup in its own scope and
 return `BACKEND_NOT_READY` until it completes.
 The execution host is ready during start so a backend can resume durable work as it registers
-callbacks. The suspending public factory closes partial resources if start throws. The runtime stops
+callbacks. Both creation paths roll a failed start back the same way: the runtime stops
+admitting operations, cancels its own job, closes the backend exactly once and releases the
+ownership only when that cleanup succeeded. The startup failure stays the primary error and a
+failing cleanup is attached to it as a suppressed exception. The suspending public factory
+performs the rollback itself; the integration path leaves it to the caller, which closes the
+runtime to await the rollback. The runtime stops
 admitting operations on close, cancels and joins its in-flight operations and observations,
-then calls backend close once. The current runtime treats close as at-most-once even if `backend.close()` throws; the follow-up [#33](https://github.com/gazon1/kmpworkmanager/issues/33) tracks whether this policy should change and adds the missing failure/race tests. A late execution callback receives a failed worker result. A backend must release its resources even after a partial start, safely ignore late callbacks,
+then calls backend close once. The close policy is at-most-once, and a failing close is reported
+deterministically instead of being silently swallowed (see *Close semantics* below). A late execution callback receives a failed worker result. A backend must release its resources even after a partial start, safely ignore late callbacks,
 and keep durable schedules unless explicitly cancelled. Call close from the runtime's owner,
 outside an operation or worker currently executing in that runtime.
+
+### Close semantics (issue #33)
+
+The close policy is now explicit and tested:
+
+- The backend close is **at-most-once**. It is not retried after a failure, because the SPI does
+  not require a backend to be re-entrant. A backend must release every independently releasable
+  resource even when one cleanup step fails.
+- The backend close is **always attempted**, even when the cancellation or join cleanup failed.
+  The join failure stays the primary cause; the backend failure is attached as a suppressed
+  exception.
+- A close failure is **reported deterministically**: the first failure is thrown to the caller
+  and rethrown by every later close, so a failed cleanup is never reported as a successful close.
+  Concurrent close callers observe the same outcome.
+- A cleanup failure never masks the original startup or operation failure.
+- A failed close keeps the backend instance owned, because the backend state is undefined after a
+  failed cleanup.
+- A failed start follows the same rules: the backend is closed at most once, a failing cleanup
+  keeps the instance owned and is reported by the runtime close, and the startup failure stays
+  the primary error.
+
+### Telemetry ownership (issue #32)
+
+Telemetry is runtime-owned, because the runtime owns worker resolution and execution:
+
+- The runtime owns the `TelemetryHook` and reports the worker lifecycle itself: started,
+  completed (success or failure), failed. The mapping is identical for every backend and is
+  listed in [runtime ownership](../runtime-ownership.md#4-telemetry-ownership).
+- The hook is instance-scoped. No process-wide mutable telemetry state is used by an injected
+  runtime, and two runtimes never share a hook.
+- The backend does not receive the hook and does not receive the legacy application
+  configuration. It only receives the portable `BackendContext`.
+- The reported duration is the duration of the `doWork()` call alone, measured with a
+  monotonic clock: the worker creation, the start callback and the worker cleanup are not part
+  of it, and a system clock change cannot distort it. The event timestamps stay wall-clock
+  readings.
+- A hook that throws, and a logger that throws while reporting a broken hook, never fail the
+  worker the telemetry describes. Every exception of the synchronous callback is a telemetry
+  error, including a `CancellationException`: a callback never cancels the worker it observes.
+- Backend-specific scheduling diagnostics (durable enqueue commit, claim, lease expiry,
+  reconciliation, unresolved worker or payload) stay backend events and must not be mixed into
+  the runtime worker lifecycle. They must not carry raw input JSON, credentials or persisted
+  payloads.
+- The built-in Android engine executes its workers through WorkManager and AlarmManager, outside
+  any runtime. Those OS-created workers keep reporting through the legacy process-wide bridge.
+  This is a deliberate compatibility limitation of the built-in engine, not of the SPI.
 
 `completionEvents` and `progressEvents` are instance-scoped flows. An optional `EventStore` in
 `create` persists completion events emitted by the execution host and runtime-scoped
@@ -148,6 +226,18 @@ The Android declarations are in [AndroidBackend.kt](../../kmpworker/src/androidM
 
 Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduling rejects such combinations. Periodic deadlines are unsupported. Android `allowWhileIdle` is meaningful only for exact alarms. WorkManager rejects the existing scheduler’s idle-plus-backoff combination, so `DEVICE_IDLE` is unsupported even on Android in SPI v1. A future backend must declare and test its own capability set; the former iOS mapping is historical only.
 
+Every capability of the public model is classified as request-gated, operation-gated or a
+backend behaviour claim, and the classification is pinned by a test. A request-gated capability
+is produced by the request validation, so a request that uses tags, constraints, a deadline or a
+specific trigger is rejected before the backend is called when the capability is missing.
+Two combinations are rejected by the runtime itself, because they are self-contradictory and no
+backend can honour them: a deadline on periodic work, and a deadline that already passed.
+Backend-specific combination limits stay with the backend, which returns
+`BackendResult.Unsupported` and whose result the runtime preserves. A declared capability is a
+contract claim, not a proof: a backend that advertises a capability but cannot serve a request
+returns an explicit result and is never silently downgraded. The complete legacy mapping is in
+[legacy facade to backend SPI behaviour mapping](../legacy-spi-behavior-mapping.md).
+
 ## Current code mapping
 
 | Class or file | SPI responsibility |
@@ -166,6 +256,33 @@ Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduli
 - `BackendRuntimeTest` covers version and capability mismatch, failures, unsupported operations,
   result mapping, worker cleanup, cancellation, observation lifecycle, close idempotency and
   independent event streams, persistence and replay.
+- `RuntimeIsolationTest` covers the instance ownership boundary of issue #6: two runtimes with
+  overlapping ids, per-runtime configuration and history, closing one runtime while the other
+  stays operational, the rejection of a reused backend instance, and the fact that a
+  caller-owned scope and a caller-owned event store are never cancelled or closed. It also
+  covers a backend with a mutable hash code, the rejection of a concurrent claim of the same
+  backend, the ownership that a failed close keeps, and a caller scope that was cancelled
+  before the runtime was closed.
+- `UnsupportedSemanticsTest` covers issue #7: an unsupported query is not an empty success, an
+  empty successful query is not unsupported, an unsupported observation is not an unknown state,
+  unsupported cancellations are not successful no-ops, unsupported triggers, constraints and
+  combinations are rejected before dispatch, and every capability is classified.
+- `TelemetryOwnershipTest` covers issue #32: the worker lifecycle events for success, terminal
+  failure, retry, factory failure and cancellation, the instance scoping of the hook, the event
+  ordering and the absence of process-wide event state. It also covers the measured duration:
+  the start callback and the worker cleanup are not part of it, a wall-clock change does not
+  distort it, and a broken hook or a broken logger never fails the worker, not even when the
+  callback throws a `CancellationException`.
+- `CloseSemanticsTest` covers issue #33: a failing backend close is reported and rethrown by
+  later closes, concurrent close callers observe the same outcome, an in-flight operation is
+  cancelled when close starts, no operation is admitted after close, a late callback does not
+  run a worker, and a partial startup failure keeps the startup failure with the close failure
+  attached as a suppressed exception. It also covers the integration path: a failed start is
+  rolled back, the backend is closed at most once, a failing cleanup keeps the startup failure
+  primary and the ownership intact, and the failed runtime admits no further work.
+- `InjectedRuntimeOwnershipTest` covers the facade level of issues #6 and #32: an injected
+  runtime reports to its own telemetry hook, does not install or read the process-wide
+  compatibility state, keeps two runtimes isolated and rejects an already owned backend.
 - `AndroidBackendConformanceTest` exercises the SPI using WorkManager/AlarmManager, including
   constraints, tags, query, state, cancellation, chain registration, history and persisted
   registration/boot restore. `V340DeadlineAndInputMergerTest`, `V340ObserveTaskStateAndroidTest`,
