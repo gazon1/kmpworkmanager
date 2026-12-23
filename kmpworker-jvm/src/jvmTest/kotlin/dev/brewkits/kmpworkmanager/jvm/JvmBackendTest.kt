@@ -24,6 +24,7 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
 import java.time.Instant as JavaInstant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
@@ -98,6 +99,25 @@ class JvmBackendTest {
             override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult =
                 onRun(workerClassName)
         }
+    }
+
+    /**
+     * A clock the test moves on its own.
+     *
+     * The virtual scheduler and the wall clock are two different things: a test that needs a
+     * deadline to pass between two operations moves this clock, not the scheduler.
+     */
+    private class MovableClock(private val baseMs: Long = 0L) : Clock() {
+        @Volatile
+        var offsetMs: Long = 0L
+
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+
+        override fun withZone(zone: ZoneId): Clock = this
+
+        override fun instant(): JavaInstant = JavaInstant.ofEpochMilli(millis())
+
+        override fun millis(): Long = baseMs + offsetMs
     }
 
     @Test
@@ -936,5 +956,342 @@ class JvmBackendTest {
         )
         assertIs<BackendResult.Rejected>(result)
         assertEquals(RejectionReason.BACKEND_NOT_READY, result.reason)
+    }
+
+    // ── The deadline of a run-now ─────────────────────────────────────────────────
+
+    @Test
+    fun `a run-now of a task whose deadline passed is refused`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(
+                    BackendTaskRequest(
+                        "stale",
+                        TaskTrigger.OneTime(),
+                        "Echo",
+                        deadlineEpochMillis = System.currentTimeMillis() - 1_000
+                    )
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(0, worker.runs.get(), "a task past its deadline ran anyway")
+
+            // The deadline applies to a run-now as well: stale work does not start.
+            assertIs<BackendResult.Rejected>(backend.runNow("stale"))
+            assertEquals(
+                RejectionReason.DEADLINE_ALREADY_PASSED,
+                backend.runNow("stale").let { (it as BackendResult.Rejected).reason }
+            )
+            runCurrent()
+            assertEquals(0, worker.runs.get(), "a run-now started a task past its deadline")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a run-now of a recurring task whose deadline passed is refused`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueRecurrence(
+                    BackendRecurrenceRequest(
+                        id = "stale",
+                        rule = RecurrenceRule.Daily(3, 0),
+                        zone = TimeZone.UTC,
+                        workerKey = "Echo",
+                        deadlineEpochMillis = System.currentTimeMillis() - 1_000
+                    )
+                )
+            )
+
+            assertIs<BackendResult.Rejected>(backend.runNow("stale"))
+            assertEquals(
+                RejectionReason.DEADLINE_ALREADY_PASSED,
+                backend.runNow("stale").let { (it as BackendResult.Rejected).reason }
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(0, worker.runs.get(), "a run-now started a recurring task past its deadline")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a run-now of a task whose deadline is still ahead runs the worker`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(
+                    BackendTaskRequest(
+                        "fresh",
+                        // The task waits an hour: only the run-now may run the worker.
+                        TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+                        "Echo",
+                        deadlineEpochMillis = System.currentTimeMillis() + 3_600_000
+                    )
+                )
+            )
+
+            assertEquals(BackendResult.Success(Unit), backend.runNow("fresh"))
+            runCurrent()
+            assertEquals(1, worker.runs.get(), "the run-now did not run the worker")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a task whose deadline passes before the worker starts is skipped`() = runTest {
+        // A clock the test moves on its own: the deadline is still ahead when the run-now is
+        // asked for and behind it when the worker would start.
+        val clock = MovableClock()
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val backend = JvmBackend(clock = clock, scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(
+                    BackendTaskRequest(
+                        "late",
+                        TaskTrigger.OneTime(initialDelayMs = 600_000),
+                        "Echo",
+                        deadlineEpochMillis = 120_000
+                    )
+                )
+            )
+
+            // The deadline is still in the future: the run-now is accepted.
+            assertEquals(BackendResult.Success(Unit), backend.runNow("late"))
+
+            // ... and it passes before the worker starts.
+            clock.offsetMs = 180_000
+            advanceTimeBy(1.seconds)
+            runCurrent()
+
+            assertEquals(0, worker.runs.get(), "a task past its deadline ran")
+            val history = runtime.operations.getExecutionHistory(10).value()
+            assertTrue(
+                history.any { it.status == ExecutionStatus.SKIPPED },
+                "the skipped run was not written to the history"
+            )
+        } finally {
+            runtime.close()
+        }
+    }
+
+    // ── A terminal registration is not an active schedule ──────────────────────────
+
+    @Test
+    fun `a keep after a finished task arms the task again`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            val request = BackendTaskRequest("once", TaskTrigger.OneTime(), "Echo")
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(request))
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(1, worker.runs.get())
+
+            // The task is over. A KEEP keeps an *active* registration - a finished one is
+            // not a schedule any more, so the task is armed again.
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(request.copy(policy = ExistingPolicy.KEEP))
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(2, worker.runs.get(), "the task was not armed again")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a keep after a failed task arms the task again`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Failure("nope") }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            val request = BackendTaskRequest("failing", TaskTrigger.OneTime(), "Echo")
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(request))
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(1, worker.runs.get())
+
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(request.copy(policy = ExistingPolicy.KEEP))
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(2, worker.runs.get(), "the task was not armed again")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a keep after a cancelled task arms the task again`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            // The task waits ten minutes, so the cancellation happens before the first run:
+            // the test is about the registration, not about a run that may or may not have
+            // started already.
+            val request = BackendTaskRequest(
+                "cancelled",
+                TaskTrigger.OneTime(initialDelayMs = 600_000),
+                "Echo"
+            )
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(request))
+            assertEquals(BackendResult.Success(Unit), runtime.operations.cancel("cancelled"))
+
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(request.copy(policy = ExistingPolicy.KEEP))
+            )
+            advanceTimeBy(10.minutes)
+            runCurrent()
+            assertEquals(1, worker.runs.get(), "the task was not armed again")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `an update after a finished task arms the task again`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            val request = BackendTaskRequest("once", TaskTrigger.OneTime(), "Echo")
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(request))
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(1, worker.runs.get())
+
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(request.copy(policy = ExistingPolicy.UPDATE))
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(2, worker.runs.get(), "the task was not armed again")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    // ── The input of a step that merges the previous output ────────────────────────
+
+    @Test
+    fun `a chain step whose input is not a JSON object is refused`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            listOf("{not json", "[1, 2]", "\"text\"", "42", "true").forEach { input ->
+                val result = runtime.operations.enqueueChain(
+                    BackendChainRequest(
+                        id = "chain",
+                        steps = listOf(
+                            listOf(TaskRequest("Echo")),
+                            listOf(
+                                TaskRequest(
+                                    "Echo",
+                                    inputJson = input,
+                                    mergeOutputFromPreviousStep = true
+                                )
+                            )
+                        )
+                    )
+                )
+                assertIs<BackendResult.Rejected>(result)
+                assertEquals(RejectionReason.INVALID_REQUEST, result.reason)
+            }
+
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(0, worker.runs.get(), "a refused chain started a worker")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a chain step with a valid input and no input at all is accepted`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success("done") }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueueChain(
+                    BackendChainRequest(
+                        id = "chain",
+                        steps = listOf(
+                            listOf(TaskRequest("Echo")),
+                            listOf(
+                                TaskRequest(
+                                    "Echo",
+                                    inputJson = "{\"a\":1}",
+                                    mergeOutputFromPreviousStep = true
+                                )
+                            ),
+                            listOf(
+                                TaskRequest("Echo", mergeOutputFromPreviousStep = true)
+                            )
+                        )
+                    )
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(3, worker.runs.get(), "the chain did not run")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    // ── The scope the backend runs in ──────────────────────────────────────────────
+
+    @Test
+    fun `a cancelled caller scope refuses new work`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val callerJob = Job()
+        val callerScope = CoroutineScope(callerJob + StandardTestDispatcher(testScheduler))
+        val backend = JvmBackend(scope = callerScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(BackendTaskRequest("echo", TaskTrigger.OneTime(), "Echo"))
+            )
+
+            // The caller's scope is gone: the backend's work dies with it, so the backend
+            // must not hand out a receipt for work that can never run.
+            callerJob.cancel()
+
+            val enqueued = runtime.operations.enqueue(BackendTaskRequest("other", TaskTrigger.OneTime(), "Echo"))
+            assertIs<BackendResult.Rejected>(enqueued)
+            assertEquals(RejectionReason.BACKEND_NOT_READY, enqueued.reason)
+
+            val immediate = backend.runNow("echo")
+            assertIs<BackendResult.Rejected>(immediate)
+            assertEquals(RejectionReason.BACKEND_NOT_READY, immediate.reason)
+
+            // Nothing may run from here on: the task that was armed before the scope died
+            // may have run while the backend was still alive, but nothing may start after.
+            val runsBeforeTheScopeDied = worker.runs.get()
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(
+                runsBeforeTheScopeDied,
+                worker.runs.get(),
+                "a task of a dead scope ran"
+            )
+        } finally {
+            runtime.close()
+        }
     }
 }

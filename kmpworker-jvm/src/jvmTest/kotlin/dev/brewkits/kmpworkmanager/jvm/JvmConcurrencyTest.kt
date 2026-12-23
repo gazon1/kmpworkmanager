@@ -27,6 +27,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
@@ -194,6 +195,34 @@ class JvmConcurrencyTest {
         }
     }
 
+    /**
+     * A worker that catches the cancellation and reports an ordinary result anyway.
+     *
+     * The cancellation of a worker is cooperative, so a worker *may* swallow it. The engine
+     * has to notice that the execution the worker belongs to is over: a retry that starts
+     * after the cancellation would repeat a side effect the cancellation was meant to stop.
+     */
+    private class SwallowingRunner(private val result: WorkerResult) : JvmTaskRunner {
+        val runs = AtomicInteger(0)
+        val started = CompletableDeferred<Unit>()
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs.incrementAndGet()
+            started.complete(Unit)
+            try {
+                awaitCancellation()
+            } catch (cause: CancellationException) {
+                // The worker ignores the cancellation and reports an ordinary result.
+            }
+            return result
+        }
+    }
+
     private fun engineFor(
         scope: TestScope,
         runner: JvmTaskRunner,
@@ -222,14 +251,17 @@ class JvmConcurrencyTest {
     private fun plan(
         id: String = "job",
         schedule: JvmSchedule,
-        policy: ExistingPolicy = ExistingPolicy.KEEP
+        policy: ExistingPolicy = ExistingPolicy.KEEP,
+        workerKey: String = "worker",
+        inputJson: String? = null,
+        tags: Set<String> = emptySet()
     ) = JvmSinglePlan(
         id = id,
-        workerKey = "worker",
-        inputJson = null,
+        workerKey = workerKey,
+        inputJson = inputJson,
         schedule = schedule,
         constraints = Constraints(),
-        tags = emptySet(),
+        tags = tags,
         deadlineEpochMillis = null,
         policy = policy
     )
@@ -383,24 +415,28 @@ class JvmConcurrencyTest {
     }
 
     @Test
-    fun `a run-now during a recurring execution is satisfied by the running worker`() = runTest {
+    fun `a run-now during a recurring execution is queued behind it`() = runTest {
         val runner = ParkingRunner()
         val engine = engineFor(this, runner)
         // The recurring task runs at once: its worker is already inside the backend.
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
 
+        // The recurring worker may already have read its data, so it cannot satisfy the
+        // request: the run-now is queued behind it instead of starting a second execution.
         assertEquals(
-            JvmImmediateResult.ALREADY_RUNNING,
+            JvmImmediateResult.QUEUED,
             engine.runNow("job"),
-            "a run-now started a second execution of a worker that was already running"
+            "a run-now during a recurring execution was not queued behind it"
         )
+        assertEquals(1, runner.runs.get(), "the queued run-now started an execution at once")
 
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()
 
-        assertEquals(1, runner.runs.get(), "the worker of the task was executed twice at once")
+        // The queued run happened after the recurring execution was over - exactly once.
+        assertEquals(2, runner.runs.get(), "the queued run-now did not run after the recurring execution")
     }
 
     @Test
@@ -555,7 +591,9 @@ class JvmConcurrencyTest {
         advanceTimeBy(1.minutes)
         runCurrent()
 
-        assertEquals(1, runner.runs.get(), "the racing run-nows executed the worker more than once")
+        // The racing run-nows are coalesced into the one pending run behind the recurring
+        // execution - and they never overlap with it.
+        assertEquals(2, runner.runs.get(), "the racing run-nows did not produce exactly one pending run")
         assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")
     }
 
@@ -906,5 +944,414 @@ class JvmConcurrencyTest {
         advanceTimeBy(6.hours)
         runCurrent()
         assertEquals(4, runner.runs.get(), "the retry after the overflowing backoff never ran")
+    }
+
+    // ── The scope the engine runs in ───────────────────────────────────────────────
+
+    @Test
+    fun `an engine whose scope died refuses a new task`() = runTest {
+        val runner = CountingRunner()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = JvmTaskEngine(
+            scope = scope,
+            clock = Clock.systemUTC(),
+            logger = BackendLogger { _, _, _, _ -> },
+            runner = runner
+        )
+        // The caller's scope is gone: the backend's work dies with it, so the engine must
+        // not hand out a registration for work that can never run.
+        scope.cancel()
+
+        assertFalse(
+            engine.schedule(plan(schedule = hourly)),
+            "an engine whose scope died accepted a task"
+        )
+        assertEquals(0, runner.runs.get(), "a task of a dead scope ran")
+    }
+
+    @Test
+    fun `an engine whose scope died refuses a run-now`() = runTest {
+        val runner = CountingRunner()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = JvmTaskEngine(
+            scope = scope,
+            clock = Clock.systemUTC(),
+            logger = BackendLogger { _, _, _, _ -> },
+            runner = runner
+        )
+        engine.schedule(plan(schedule = hourly))
+        scope.cancel()
+
+        assertEquals(
+            JvmImmediateResult.CLOSED,
+            engine.runNow("job"),
+            "an engine whose scope died started a run-now"
+        )
+        assertEquals(0, runner.runs.get(), "a run-now of a dead scope ran")
+    }
+
+    // ── A worker that swallows the cancellation ────────────────────────────────────
+
+    @Test
+    fun `a worker that swallowed the cancellation is not retried`() = runTest {
+        val runner = SwallowingRunner(WorkerResult.Retry("again", delayMs = 0))
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        engine.cancel("job")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the task was retried after it was cancelled")
+        assertTrue(
+            engine.history(10).none { it.status == ExecutionStatus.SUCCESS },
+            "a cancelled run was written to the history as a success"
+        )
+    }
+
+    @Test
+    fun `a worker that swallowed the cancellation is not retried after a failure`() = runTest {
+        val runner = SwallowingRunner(WorkerResult.Failure("nope", shouldRetry = true))
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        engine.cancel("job")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the task was retried after it was cancelled")
+    }
+
+    @Test
+    fun `a chain worker that swallowed the cancellation is not retried`() = runTest {
+        val runner = SwallowingRunner(WorkerResult.Retry("again", delayMs = 0))
+        val engine = engineFor(this, runner)
+        engine.schedule(
+            JvmChainPlan(
+                id = "chain",
+                steps = listOf(listOf(JvmChainStep("first"))),
+                tags = emptySet(),
+                deadlineEpochMillis = null,
+                policy = ExistingPolicy.KEEP
+            )
+        )
+        runner.started.await()
+
+        engine.cancel("chain")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the chain worker was retried after the chain was cancelled")
+    }
+
+    @Test
+    fun `a closed engine does not start another attempt`() = runTest {
+        val runner = SwallowingRunner(WorkerResult.Retry("again", delayMs = 0))
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        engine.close()
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the task was retried after the engine was closed")
+    }
+
+    // ── The pending run-now ────────────────────────────────────────────────────────
+
+    @Test
+    fun `a run-now during a recurring execution runs once after it`() = runTest {
+        val runner = ConcurrencyTrackingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        assertEquals(1, runner.runs.get(), "the queued run-now started a second execution at once")
+
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(2, runner.runs.get(), "the queued run-now did not run after the recurring execution")
+        assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")    }
+
+    @Test
+    fun `several run-nows during one recurring execution run once`() = runTest {
+        val runner = ConcurrencyTrackingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+
+        repeat(5) {
+            assertEquals(
+                JvmImmediateResult.QUEUED,
+                engine.runNow("job"),
+                "a run-now during a recurring execution was not queued behind it"
+            )
+        }
+
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(2, runner.runs.get(), "the queued run-nows did not coalesce into one run")
+        assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")
+    }
+
+    @Test
+    fun `the recurring cadence survives a queued run-now`() = runTest {
+        val runner = ConcurrencyTrackingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs.get())
+
+        // The next period is not lost and does not produce a burst: the cadence is measured
+        // from the end of the previous run.
+        advanceTimeBy(58.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs.get(), "the recurring run happened too early")
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(3, runner.runs.get(), "the next period was lost")
+    }
+
+    @Test
+    fun `a queued run-now is dropped by a cancel`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+
+        engine.cancel("job")
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the queued run-now ran after the task was cancelled")
+    }
+
+    @Test
+    fun `a queued run-now is dropped by a replace`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+
+        // The replacement waits an hour, so only the stale worker can produce a run.
+        engine.schedule(
+            plan(
+                schedule = JvmSchedule.Periodic(intervalMs = 3_600_000, initialDelayMs = 3_600_000),
+                policy = ExistingPolicy.REPLACE
+            )
+        )
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the queued run-now ran after the task was replaced")
+    }
+
+    @Test
+    fun `a queued run-now is dropped by a close`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+
+        engine.close()
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the queued run-now ran after the engine was closed")
+    }
+
+    // ── The cancellation selectors ─────────────────────────────────────────────────
+
+    @Test
+    fun `a cancel-by-tag never cancels a registration that dropped the tag`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        repeat(20) { round ->
+            engine.schedule(
+                plan(schedule = hourly, tags = setOf("tag"), policy = ExistingPolicy.REPLACE)
+            )
+            runBlocking {
+                val go = CompletableDeferred<Unit>()
+                val racers = listOf(
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.cancelByTag("tag")
+                    },
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.schedule(
+                            plan(
+                                schedule = hourly,
+                                tags = emptySet(),
+                                policy = ExistingPolicy.REPLACE
+                            )
+                        )
+                    }
+                )
+                go.complete(Unit)
+                racers.awaitAll()
+            }
+
+            // The replacement does not carry the tag: whatever the order of the two
+            // operations was, the replacement must survive the cancellation.
+            assertEquals(
+                TaskState.Enqueued,
+                engine.observeState("job").first(),
+                "round $round: a registration without the tag was cancelled"
+            )
+        }
+    }
+
+    @Test
+    fun `a cancel-by-worker-key never cancels a registration that changed its worker`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        repeat(20) { round ->
+            engine.schedule(
+                plan(schedule = hourly, workerKey = "first", policy = ExistingPolicy.REPLACE)
+            )
+            runBlocking {
+                val go = CompletableDeferred<Unit>()
+                val racers = listOf(
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.cancelByWorkerKey("first")
+                    },
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.schedule(
+                            plan(
+                                schedule = hourly,
+                                workerKey = "second",
+                                policy = ExistingPolicy.REPLACE
+                            )
+                        )
+                    }
+                )
+                go.complete(Unit)
+                racers.awaitAll()
+            }
+
+            assertEquals(
+                TaskState.Enqueued,
+                engine.observeState("job").first(),
+                "round $round: a registration with another worker was cancelled"
+            )
+        }
+    }
+
+    @Test
+    fun `a cancel-all racing a registration leaves one loop`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        runBlocking {
+            val go = CompletableDeferred<Unit>()
+            val racers = listOf(
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.cancelAll()
+                },
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.schedule(plan(schedule = hourly))
+                }
+            )
+            go.complete(Unit)
+            racers.awaitAll()
+        }
+
+        advanceTimeBy(2.hours + 1.minutes)
+        runCurrent()
+
+        assertTrue(runner.runs.get() <= 2, "the race left more than one loop running: " + runner.runs.get())
+    }
+
+    // ── The plan of a running execution ────────────────────────────────────────────
+
+    @Test
+    fun `an update during a retry does not change the worker of the running execution`() = runTest {
+        val seen = mutableListOf<String>()
+        val runner = JvmTaskRunner { _, workerKey, inputJson, _ ->
+            seen += "$workerKey/$inputJson"
+            if (seen.size == 1) WorkerResult.Retry("again", delayMs = 60_000) else WorkerResult.Success()
+        }
+        val engine = engineFor(this, runner)
+        engine.schedule(
+            plan(
+                schedule = JvmSchedule.OneShot(delayMs = 0),
+                workerKey = "first",
+                inputJson = "one"
+            )
+        )
+        runCurrent()
+        assertEquals(1, seen.size, "the first attempt did not run")
+
+        // The retry waits in the backoff: the plan is updated in the meantime.
+        engine.schedule(
+            plan(
+                schedule = JvmSchedule.OneShot(delayMs = 0),
+                workerKey = "second",
+                inputJson = "two",
+                policy = ExistingPolicy.UPDATE
+            )
+        )
+        advanceTimeBy(2.minutes)
+        runCurrent()
+
+        // The retry belongs to the execution that is in flight: it runs the same worker with
+        // the same input, not the worker of the update.
+        assertEquals(
+            listOf("first/one", "first/one"),
+            seen,
+            "the retry of an execution ran another worker"
+        )
+    }
+
+    @Test
+    fun `the next execution of a recurring task uses the updated worker`() = runTest {
+        val seen = mutableListOf<String>()
+        val runner = JvmTaskRunner { _, workerKey, _, _ ->
+            seen += workerKey
+            WorkerResult.Success()
+        }
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 60_000), workerKey = "first"))
+        runCurrent()
+        assertEquals(listOf("first"), seen)
+
+        engine.schedule(
+            plan(
+                schedule = JvmSchedule.Periodic(intervalMs = 60_000),
+                workerKey = "second",
+                policy = ExistingPolicy.UPDATE
+            )
+        )
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(
+            listOf("first", "second"),
+            seen,
+            "the next execution did not use the updated worker"
+        )
     }
 }

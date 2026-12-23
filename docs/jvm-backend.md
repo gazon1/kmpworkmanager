@@ -22,8 +22,9 @@ What the backend does guarantee, for as long as the process lives:
 | Guarantee | Meaning |
 | --- | --- |
 | One loop per task identity | Recurring loops are keyed by task id; registering the same id again replaces the loop instead of adding a second one. |
-| `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an existing task id does not reset its schedule. |
-| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A second call while a run is in flight is satisfied by that run. |
+| `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an *active* task id does not reset its schedule. A task that succeeded, failed or was cancelled is not an active schedule any more - `KEEP` arms it again. |
+| `UPDATE` changes the payload | `ExistingPolicy.UPDATE` on an active task id changes the payload without resetting its timer. It applies to the runs that come next - never to the execution that is already running, and never to its retries. |
+| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A run-now asked for while a recurring execution is in flight is queued behind it; a run-now asked for while another run-now is in flight is satisfied by it. |
 | One execution per task | A task id is never executed twice at the same time - not by two run-nows, not by a run-now next to the recurring loop, and not across a replacement. |
 | Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
 | Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
@@ -49,7 +50,7 @@ table: an absent capability means the operation is rejected with
 | `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
 | `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | One-time tasks start without waiting for a scheduler tick. |
 | `TASK_TAGS` | `GUARANTEED` | Tags are held in memory for the lifetime of the process. |
-| `TASK_DEADLINE` | `BEST_EFFORT` | A task whose deadline passed is skipped instead of executed. |
+| `TASK_DEADLINE` | `BEST_EFFORT` | A task whose deadline passed is skipped instead of executed - a run-now does not start it either. |
 | `TASK_CANCELLATION` | `BEST_EFFORT` | Cancels the loop and requests cooperative cancellation of a running worker. |
 | `ALL_TASK_CANCELLATION` | `BEST_EFFORT` | Cancels every task this backend registered. |
 | `TAG_CANCELLATION` | `BEST_EFFORT` | Cancels the tasks carrying the tag, in memory. |
@@ -143,8 +144,12 @@ The rules a caller can rely on:
   length of the gap.
 - **A repeated local time runs at the first pass.** In a zone that repeats 02:00 to 03:00, a
   daily 02:30 task runs at the first 02:30, not at the second one an hour later.
-- **Missed boundaries are not replayed.** The next boundary is derived from now, so a machine
-  that slept through two boundaries runs the task once at the next one - not three times.
+- **Missed boundaries are not replayed, but a pending timer may fire late.** The scheduler
+  never builds a backlog: a wall clock that jumps forward while the timer is still waiting does
+  not replay the boundaries it passed. The timer that was already pending fires once -
+  possibly after the wall-clock boundary it was armed for - and the boundary after that run is
+  derived from the clock of that moment. A JVM or an operating system that suspends the process
+  for hours therefore produces one late run, not a burst and not a lost day.
 - **The successor is derived after the run.** A run that takes longer than the period does not
   move the next boundary: the boundary stays on the wall clock.
 - **`KEEP` keeps the boundary.** Re-arming the same id under `KEEP` keeps the existing loop
@@ -164,10 +169,24 @@ What a caller sees:
 | Situation | What happens |
 | --- | --- |
 | The task is waiting for its next period | The worker runs at once. The recurring schedule is not touched. |
-| An execution of the task is already in flight - the recurring loop's or an earlier run-now's | The request is **coalesced** into that execution: no second execution starts, and the running one satisfies the request. The call still succeeds. |
-| Several run-nows arrive during one execution | All of them are coalesced into that one execution; the worker runs once. |
+| A **recurring** execution of the task is in flight | The request is **queued**: no second execution starts next to it, and the queued run starts as soon as the recurring execution is over. The call still succeeds. |
+| Several run-nows arrive during one recurring execution | They are coalesced into one queued run: the worker runs once more, after the recurring execution is over. |
+| A **run-now** of the task is in flight | The request is **coalesced** into that run: the worker runs once, and the running one satisfies the request. |
 | The task was cancelled | The call is refused: a cancelled task stays cancelled. |
+| The deadline of the task has passed | The call is refused with `BackendResult.Rejected(DEADLINE_ALREADY_PASSED)`. |
 | The backend is closed | The call is refused with `BackendResult.Rejected(BACKEND_NOT_READY)`. |
+
+A run-now during a *recurring* execution is not satisfied by that execution: the recurring
+worker may already have read its data, and the request would be lost until the next period.
+The request is therefore queued - exactly one queued run, no matter how many run-nows arrive -
+and it starts as soon as the recurring execution is over. The queued run never runs next to the
+execution it was queued behind, and a cancellation, a replacement and a close drop it. Neither
+the interval nor the calendar boundary is moved by any of it.
+
+The deadline of the task applies to a run-now as well: a task whose deadline has passed is stale
+work, and a run-now does not start it. The deadline is checked again right before the worker
+starts, because the time can pass between the call and the start; a task that got stale in
+between is skipped and shows up in the history as a skip.
 
 The other side of the rule is a recurring execution that wakes up while a run-now is in
 flight: it waits for that run instead of running the worker a second time at the same moment.
@@ -199,6 +218,11 @@ The backend owns a `SupervisorJob` that is a child of the caller's job when one 
 and it reuses the caller's dispatcher. Cancelling a child job never cancels the parent, so
 `close()` cannot take the caller's scope down with it. A failing worker is contained by the
 supervisor: it is recorded and retried, and the other loops keep running.
+
+The caller's scope is also the lifetime of the backend's work: cancelling it cancels the
+backend's loops with it. The backend then refuses new work with
+`BackendResult.Rejected(BACKEND_NOT_READY)` instead of handing out a receipt for a task that
+can never run. The backend never cancels the caller's scope itself.
 
 ## See also
 

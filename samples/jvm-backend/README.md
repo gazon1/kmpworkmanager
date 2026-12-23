@@ -18,9 +18,10 @@ It needs a JDK and requires neither Android SDK nor Apple tooling.
 
 The test exercises the published backend through the public SPI: a one-time task runs in
 the consumer's process, a periodic task runs immediately and keeps its schedule,
-`runNow` executes a scheduled task without touching its schedule, an operating-system
-constraint is rejected as unsupported instead of being ignored, and closing the backend
-leaves a caller-owned scope alive.
+`runNow` executes a scheduled task without touching its schedule, a run-now asked for while a
+recurring execution is in flight is queued behind it and produces exactly one more run
+afterwards, an operating-system constraint is rejected as unsupported instead of being
+ignored, and closing the backend leaves a caller-owned scope alive.
 
 ## Calendar recurrence
 

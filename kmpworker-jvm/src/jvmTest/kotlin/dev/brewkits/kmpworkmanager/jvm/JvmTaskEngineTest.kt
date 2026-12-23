@@ -368,4 +368,159 @@ class JvmTaskEngineTest {
 
         assertEquals(beforeClose, runner.runs, "the loop kept running after close()")
     }
+
+    // ── A terminal registration is not an active schedule ──────────────────────────
+
+    @Test
+    fun `a finished task is armed again by a keep`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        // The task is over: a KEEP keeps an *active* registration, not a finished one.
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0), policy = ExistingPolicy.KEEP))
+        runCurrent()
+
+        assertEquals(2, runner.runs, "the finished task was not armed again")
+    }
+
+    @Test
+    fun `a failed task is armed again by a keep`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Failure("nope") }
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0), policy = ExistingPolicy.KEEP))
+        runCurrent()
+
+        assertEquals(2, runner.runs, "the failed task was not armed again")
+    }
+
+    @Test
+    fun `a cancelled task is armed again by a keep`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+        engine.cancel("job")
+
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0), policy = ExistingPolicy.KEEP))
+        runCurrent()
+
+        assertEquals(1, runner.runs, "the cancelled task was not armed again")
+    }
+
+    @Test
+    fun `a finished task is armed again by an update`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0), policy = ExistingPolicy.UPDATE))
+        runCurrent()
+
+        assertEquals(2, runner.runs, "the finished task was not armed again")
+    }
+
+    @Test
+    fun `an active recurring task keeps its timer under a keep`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        advanceTimeBy(30.minutes)
+        runCurrent()
+        engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.KEEP))
+        advanceTimeBy(29.minutes)
+        runCurrent()
+
+        // The first run of the recurring task is at the end of the first hour - the KEEP did
+        // not push it back.
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the KEEP moved the timer of the recurring task")
+    }
+
+    // ── The plan of a running execution ────────────────────────────────────────────
+
+    @Test
+    fun `the plan of an execution does not change while it retries`() = runTest {
+        val seen = mutableListOf<String>()
+        val runner = JvmTaskRunner { _, workerKey, inputJson, _ ->
+            seen += "$workerKey/$inputJson"
+            if (seen.size == 1) WorkerResult.Retry("again", delayMs = 60_000) else WorkerResult.Success()
+        }
+        val engine = engineFor(this, runner)
+        engine.schedule(
+            JvmSinglePlan(
+                id = "job",
+                workerKey = "first",
+                inputJson = "one",
+                schedule = JvmSchedule.OneShot(delayMs = 0),
+                constraints = Constraints(),
+                tags = emptySet(),
+                deadlineEpochMillis = null,
+                policy = ExistingPolicy.KEEP
+            )
+        )
+        runCurrent()
+        assertEquals(1, seen.size)
+
+        // The update arrives while the retry waits in the backoff.
+        engine.schedule(
+            JvmSinglePlan(
+                id = "job",
+                workerKey = "second",
+                inputJson = "two",
+                schedule = JvmSchedule.OneShot(delayMs = 0),
+                constraints = Constraints(),
+                tags = emptySet(),
+                deadlineEpochMillis = null,
+                policy = ExistingPolicy.UPDATE
+            )
+        )
+        advanceTimeBy(2.minutes)
+        runCurrent()
+
+        assertEquals(
+            listOf("first/one", "first/one"),
+            seen,
+            "the retry of an execution ran another worker"
+        )
+    }
+
+    // ── The deadline of a run-now ──────────────────────────────────────────────────
+
+    @Test
+    fun `a run-now of a task whose deadline passed is refused`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+        engine.schedule(
+            JvmSinglePlan(
+                id = "job",
+                workerKey = "worker",
+                inputJson = null,
+                schedule = JvmSchedule.OneShot(delayMs = 0),
+                constraints = Constraints(),
+                tags = emptySet(),
+                deadlineEpochMillis = 1L,
+                policy = ExistingPolicy.KEEP
+            )
+        )
+        runCurrent()
+        assertEquals(0, runner.runs, "a task past its deadline ran")
+
+        assertEquals(
+            JvmImmediateResult.DEADLINE_PASSED,
+            engine.runNow("job"),
+            "a run-now started a task past its deadline"
+        )
+        runCurrent()
+        assertEquals(0, runner.runs, "a run-now started a task past its deadline")
+    }
 }

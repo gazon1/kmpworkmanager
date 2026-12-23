@@ -33,6 +33,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.concurrent.Volatile
 
@@ -267,6 +269,7 @@ class JvmBackend(
         // cannot honour is refused as a whole, before a single worker is armed.
         request.steps.flatten().forEach { task ->
             unsupportedConstraint(task.constraints ?: Constraints())?.let { return it }
+            invalidMergeInput(task)?.let { return it }
         }
         val plan = JvmChainPlan(
             id = request.id,
@@ -295,6 +298,24 @@ class JvmBackend(
         deadlineMs = deadlineMs,
         mergeOutputFromPreviousStep = mergeOutputFromPreviousStep
     )
+
+    /**
+     * The input of a step that merges the output of the previous step has to be a JSON object.
+     *
+     * A malformed input - or one that is not an object at all - would be turned into an empty
+     * object by the merge, and the caller's data would be lost without a word. Such a request
+     * is refused here, at the boundary, before a single worker of the chain is armed.
+     */
+    private fun invalidMergeInput(task: TaskRequest): BackendResult.Rejected? {
+        if (!task.mergeOutputFromPreviousStep) return null
+        val input = task.inputJson ?: return null
+        val element = runCatching { Json.parseToJsonElement(input) }.getOrNull()
+        if (element is JsonObject) return null
+        return BackendResult.Rejected(
+            RejectionReason.INVALID_REQUEST,
+            "The input of a step that merges the previous output has to be a JSON object"
+        )
+    }
 
     /**
      * Arms a task that repeats at a wall-clock time - "every day at 03:00", "every Monday at
@@ -384,6 +405,9 @@ class JvmBackend(
         notReady()?.let { return it }
         return when (engine.runNow(taskId)) {
             JvmImmediateResult.STARTED -> BackendResult.Success(Unit)
+            // The run is queued behind the recurring execution that is in flight: it starts
+            // as soon as that execution is over.
+            JvmImmediateResult.QUEUED -> BackendResult.Success(Unit)
             JvmImmediateResult.ALREADY_RUNNING -> BackendResult.Success(Unit)
             JvmImmediateResult.UNKNOWN ->
                 BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "No task registered with id '$taskId'")
@@ -391,6 +415,13 @@ class JvmBackend(
             // the caller already observed.
             JvmImmediateResult.CANCELLED ->
                 BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task '$taskId' was cancelled")
+            // The deadline of the request applies to a run-now as well: work that is already
+            // stale must not start.
+            JvmImmediateResult.DEADLINE_PASSED ->
+                BackendResult.Rejected(
+                    RejectionReason.DEADLINE_ALREADY_PASSED,
+                    "The deadline of task '$taskId' has passed"
+                )
             // A closed backend starts no new work: the run would outlive the close.
             JvmImmediateResult.CLOSED ->
                 BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY, "The backend was closed")
@@ -433,8 +464,15 @@ class JvmBackend(
 
     // ── Internals ─────────────────────────────────────────────────────────────────
 
+    /**
+     * Whether the backend can take work at all.
+     *
+     * The backend-owned job is a child of the caller's job when the caller supplied a scope,
+     * so it dies with the caller's scope. A backend whose scope is gone cannot run anything:
+     * it says so instead of handing out a receipt for work that will never happen.
+     */
     private fun notReady(): BackendResult.Rejected? =
-        if (closed || executionHost == null) {
+        if (closed || executionHost == null || !backendJob.isActive) {
             BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
         } else {
             null

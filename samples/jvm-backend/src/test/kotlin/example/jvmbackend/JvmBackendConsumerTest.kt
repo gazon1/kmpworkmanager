@@ -132,16 +132,18 @@ class JvmBackendConsumerTest {
     }
 
     @Test
-    fun `a run-now during an in-flight execution is coalesced into that execution`() = runBlocking {
+    fun `a run-now during a recurring execution is queued behind it`() = runBlocking {
         val started = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
         val release = CountDownLatch(1)
         val runs = AtomicInteger(0)
         val backend = JvmBackend()
         val runtime = BackendRuntime.create(
             backend = backend,
             workerFactory = SampleWorkerFactory {
-                runs.incrementAndGet()
+                val count = runs.incrementAndGet()
                 started.complete(Unit)
+                if (count > 1) second.complete(Unit)
                 // The worker stays inside the backend until the test lets it go, so the
                 // run-nows below arrive while an execution is really in flight.
                 release.await()
@@ -157,10 +159,17 @@ class JvmBackendConsumerTest {
             )
             withTimeout(10_000) { started.await() }
 
-            // The worker is in flight: both run-nows are coalesced into that execution.
+            // The recurring execution is in flight: the run-nows are queued behind it - no
+            // second execution starts next to the running one.
             assertIs<BackendResult.Success<*>>(backend.runNow("sync-periodic"))
             assertIs<BackendResult.Success<*>>(backend.runNow("sync-periodic"))
             assertEquals(1, runs.get(), "a run-now executed the worker twice at once")
+
+            // Once the recurring execution is over, the two run-nows produce exactly one
+            // more run.
+            release.countDown()
+            withTimeout(10_000) { second.await() }
+            assertEquals(2, runs.get(), "the queued run-nows did not coalesce into one run")
         } finally {
             release.countDown()
             runtime.close()

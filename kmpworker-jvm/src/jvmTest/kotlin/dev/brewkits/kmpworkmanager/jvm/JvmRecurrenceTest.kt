@@ -546,4 +546,128 @@ class JvmRecurrenceTest {
             "the periodic task moved to a calendar boundary"
         )
     }
+
+    @Test
+    fun `a wall clock that jumps forward does not replay the boundaries it passed`() = runTest {
+        // The wall clock and the coroutine timer are two different things. The clock can jump
+        // - a machine that was suspended, an NTP correction - while the timer that was armed
+        // is still waiting. The backend does not turn that jump into a burst: the timer that
+        // was already pending fires once, and the boundaries the clock passed are gone.
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        // The wall clock jumps three days and one hour forward. The timer was armed for 03:00
+        // and is still waiting for it.
+        clock.offsetMs = 3.days.inWholeMilliseconds + 1.hours.inWholeMilliseconds
+        runCurrent()
+        assertEquals(0, runner.runs, "the jump replayed the boundaries it passed")
+
+        // The pending timer fires once - one run, not four.
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs, "the pending timer did not fire exactly once")
+
+        // The run happened an hour after the wall-clock boundary of that day: the timer that
+        // was already pending cannot be moved back, so the run is late. What it must not do
+        // is produce a second run for the boundary that was passed.
+        assertEquals(
+            epochMs("1970-01-04T04:00:00Z"),
+            clock.millis(),
+            "the run happened at another moment than the one the pending timer produced"
+        )
+    }
+
+    @Test
+    fun `the boundary after a late run is derived from the current clock`() = runTest {
+        // The next boundary is calculated from the clock when the run is over - not from the
+        // boundary that was pending when the timer was armed. A machine that slept does not
+        // come back with a backlog: the next boundary is the next one after the run.
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        clock.offsetMs = 3.days.inWholeMilliseconds + 1.hours.inWholeMilliseconds
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runner.runs)
+
+        // The clock says 1970-01-04T04:00, so the next boundary is 1970-01-05T03:00 - 23
+        // hours later, not the 24 hours an interval would have produced.
+        advanceTimeBy(22.hours + 59.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task ran before the next boundary")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs, "the next boundary was not derived from the current clock")
+    }
+
+    @Test
+    fun `a run-now does not move the wall-clock boundary`() = runTest {
+        // A run-now is a delivery on request; it does not touch the calendar. The boundary
+        // stays where it was.
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"))
+        runCurrent()
+        assertEquals(1, runner.runs, "the run-now did not run the worker")
+
+        // The boundary of the day is still the boundary of the day.
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(2, runner.runs, "the boundary moved because of the run-now")
+    }
+
+    @Test
+    fun `a run-now during a recurrence run is queued and the boundary stays`() = runTest {
+        // The recurring worker is still reading its data, so the run-now is queued behind it
+        // and runs exactly once afterwards. The calendar boundary is not moved by either of
+        // the two runs.
+        val gate = CompletableDeferred<Unit>()
+        var runs = 0
+        val runner = JvmTaskRunner { _, _, _, _ ->
+            runs++
+            if (runs == 1) gate.await()
+            WorkerResult.Success()
+        }
+        val clock = VirtualClock(testScheduler)
+        val engine = engineFor(this, runner, clock)
+
+        engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
+        runCurrent()
+
+        advanceTimeBy(3.hours)
+        runCurrent()
+        assertEquals(1, runs, "the task did not run at its boundary")
+
+        // The recurring run is still in flight: the run-now is queued behind it.
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        runCurrent()
+        assertEquals(1, runs, "the queued run started next to the running one")
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(2, runs, "the queued run did not start after the recurring run")
+
+        // The next boundary is still the next 03:00.
+        advanceTimeBy(23.hours + 59.minutes)
+        runCurrent()
+        assertEquals(2, runs, "the task ran before the next boundary")
+
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(3, runs, "the next boundary was lost")
+    }
 }

@@ -78,7 +78,9 @@ if it really implements the recurrence.
   instants, so the ambiguous hour of a fall-back day cannot produce an instant in the past.
 - **Missed occurrences are not replayed.** The next occurrence is derived from *now*, so a
   machine that was asleep for three days runs the task once at the next boundary. Replaying the
-  missed ones would turn a weekend into a burst of work.
+  missed ones would turn a weekend into a burst of work. The timer that was already pending may
+  still fire late - it cannot be moved back - but it fires once, and the occurrence after that
+  run is derived from the clock of that moment.
 - **The zone is explicit.** A wall-clock time without a zone is not a time. The zone travels with
   the request; a consumer that wants the schedule to follow another zone re-arms the task with
   that zone rather than relying on the host's default.
@@ -90,9 +92,14 @@ if it really implements the recurrence.
 A backend realises a recurrence as a one-shot plus a successor: it asks Core when the next
 occurrence is, waits for it, runs the worker, and asks again afterwards. The successor is
 computed *after* the run, so the next occurrence is not lost while the task is still running, and
-it is computed from the current time, so a long run shifts the boundary instead of producing a
-catch-up burst. The `KEEP` policy keeps the existing loop and its boundary; `REPLACE` invalidates
-the old generation and arms a new one.
+it is computed from the current time, so the boundary stays on the wall clock and a long gap
+produces one run instead of a catch-up burst. The `KEEP` policy keeps the existing loop and its
+boundary; `REPLACE` invalidates the old generation and arms a new one.
+
+The timer is an ordinary coroutine timer: it measures elapsed time, and it is not re-checked
+against the wall clock before the worker starts. A machine whose clock jumped forward while the
+timer was pending therefore sees one late run - never a burst of the boundaries it passed, and
+never a lost occurrence afterwards.
 
 Core's calculation never enqueues, persists, retries, starts a worker or manages a lifecycle.
 
@@ -115,7 +122,8 @@ Core's calculation never enqueues, persists, retries, starts a worker or manages
 - The daylight-saving cases run against `Europe/Berlin`: the skipped hour of the spring-forward
   transition and the repeated hour of the fall-back transition, in both directions.
 - The orchestration layer - the JVM backend - proves that the successor is re-derived after a
-  run, that a long gap produces one run and not a burst, that `KEEP` keeps the boundary and that
+  run, that a long gap produces one run and not a burst, that a wall clock that jumps forward
+  independently of the timer produces no catch-up burst, that `KEEP` keeps the boundary and that
   a cancellation stops the recurrence.
 
 ## Versioning
