@@ -216,9 +216,10 @@ kept changing).
 
 **`UPDATE` never creates a registration.** If the id is not registered, there is no schedule to
 preserve and no payload to update: the request is refused with `NOT_FOUND` and the table stays
-empty (`SchedulingPolicyTest > UPDATE on a missing one-time registration reports NOT_FOUND and
-creates nothing`, `PeriodicUpdateTest > an update of an unknown id reports NOT_FOUND and creates
-nothing`). `REPLACE` is the operation that creates a registration whose predecessor is gone.
+empty (`PeriodicUpdateTest > an update of an unknown one-time id reports NOT_FOUND and creates
+nothing`, `PeriodicUpdateTest > an update of an unknown id reports NOT_FOUND and creates
+nothing`). `REPLACE` is the operation that creates a registration whose predecessor is gone
+(`SchedulingPolicyTest > REPLACE on a missing registration creates it`).
 
 **What is still not claimed.** This is a conditional write on the engine's own table, so it depends
 on the engine's schema and versioning rules and must be re-checked when the engine version changes.

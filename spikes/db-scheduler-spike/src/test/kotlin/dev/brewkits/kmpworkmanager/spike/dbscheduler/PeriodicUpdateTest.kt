@@ -40,6 +40,19 @@ class PeriodicUpdateTest {
         policy = policy,
     )
 
+    private fun oneTime(
+        id: String,
+        input: String,
+        policy: ExistingPolicy,
+        initialDelayMs: Long = 0,
+    ) = BackendTaskRequest(
+        id = id,
+        trigger = TaskTrigger.OneTime(initialDelayMs = initialDelayMs),
+        workerKey = "worker",
+        inputJson = input,
+        policy = policy,
+    )
+
     @Test
     fun `an update keeps the execution time the scheduler moved forward`() {
         val dir = SpikeSupport.freshDir("update-stale-time")
@@ -223,6 +236,33 @@ class PeriodicUpdateTest {
             assertEquals(
                 0,
                 backend.rawRows().count { it.taskInstance == "update-unknown-1" },
+                "UPDATE must not create a registration",
+            )
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
+    fun `an update of an unknown one-time id reports NOT_FOUND and creates nothing`() {
+        // UPDATE changes an existing registration; it is not an enqueue. If the id is not
+        // registered, there is nothing to update and nothing may be created - for a one-time
+        // registration exactly as for a periodic one.
+        val dir = SpikeSupport.freshDir("update-unknown-one-time")
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
+        try {
+            val outcome = backend.enqueue(
+                oneTime("update-unknown-one-time-1", "{\"v\":1}", ExistingPolicy.UPDATE, initialDelayMs = 600_000)
+            )
+
+            assertFalse(
+                outcome.scheduled,
+                "UPDATE changes an existing registration, it is not an enqueue",
+            )
+            assertEquals(DurableSpikeBackend.REJECTION_NOT_FOUND, outcome.rejection)
+            assertEquals(
+                0,
+                backend.rawRows().count { it.taskInstance == "update-unknown-one-time-1" },
                 "UPDATE must not create a registration",
             )
         } finally {

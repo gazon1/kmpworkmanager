@@ -15,9 +15,14 @@ import kotlin.test.assertTrue
  * Cancellation by the user id.
  *
  * The SPI cancels by id (`PlatformBackend.cancel(id)`), which carries no trigger. The adapter
- * therefore cancels every registration of the id - including a row under a task name it does not
- * own - and may only report a cancel as successful when nothing is registered under the id any
- * more.
+ * therefore looks the id up in the table and cancels only the registrations that belong to it,
+ * that is the rows under `DurableSpikeBackend.WORK_TASK`. A registration under a task name the
+ * adapter does not own is a foreign registration: it is never cancelled, and its presence makes
+ * the operation refuse with `FOREIGN_REGISTRATION` before any row of that id is removed - a
+ * mixed owned and foreign registration is therefore not partially cancelled either.
+ *
+ * A cancel is only reported as successful when the engine really removed a registration during
+ * this call; a registration that had already gone is reported as `NOT_FOUND`.
  */
 class CancellationTest {
 
