@@ -90,10 +90,22 @@ interface BackendRuntime {
             telemetry: TelemetryHook? = null,
             scope: CoroutineScope? = null
         ): BackendRuntime {
-            val runtime = RuntimeImpl(
-                backend, workerFactory, configuration, logger, eventStore, telemetry = telemetry, ownerScope = scope
-            )
+            // The ownership is claimed before the runtime exists: a runtime that is created
+            // for a backend that is already owned must not leave anything behind. The
+            // runtime registers a child job in the caller-owned scope, and that job would
+            // stay active in the scope of a runtime that never came up.
             BackendOwnership.acquire(backend)
+            val runtime = try {
+                RuntimeImpl(
+                    backend, workerFactory, configuration, logger, eventStore,
+                    telemetry = telemetry, ownerScope = scope
+                )
+            } catch (cause: Throwable) {
+                // The runtime could not be created, so nobody owns the backend any more.
+                // The construction failure stays the primary error.
+                BackendOwnership.release(backend)
+                throw cause
+            }
             try {
                 runtime.start()
             } catch (cause: Throwable) {
@@ -448,8 +460,26 @@ internal class RuntimeImpl(
         }
 
         cleanup.exceptionOrNull()?.let { cause ->
-            if (cause is CancellationException || cause !is Exception || outcome is WorkerResult.Success) {
+            // A real cancellation and a fatal error are not a worker failure: they are
+            // propagated as they are.
+            if (cause is CancellationException || cause !is Exception) {
                 throw cause
+            }
+            if (outcome is WorkerResult.Success) {
+                // The worker ran successfully, but its cleanup failed: the run is a failure,
+                // and it keeps the duration that was measured for doWork(). The cleanup is
+                // not part of the measurement, but the failure must not throw the measured
+                // duration away.
+                runCatching {
+                    backendLogger.log(
+                        Logger.Level.WARN, "KmpWorkManager", "Worker '${request.workerKey}' close failed", cause
+                    )
+                }
+                return WorkerExecution(
+                    WorkerResult.Failure(cause.message ?: "Worker execution failed"),
+                    durationMs,
+                    workerStarted = true
+                )
             }
             // An already failed or retryable execution keeps its outcome even if cleanup fails.
             runCatching {

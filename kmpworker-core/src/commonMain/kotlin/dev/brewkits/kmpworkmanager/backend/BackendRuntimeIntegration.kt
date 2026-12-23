@@ -30,6 +30,9 @@ interface BackendRuntimeIntegration : BackendRuntime {
 
     @InternalKmpWorkManagerApi
     companion object {
+        // TooGenericExceptionCaught: the construction of the runtime may fail with any
+        // exception, and the ownership must be released in that case.
+        @Suppress("TooGenericExceptionCaught")
         fun prepare(
             backend: PlatformBackend,
             workerFactory: WorkerFactory,
@@ -38,13 +41,20 @@ interface BackendRuntimeIntegration : BackendRuntime {
             completionEvents: SharedFlow<TaskCompletionEvent>,
             progressEvents: SharedFlow<TaskProgressEvent>
         ): BackendRuntimeIntegration {
-            val runtime = RuntimeImpl(
-                backend, workerFactory, configuration, logger,
-                externalCompletions = completionEvents, externalProgress = progressEvents
-            )
             // One backend instance per runtime, exactly like [BackendRuntime.create].
+            // The ownership is claimed before the runtime exists: a rejected runtime must
+            // not leave a child job behind in the caller-owned scope.
             BackendOwnership.acquire(backend)
-            return runtime
+            return try {
+                RuntimeImpl(
+                    backend, workerFactory, configuration, logger,
+                    externalCompletions = completionEvents, externalProgress = progressEvents
+                )
+            } catch (cause: Throwable) {
+                // The runtime could not be created, so nobody owns the backend any more.
+                BackendOwnership.release(backend)
+                throw cause
+            }
         }
     }
 }

@@ -530,14 +530,46 @@ class TelemetryOwnershipTest {
         }
     }
 
+    @Test
+    fun aFailingWorkerCleanupKeepsTheMeasuredDuration() = runTest {
+        val clock = FakeClock()
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val failingCleanupFactory = object : WorkerFactory {
+            override fun createWorker(workerClassName: String): Worker = object : Worker {
+                override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
+                    clock.advance(300)
+                    return WorkerResult.Success("done")
+                }
+
+                override fun close(): Unit = error("close failed")
+            }
+        }
+        val runtime = BackendRuntime.create(backend, failingCleanupFactory, telemetry = telemetry)
+        try {
+            val result = withClock(clock) {
+                backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
+            }
+            // The worker ran for 300 ms and its cleanup failed afterwards: the failure is
+            // reported, and the duration of the run is not thrown away with it.
+            assertIs<WorkerResult.Failure>(result)
+            assertEquals("close failed", result.message)
+            assertEquals(300L, telemetry.completed.single().durationMs)
+            assertEquals(300L, telemetry.failed.single().durationMs)
+            assertTrue(!telemetry.completed.single().success)
+        } finally {
+            runtime.close()
+        }
+    }
+
     /** Runs [block] with the runtime clock replaced by [clock]. */
-    private suspend fun withClock(clock: FakeClock, block: suspend () -> Unit) {
+    private suspend fun <T> withClock(clock: FakeClock, block: suspend () -> T): T {
         val originalSource = RuntimeClock.durationSource
         val originalEpoch = RuntimeClock.epochMillisProvider
         RuntimeClock.durationSource = clock
         RuntimeClock.epochMillisProvider = { clock.epochMillis }
         try {
-            block()
+            return block()
         } finally {
             RuntimeClock.durationSource = originalSource
             RuntimeClock.epochMillisProvider = originalEpoch

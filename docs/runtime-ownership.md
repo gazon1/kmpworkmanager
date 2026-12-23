@@ -12,7 +12,7 @@ Everything a runtime creates or is given for its exclusive use:
 
 | Object | Owner | Notes |
 |---|---|---|
-| Backend instance | The runtime | Claimed when the runtime is prepared, released when the runtime closes successfully. A second runtime that tries to claim a live instance is rejected with an `IllegalStateException`. The claim is compared by identity, never by `equals` or `hashCode`, so a backend with a mutable hash code is still released correctly |
+| Backend instance | The runtime | Claimed before the runtime is created, released when the runtime closes successfully. A second runtime that tries to claim a live instance is rejected with an `IllegalStateException`; a runtime that could not be created releases the claim again. The claim is compared by identity, never by `equals` or `hashCode`, so a backend with a mutable hash code is still released correctly |
 | Worker factory and worker instances | The runtime | Workers are resolved per execution and closed after `doWork`, including on failure |
 | `BackendConfiguration` | The runtime | Immutable; one runtime's configuration never affects another runtime |
 | Completion and progress event streams | The runtime | `completionEvents` and `progressEvents` are instance-scoped flows |
@@ -27,7 +27,7 @@ The runtime never closes or cancels these:
 
 | Object | Rule |
 |---|---|
-| Caller-supplied `CoroutineScope` | The runtime creates a child job inside it. Closing the runtime cancels that child job only; the caller's scope stays active |
+| Caller-supplied `CoroutineScope` | The runtime creates a child job inside it. Closing the runtime cancels that child job only; the caller's scope stays active. A rejected runtime creation leaves no child job behind |
 | Caller-supplied `EventStore` | The runtime writes to it and never closes or clears it |
 | Durable schedules | A backend close releases resources; it does not cancel or delete committed schedules. An explicit cancel operation removes them |
 | The runtime itself | The caller closes it. Closing is idempotent |
@@ -141,6 +141,10 @@ The duration reported to the telemetry hook is the duration of the `doWork()` ca
   not distort it and the duration is never negative.
 - The event timestamps stay wall-clock readings in Unix epoch milliseconds; a wall-clock
   reading and a duration are never mixed.
+- A cleanup that fails after a successful `doWork()` is reported as a failed run, and it
+  keeps the duration that was measured: the failure of the cleanup does not throw the
+  measurement of the run away. A cancellation and a fatal error stay fatal and are not
+  reported as a worker failure.
 
 ## 6. Legacy process-wide state
 

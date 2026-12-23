@@ -241,6 +241,28 @@ class RuntimeIsolationTest {
     }
 
     @Test
+    fun aRejectedRuntimeCreationLeavesNoChildJobInTheCallerScope() = runTest {
+        val backend = RecordingBackend()
+        val owner = BackendRuntime.create(backend, emptyFactory)
+        val callerJob = SupervisorJob()
+        val callerScope = CoroutineScope(callerJob + Dispatchers.Default)
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                BackendRuntime.create(backend, emptyFactory, scope = callerScope)
+            }
+            assertTrue(failure.message!!.contains("already owned"))
+            assertEquals(
+                emptyList(),
+                callerJob.children.toList(),
+                "A rejected runtime must not leave a child job in the caller-owned scope"
+            )
+        } finally {
+            owner.close()
+            callerJob.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun callerOwnedScopeIsNotCancelledWhenTheRuntimeCloses() = runTest {
         val callerJob = SupervisorJob()
         val callerScope = CoroutineScope(callerJob + Dispatchers.Default)
@@ -252,6 +274,25 @@ class RuntimeIsolationTest {
         } finally {
             callerJob.cancelAndJoin()
         }
+    }
+
+    @Test
+    fun aFailedRuntimeConstructionReleasesTheBackendOwnership() = runTest {
+        // A backend of a foreign SPI major cannot be used by this Core version, so the
+        // runtime cannot be constructed for it.
+        val backend = object : RecordingBackend() {
+            override val descriptor = BackendDescriptor(
+                BackendId("foreign-spi"), "Foreign SPI", BACKEND_SPI_MAJOR + 1
+            )
+        }
+        val failure = assertFailsWith<IllegalArgumentException> {
+            BackendRuntime.create(backend, emptyFactory)
+        }
+        assertTrue(failure.message!!.contains("requires SPI major"))
+        // The construction failed after the ownership was claimed, so the claim must be
+        // gone: the instance may be claimed again.
+        BackendOwnership.acquire(backend)
+        BackendOwnership.release(backend)
     }
 
     @Test
