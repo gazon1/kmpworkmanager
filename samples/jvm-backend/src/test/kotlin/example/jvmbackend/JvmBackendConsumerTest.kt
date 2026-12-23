@@ -7,6 +7,8 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.jvm.JvmBackend
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -122,6 +124,42 @@ class JvmBackendConsumerTest {
             val unsupported = assertIs<BackendResult.Unsupported>(result)
             assertEquals(BackendCapability.NETWORK_CONSTRAINTS, unsupported.capability)
         } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a run-now during an in-flight execution is coalesced into that execution`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val runs = AtomicInteger(0)
+        val backend = JvmBackend()
+        val runtime = BackendRuntime.create(
+            backend = backend,
+            workerFactory = SampleWorkerFactory {
+                runs.incrementAndGet()
+                started.complete(Unit)
+                // The worker stays inside the backend until the test lets it go, so the
+                // run-nows below arrive while an execution is really in flight.
+                release.await()
+            },
+        )
+        try {
+            runtime.operations.enqueue(
+                BackendTaskRequest(
+                    id = "sync-periodic",
+                    trigger = TaskTrigger.Periodic(intervalMs = 15 * 60 * 1000L, runImmediately = true),
+                    workerKey = "SyncWorker",
+                )
+            )
+            withTimeout(10_000) { started.await() }
+
+            // The worker is in flight: both run-nows are coalesced into that execution.
+            assertIs<BackendResult.Success<*>>(backend.runNow("sync-periodic"))
+            assertIs<BackendResult.Success<*>>(backend.runNow("sync-periodic"))
+            assertEquals(1, runs.get(), "a run-now executed the worker twice at once")
+        } finally {
+            release.countDown()
             runtime.close()
         }
     }

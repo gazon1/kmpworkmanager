@@ -34,7 +34,10 @@ try {
 `JvmBackend.runNow(taskId)` runs a registered task immediately without touching its
 schedule; a recurring task can be armed *and* run right away. A run-now asked for while an
 execution of that task is already in flight - the recurring loop's or an earlier run-now's -
-is satisfied by that execution instead of running the worker twice at once.
+is **coalesced** into that execution instead of running the worker twice at once. Several
+run-nows during one execution are all coalesced into that single execution. A recurring
+execution that wakes up while a run-now is in flight waits for it: a task id is never
+executed twice at the same time.
 
 ## What it does and does not do
 
@@ -70,6 +73,11 @@ nothing to implement here.
 The SPI trigger set is untouched by this: there is no `TaskTrigger.Daily` or
 `TaskTrigger.Weekly`, and the SPI major version is unchanged. When the Core contract lands,
 the backend consumes the Core helper and keeps owning the timer lifecycle.
+
+This is a **follow-up tracked in [#9](https://github.com/gazon1/kmpworkmanager/issues/9)**: the
+calendar recurrence of this backend waits for the Core contract, and the remaining work is a
+single integration step - consume the Core helper in the engine and map it onto the loop.
+Until then the backend publishes no calendar API at all.
 
 ## Samples and tests
 

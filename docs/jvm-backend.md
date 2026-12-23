@@ -24,6 +24,7 @@ What the backend does guarantee, for as long as the process lives:
 | One loop per task identity | Recurring loops are keyed by task id; registering the same id again replaces the loop instead of adding a second one. |
 | `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an existing task id does not reset its schedule. |
 | Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A second call while a run is in flight is satisfied by that run. |
+| One execution per task | A task id is never executed twice at the same time - not by two run-nows, not by a run-now next to the recurring loop, and not across a replacement. |
 | Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
 | Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
 | No catch-up burst | The next run is measured from the end of the previous one, so a machine that slept for a day does not fire a burst of catch-up runs. |
@@ -119,6 +120,37 @@ So the JVM backend schedules what the SPI can express: one-time, exact, windowed
 work, with a flex window. A consumer that needs "every day at 03:00 in this time zone" waits
 for the Core contract; when it lands, the backend consumes the Core helper and keeps owning
 the timer lifecycle.
+
+**Follow-up (tracked in [#9](https://github.com/gazon1/kmpworkmanager/issues/9)):** the
+calendar recurrence of this backend is *blocked on* the Core contract of #9. The work that
+remains is a single integration step - consume the Core helper in `JvmTaskEngine` and map it
+onto the loop - and it needs no change to the SPI, to the capabilities or to the publication.
+Until then the backend publishes no calendar API at all: there is nothing in the public API
+dump, in the samples or in the tests that a Core contract could contradict.
+
+## Run now
+
+`JvmBackend.runNow(id)` is the counterpart of a recurring schedule: "something changed
+locally, deliver it now". It runs a registered task without touching its schedule.
+
+The rule that makes it safe is **one execution per task**: a task id is never executed twice at
+the same time. That covers the recurring loop, the run-nows and a replacement - a worker of a
+replaced generation that is still winding down keeps the next execution waiting.
+
+What a caller sees:
+
+| Situation | What happens |
+| --- | --- |
+| The task is waiting for its next period | The worker runs at once. The recurring schedule is not touched. |
+| An execution of the task is already in flight - the recurring loop's or an earlier run-now's | The request is **coalesced** into that execution: no second execution starts, and the running one satisfies the request. The call still succeeds. |
+| Several run-nows arrive during one execution | All of them are coalesced into that one execution; the worker runs once. |
+| The task was cancelled | The call is refused: a cancelled task stays cancelled. |
+| The backend is closed | The call is refused with `BackendResult.Rejected(BACKEND_NOT_READY)`. |
+
+The other side of the rule is a recurring execution that wakes up while a run-now is in
+flight: it waits for that run instead of running the worker a second time at the same moment.
+The wait shifts the cadence of that one execution - the next period is measured from its end
+- and it never produces a catch-up burst.
 
 ## Time
 

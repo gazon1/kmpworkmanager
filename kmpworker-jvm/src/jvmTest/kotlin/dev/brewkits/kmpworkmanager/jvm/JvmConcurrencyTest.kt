@@ -24,6 +24,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -34,6 +35,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -142,6 +144,51 @@ class JvmConcurrencyTest {
                 release.await()
             } catch (cause: CancellationException) {
                 // The worker does not stop: it finishes its work and reports the result.
+            }
+            return WorkerResult.Success()
+        }
+    }
+
+    /**
+     * A worker that records how many of its invocations are alive at the same time.
+     *
+     * The invariant under test is "one task, one execution at a time". A runner that counts
+     * its own concurrency is what makes a violation observable: a peak above one means the
+     * engine ran the same task twice at once.
+     *
+     * A [stubborn] worker ignores the cancellation and finishes its work anyway, so the
+     * engine has to keep the next execution waiting for it.
+     */
+    private class ConcurrencyTrackingRunner(private val stubborn: Boolean = false) : JvmTaskRunner {
+        val alive = AtomicInteger(0)
+        val peak = AtomicInteger(0)
+        val runs = AtomicInteger(0)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs.incrementAndGet()
+            val now = alive.incrementAndGet()
+            peak.updateAndGet { previous -> maxOf(previous, now) }
+            started.complete(Unit)
+            try {
+                if (stubborn) {
+                    // A truly stubborn worker: the cancellation does not reach it, so it
+                    // stays alive until the test releases it.
+                    withContext(NonCancellable) { release.await() }
+                } else {
+                    release.await()
+                }
+            } catch (cause: CancellationException) {
+                if (!stubborn) throw cause
+                // A stubborn worker finishes its work anyway.
+            } finally {
+                alive.decrementAndGet()
             }
             return WorkerResult.Success()
         }
@@ -392,6 +439,169 @@ class JvmConcurrencyTest {
         runCurrent()
 
         assertEquals(1, runner.runs.get(), "two concurrent run-nows executed the worker twice")
+    }
+
+    @Test
+    fun `a run-now before the first execution starts the worker at once`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        // The recurring task waits an hour for its first run, so nothing is running yet.
+        engine.schedule(plan(schedule = hourly))
+
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the run-now did not start")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the run-now did not run the worker before the first period")
+    }
+
+    @Test
+    fun `repeated run-nows during one execution are coalesced into that execution`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the first run-now did not start")
+        runner.started.await()
+
+        // Every one of them arrives while the execution is in flight: they are all satisfied
+        // by that execution, and none of them starts a second one.
+        repeat(5) {
+            assertEquals(
+                JvmImmediateResult.ALREADY_RUNNING,
+                engine.runNow("job"),
+                "a run-now during an in-flight execution was not coalesced into it"
+            )
+        }
+
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the coalesced run-nows executed the worker more than once")
+    }
+
+    @Test
+    fun `a run-now after the execution finished starts a new execution`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the first run-now did not start")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs.get(), "the first run-now did not run the worker")
+
+        // The execution is over: the slot is free, so the next run-now is a new execution and
+        // not a coalesced one.
+        assertEquals(
+            JvmImmediateResult.STARTED,
+            engine.runNow("job"),
+            "a run-now after the execution finished was coalesced into the finished execution"
+        )
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(2, runner.runs.get(), "the run-now after the execution finished did not run the worker")
+    }
+
+    @Test
+    fun `a recurring execution waits for the run-now that holds the slot`() = runTest {
+        val runner = ConcurrencyTrackingRunner()
+        val engine = engineFor(this, runner)
+        // The first recurring run is an hour away, so the run-now below owns the slot when
+        // the recurring loop wakes up.
+        engine.schedule(plan(schedule = hourly))
+
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the run-now did not start")
+        runner.started.await()
+
+        // The recurring loop wakes up while the run-now is still in flight. It has to wait:
+        // the same task may not be executed twice at the same time.
+        advanceTimeBy(1.hours)
+        runCurrent()
+        assertEquals(1, runner.runs.get(), "the recurring execution ran while the run-now was in flight")
+
+        // The run-now is over, so the recurring execution gets the slot and runs.
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(2, runner.runs.get(), "the recurring execution did not run after the run-now finished")
+        assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")
+    }
+
+    @Test
+    fun `run-nows racing a recurring execution never overlap`() = runTest {
+        val runner = ConcurrencyTrackingRunner()
+        val engine = engineFor(this, runner)
+        // The recurring task runs at once: its worker is already inside the backend.
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        runner.started.await()
+
+        runBlocking {
+            val go = CompletableDeferred<Unit>()
+            val racers = (1..8).map {
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.runNow("job")
+                }
+            }
+            go.complete(Unit)
+            racers.awaitAll()
+        }
+
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the racing run-nows executed the worker more than once")
+        assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")
+    }
+
+    @Test
+    fun `a run-now during a running worker is cancelled with the task`() = runTest {
+        val runner = ParkingRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = hourly))
+        engine.runNow("job")
+        runner.started.await()
+
+        assertTrue(engine.cancel("job"), "the cancel of a registered task reported nothing")
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the worker kept running after the cancel")
+        assertTrue(
+            engine.history(10).none { it.status == ExecutionStatus.SUCCESS },
+            "a cancelled run-now was written to the history as a success"
+        )
+    }
+
+    @Test
+    fun `a replaced task is not executed while the worker it replaced is still running`() = runTest {
+        val runner = ConcurrencyTrackingRunner(stubborn = true)
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        // The task is replaced while its worker is still running. The old worker ignores the
+        // cancellation, so it is still alive when the new generation asks for the slot.
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0), policy = ExistingPolicy.REPLACE))
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(1, runner.runs.get(), "the replaced task ran while the old worker was still running")
+        assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")
+
+        // The old worker finishes: now the new generation may run.
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(2, runner.runs.get(), "the new generation never ran")
+        assertEquals(1, runner.peak.get(), "the task was executed twice at the same time")
     }
 
     @Test

@@ -14,6 +14,7 @@ import dev.brewkits.kmpworkmanager.utils.Logger
 import java.time.Clock
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -144,7 +145,10 @@ internal data class JvmChainPlan(
  * - **KEEP idempotency.** Re-scheduling an armed task keeps the existing loop: re-arming would
  *   restart its clock and silently move a daily task's boundary.
  * - **Immediate runs independent of the schedule.** A run-now does not touch the recurring
- *   schedule, and a second run-now while one is in flight is satisfied by the running one.
+ *   schedule, and a run-now while an execution is in flight is coalesced into it.
+ * - **One execution per task.** A task id is never executed twice at the same time - not by
+ *   two run-nows, not by a run-now next to the recurring loop, and not across a replacement.
+ *   The recurring execution that would overlap an in-flight run waits for it.
  * - **Generations.** Every re-arm and every cancellation moves a generation counter. A worker
  *   that is still winding down belongs to the generation it started in, and it may not write
  *   the state or the history of the task that replaced it.
@@ -176,15 +180,20 @@ internal class JvmTaskEngine(
         var immediate: Job? = null
 
         /**
-         * The executions of this task that are in flight right now, per generation.
+         * The execution of this task that is in flight right now, if any.
          *
-         * The count is what keeps one task from being executed twice at the same time: a
+         * The slot is what keeps one task from being executed twice at the same time: a
          * run-now asked for while the recurring loop is still running its worker is satisfied
-         * by that run instead of starting a second one. It is keyed by generation so that a
-         * replaced task - whose old worker may still be winding down - does not block the
-         * run-now of the task that replaced it.
+         * by that run instead of starting a second one, and a recurring execution that wakes
+         * up while a run-now is in flight waits for it.
+         *
+         * The slot belongs to the entry and not to the generation: a worker of a replaced
+         * generation that is still winding down keeps the next execution of the same task id
+         * waiting. A task id is therefore never executed twice at the same time - not by two
+         * run-nows, not by a run-now next to the recurring loop, and not across a
+         * replacement either.
          */
-        val activeRuns: MutableMap<Int, Int> = HashMap()
+        var inFlight: CompletableDeferred<Unit>? = null
 
         /**
          * Bumped on every re-arm and on every cancellation.
@@ -356,15 +365,21 @@ internal class JvmTaskEngine(
     /**
      * Runs [id] once, right now, without touching its schedule.
      *
-     * A second call while a run is in flight is satisfied by that run rather than starting a
-     * second one - the same idempotency the recurring path has. "In flight" covers the
-     * recurring loop's own execution as well: a run-now asked for while the recurring worker
-     * is still running is satisfied by it, so one task is never executed twice at once.
+     * A call made while an execution of the task is already in flight is **coalesced** into
+     * that execution: no second execution starts, and the running one satisfies the request.
+     * "In flight" covers the recurring loop's own execution as well, so a run-now asked for
+     * while the recurring worker is still running is satisfied by it - and a recurring
+     * execution that wakes up while a run-now is in flight waits for that run. A task id is
+     * never executed twice at the same time.
+     *
+     * A run-now asked for while the task is only *waiting* for its next period starts an
+     * execution at once; the recurring schedule is not touched.
      */
     fun runNow(id: String): JvmImmediateResult {
         val entry: Entry
         val job: Job
         val generation: Int
+        val token: CompletableDeferred<Unit>
         synchronized(lock) {
             if (closed) {
                 // A closed engine starts no new work: the job would outlive the close.
@@ -378,7 +393,7 @@ internal class JvmTaskEngine(
                 log(Logger.Level.INFO, "Task $id was cancelled; it is not run again")
                 return JvmImmediateResult.CANCELLED
             }
-            if ((entry.activeRuns[entry.generation] ?: 0) > 0) {
+            if (entry.inFlight != null) {
                 // An execution of this task is already in flight - the recurring loop's or an
                 // earlier run-now's. Starting a second one would run the same worker twice at
                 // the same time, so this request is satisfied by the running execution.
@@ -386,20 +401,21 @@ internal class JvmTaskEngine(
                 return JvmImmediateResult.ALREADY_RUNNING
             }
             generation = entry.generation
-            // The reservation is taken here, under the lock, and not inside the coroutine: the
-            // job is started lazily, so a second run-now arriving before the coroutine body
-            // runs would otherwise not see the first one and would start a second execution.
-            entry.activeRuns[generation] = (entry.activeRuns[generation] ?: 0) + 1
+            // The slot is taken here, under the lock, and not inside the coroutine: the job is
+            // started lazily, so a second run-now arriving before the coroutine body runs
+            // would otherwise not see the first one and would start a second execution.
+            token = CompletableDeferred()
+            entry.inFlight = token
             job = scope.launch(start = CoroutineStart.LAZY, context = CoroutineName("kmpworker-jvm-now-$id")) {
-                execute(entry, generation, immediate = true)
+                executeWithRetries(entry, generation, immediate = true)
             }
             entry.immediate = job
         }
-        // The reservation is released when the job completes - including the case where it was
+        // The slot is released when the job completes - including the case where it was
         // cancelled before its body ever ran, which would otherwise leave the task looking
         // busy for the rest of its life.
         job.invokeOnCompletion {
-            releaseRun(entry, generation)
+            releaseSlot(entry, token)
             synchronized(lock) {
                 if (entry.immediate === job) entry.immediate = null
             }
@@ -477,12 +493,13 @@ internal class JvmTaskEngine(
         when (val schedule = entry.plan.schedule) {
             is JvmSchedule.OneShot -> {
                 if (schedule.delayMs > 0) delay(schedule.delayMs)
-                execute(entry, generation, immediate = false)
+                runExclusive(entry, generation)
             }
 
             is JvmSchedule.Periodic -> {
                 var first = true
-                while (scope.isActive) {
+                var running = true
+                while (scope.isActive && running) {
                     // The first wait is the one the request asked for; every later wait is
                     // measured from the end of the previous run, so a long run shifts the
                     // cadence instead of producing a burst of catch-up runs afterwards.
@@ -490,47 +507,91 @@ internal class JvmTaskEngine(
                     first = false
                     if (wait > 0) delay(wait)
                     if (!scope.isActive) break
-                    execute(entry, generation, immediate = false)
+                    // A recurring execution that cannot take the slot waits for the execution
+                    // that holds it instead of running the worker a second time at the same
+                    // time. A task that was cancelled or replaced in the meantime does not
+                    // run at all.
+                    running = runExclusive(entry, generation)
                 }
             }
         }
         log(Logger.Level.DEBUG_LEVEL, "Task ${entry.id} loop finished")
     }
 
+    /**
+     * Runs the task while it holds the execution slot of its entry.
+     *
+     * The slot is taken *before* the run and given back after it. That is what makes the
+     * "one task, one execution at a time" invariant hold between the recurring loop and a
+     * run-now - and between two generations of the same task id.
+     *
+     * Returns false when the task must not run any more: it was cancelled, replaced or the
+     * engine was closed while the slot was being taken.
+     */
+    private suspend fun runExclusive(entry: Entry, generation: Int): Boolean {
+        val token = acquireSlot(entry, generation) ?: return false
+        try {
+            executeWithRetries(entry, generation, immediate = false)
+        } finally {
+            releaseSlot(entry, token)
+        }
+        return true
+    }
+
     // ── Execution ─────────────────────────────────────────────────────────────────
 
     /**
-     * Books one execution of [entry] as in flight.
+     * Takes the execution slot of [entry], waiting for the execution that holds it.
      *
-     * The reservation is what makes a run-now aware of a running worker even though the two
-     * are different coroutines.
+     * The check and the booking happen under the same lock, so a run-now and a recurring
+     * execution that arrive at the same time are ordered instead of interleaved: one of them
+     * gets the slot, the other waits for it.
+     *
+     * Returns null when the task must not run any more - it was cancelled, replaced, or the
+     * engine was closed.
      */
-    private fun reserveRun(entry: Entry, generation: Int) {
-        synchronized(lock) {
-            entry.activeRuns[generation] = (entry.activeRuns[generation] ?: 0) + 1
+    private suspend fun acquireSlot(entry: Entry, generation: Int): CompletableDeferred<Unit>? {
+        while (true) {
+            var waiting: CompletableDeferred<Unit>? = null
+            val token = synchronized(lock) {
+                if (closed || entry.cancelled || entry.generation != generation) return null
+                val current = entry.inFlight
+                if (current == null) {
+                    val fresh = CompletableDeferred<Unit>()
+                    entry.inFlight = fresh
+                    fresh
+                } else {
+                    waiting = current
+                    null
+                }
+            }
+            if (token != null) return token
+            // The slot is busy: the execution that holds it is either the recurring loop's own
+            // worker or a run-now. Waiting for it is what keeps the task single-threaded.
+            waiting!!.await()
         }
     }
 
-    /** Releases a reservation taken by [reserveRun]. */
-    private fun releaseRun(entry: Entry, generation: Int) {
-        synchronized(lock) {
-            val remaining = (entry.activeRuns[generation] ?: 0) - 1
-            if (remaining <= 0) entry.activeRuns.remove(generation) else entry.activeRuns[generation] = remaining
+    /**
+     * Gives the execution slot back, if it is still the one that was taken.
+     *
+     * The token makes the release idempotent: the completion handler of a run-now job and
+     * the `finally` of the loop may both release the same slot, and only the first one has
+     * an effect.
+     */
+    private fun releaseSlot(entry: Entry, token: CompletableDeferred<Unit>) {
+        val released = synchronized(lock) {
+            if (entry.inFlight === token) {
+                entry.inFlight = null
+                true
+            } else {
+                false
+            }
         }
+        if (released) token.complete(Unit)
     }
 
-    /** Runs the task, retrying while the outcome asks for it. */
-    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // The retry loop is the whole method.
-    private suspend fun execute(entry: Entry, generation: Int, immediate: Boolean) {
-        if (!immediate) reserveRun(entry, generation)
-        try {
-            executeWithRetries(entry, generation, immediate)
-        } finally {
-            if (!immediate) releaseRun(entry, generation)
-        }
-    }
-
-    /** The retry loop of [execute]. */
+    /** The retry loop of one execution: it repeats the worker while the outcome asks for it. */
     @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // The retry loop is the whole method.
     private suspend fun executeWithRetries(entry: Entry, generation: Int, immediate: Boolean) {
         var attempt = 0
