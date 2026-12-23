@@ -9,7 +9,7 @@
 [![CI](https://github.com/brewkits/kmpworkmanager/actions/workflows/build.yml/badge.svg)](https://github.com/brewkits/kmpworkmanager/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-**Background task scheduling for Kotlin Multiplatform — including the parts iOS makes hard.**
+**Background task scheduling for Android and JVM Desktop.**
 
 </div>
 
@@ -17,10 +17,22 @@
 
 ## Installation
 
+Android and JVM Desktop are the supported first-party platforms. The Android artifact
+includes the existing WorkManager/AlarmManager implementation. Independent JVM
+backends use the new [Core SPI and runtime](kmpworker-core/README.md); the built-in
+Desktop scheduler is tracked by #8. The legacy iOS documentation below describes
+earlier releases while the remaining sources are retired in #27–#29.
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-core:3.5.0") // JVM custom backend
+}
+```
+
 ```kotlin
 // build.gradle.kts
-commonMain.dependencies {
-    implementation("dev.brewkits:kmpworkmanager:3.5.0")          // core engine (no Ktor)
+androidMain.dependencies {
+    implementation("dev.brewkits:kmpworkmanager:3.5.0")          // Android engine (includes Core)
     // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
     implementation("dev.brewkits:kmpworkmanager-http:3.5.0")     // Ktor 3 HTTP workers
 }
@@ -51,7 +63,7 @@ class MyApplication : Application() {
 </details>
 
 <details>
-<summary><b>iOS setup</b></summary>
+<summary><b>Historical iOS setup (earlier releases)</b></summary>
 
 **1. AppDelegate**:
 
@@ -241,6 +253,12 @@ offers no ceiling.
 
 ## Why KMP WorkManager?
 
+The Android facade provides WorkManager and AlarmManager integration with the
+shared worker contracts, chains, cancellation, execution history and progress flows.
+Core exposes the capability-checked SPI to independent JVM backends.
+
+### Historical Android/iOS engine comparison
+
 Most KMP libraries wrap the happy path — iOS BGTaskScheduler is not just "a different API."
 It has a credit system that punishes apps overrunning their time budget, an opaque scheduling policy,
 and no recovery mechanism for incomplete work. Getting it wrong means your tasks silently stop running.
@@ -257,6 +275,20 @@ and no recovery mechanism for incomplete work. Getting it wrong means your tasks
 ---
 
 ## Triggers
+
+Core validates feature support using each backend's capabilities and returns
+explicit unsupported results. The built-in Android backend offers WorkManager and
+AlarmManager triggers, subject to their respective constraints and OS policies.
+
+| Trigger | Required SPI capability |
+|---------|-------------------------|
+| `OneTime(delayMs)` | `ONE_TIME` |
+| `Periodic(intervalMs)` | `PERIODIC` |
+| `Exact(epochMs)` | `EXACT_TIME` |
+| `Windowed(earliest, latest)` | `WINDOWED` |
+| `ContentUri(uri)` | `CONTENT_URI` |
+
+### Historical trigger mapping before the Core split
 
 | Trigger | Android | iOS | Notes |
 |---------|---------|-----|-------|
@@ -369,6 +401,17 @@ RFC 3986 UserInfo bypass and multi-`@` authority attacks are both handled. DNS r
 
 ## Testing
 
+Current Linux verification covers Core JVM tests, the standalone published
+consumer and Android unit/instrumented tests. Use the following commands to run
+the JVM consumer and Android unit tests.
+
+```sh
+./gradlew :kmpworker-core:build :kmpworker:testDebugUnitTest
+scripts/test-core-consumer.sh
+```
+
+The following test inventory describes the pre-Core-split release.
+
 ```
 1,505 tests across 8 source sets
 ```
@@ -464,7 +507,7 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 |---|---|
 | Kotlin | 2.1.0+ |
 | Android | 8.0+ (API 26) |
-| iOS | 13.0+ |
+| JVM Desktop (Core SPI) | JDK 17+ |
 | Gradle | 8.0+ |
 
 ---
@@ -472,7 +515,8 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 ## Contributing
 
 ```bash
-./gradlew :kmpworker:allTests   # all platforms must pass before opening a PR
+./gradlew :kmpworker-core:build :kmpworker:allTests
+scripts/test-core-consumer.sh
 ```
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/).

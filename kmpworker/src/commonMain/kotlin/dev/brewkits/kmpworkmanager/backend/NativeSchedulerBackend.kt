@@ -44,8 +44,9 @@ internal class NativeSchedulerBackend(
         }
         taskLimitation(request)?.let { return it }
         val window = request.trigger as? TaskTrigger.Windowed
-        val normalized = if (window != null && request.deadlineEpochMillis != null) {
-            request.copy(deadlineEpochMillis = minOf(request.deadlineEpochMillis, window.latest))
+        val deadline = request.deadlineEpochMillis
+        val normalized = if (window != null && deadline != null) {
+            request.copy(deadlineEpochMillis = minOf(deadline, window.latest))
         } else request
         return capture {
             when (enqueueLegacy(normalized)) {

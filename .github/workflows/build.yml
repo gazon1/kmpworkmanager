@@ -3,11 +3,7 @@ name: CI
 on:
   # main only, and only for changes that can actually affect the build.
   #
-  # `develop` used to be here too. It no longer is: every job below runs on a macOS
-  # runner (10x the per-minute cost of Linux), the iOS matrix alone is three of them, and
-  # nothing merges to `develop` that does not later merge to `main` — so every push there
-  # paid for the same verification twice. There is deliberately no `pull_request` trigger
-  # either; verification happens on merge, not on every push to a topic branch.
+  # Verification occurs on main or when manually dispatched on a topic branch.
   #
   # Run it by hand on a branch with workflow_dispatch when you want it before merging.
   push:
@@ -31,7 +27,7 @@ jobs:
   # ───────────────────────────────────────────────────────────────────────────
   common-tests:
     name: Common + KSP unit tests
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -42,15 +38,9 @@ jobs:
       - run: chmod +x gradlew
       - name: kmpworker checks (excludes platform-specific tests)
         run: >-
-          ./gradlew :kmpworker:check :kmpworker-http:check :kmpworker-testing:check
+          ./gradlew :kmpworker-core:check :kmpworker:check :kmpworker-http:check :kmpworker-testing:check
           -x :kmpworker:connectedAndroidTest
-          -x :kmpworker:iosX64Test
-          -x :kmpworker:iosSimulatorArm64Test
           -x :kmpworker-http:connectedAndroidTest
-          -x :kmpworker-http:iosX64Test
-          -x :kmpworker-http:iosSimulatorArm64Test
-          -x :kmpworker-testing:iosX64Test
-          -x :kmpworker-testing:iosSimulatorArm64Test
       - name: KSP processor tests
         run: ./gradlew :kmpworker-ksp:test
       - name: Upload test results
@@ -59,6 +49,8 @@ jobs:
         with:
           name: common-test-results
           path: |
+            kmpworker-core/build/reports/tests/
+            kmpworker-core/build/test-results/
             kmpworker/build/reports/tests/
             kmpworker/build/test-results/
             kmpworker-ksp/build/reports/tests/
@@ -67,7 +59,7 @@ jobs:
 
   external-backend:
     name: Published Core backend sample
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -75,13 +67,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Publish Core locally
-        run: ./gradlew :kmpworker:publishAllPublicationsToMavenCentralLocalRepository -PVERSION_NAME=0.0.0-spi-local
-      - name: Compile external backend against publication
-        run: ./gradlew -p samples/external-backend compileDebugKotlinAndroid compileKotlinIosSimulatorArm64
+      - name: Build Core without an Android SDK
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew :kmpworker-core:clean :kmpworker-core:build
+      - name: Run external backend against publication
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-core-consumer.sh
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Static analysis (detekt + binary compatibility) across all 5 publish modules.
+  # Static analysis (detekt + binary compatibility) across all 6 publish modules.
   # Runs on ubuntu — neither check needs a macOS toolchain — in parallel with
   # common-tests rather than gating it.
   # ───────────────────────────────────────────────────────────────────────────
@@ -98,7 +90,7 @@ jobs:
       - run: chmod +x gradlew
       - name: detekt
         run: >-
-          ./gradlew :kmpworker:detekt :kmpworker-http:detekt
+          ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt
           :kmpworker-ksp:detekt :kmpworker-annotations:detekt
           :kmpworker-testing:detekt
       - name: Upload detekt reports
@@ -113,59 +105,8 @@ jobs:
       # never a runtime dependency of a consumer, so its "API" isn't a compatibility surface.
       - name: Binary compatibility check
         run: >-
-          ./gradlew :kmpworker:apiCheck :kmpworker-http:apiCheck
+          ./gradlew :kmpworker-core:apiCheck :kmpworker:apiCheck :kmpworker-http:apiCheck
           :kmpworker-annotations:apiCheck :kmpworker-testing:apiCheck
-
-  # ───────────────────────────────────────────────────────────────────────────
-  # iOS simulator tests across iOS runtime versions. Apple Silicon runners
-  # (macos-14) only run the arm64 simulator path. We pin the simulator device
-  # explicitly so a new Xcode release doesn't silently change the test target.
-  # ───────────────────────────────────────────────────────────────────────────
-  ios-tests:
-    name: iOS tests (${{ matrix.runtime }})
-    runs-on: macos-14
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runtime: "iOS 16"
-            device: "iPhone 14"
-            xcode: "15.2"
-          - runtime: "iOS 17"
-            device: "iPhone 15"
-            xcode: "15.4"
-          - runtime: "iOS 18"
-            device: "iPhone 15 Pro"
-            xcode: "16.2"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-      - name: Select Xcode ${{ matrix.xcode }}
-        run: sudo xcode-select -s "/Applications/Xcode_${{ matrix.xcode }}.app"
-      - name: List simulator runtimes (diagnostic)
-        run: xcrun simctl list runtimes
-      - uses: gradle/actions/setup-gradle@v6
-      - run: chmod +x gradlew
-      - name: iosSimulatorArm64Test
-        env:
-          IOS_DEVICE: ${{ matrix.device }}
-        run: >-
-          ./gradlew :kmpworker:iosSimulatorArm64Test :kmpworker-http:iosSimulatorArm64Test
-          :kmpworker-testing:iosSimulatorArm64Test
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-test-results-${{ matrix.runtime }}
-          path: |
-            kmpworker/build/reports/tests/iosSimulatorArm64Test/
-            kmpworker/build/test-results/iosSimulatorArm64Test/
-            kmpworker-http/build/reports/tests/iosSimulatorArm64Test/
-            kmpworker-http/build/test-results/iosSimulatorArm64Test/
-          retention-days: 7
 
   # ───────────────────────────────────────────────────────────────────────────
   # Android unit tests (Robolectric). Cheap — runs on every commit.
@@ -194,8 +135,12 @@ jobs:
         with:
           name: android-unit-test-results
           path: |
+            kmpworker-core/build/reports/tests/
+            kmpworker-core/build/test-results/
             kmpworker/build/reports/tests/testDebugUnitTest/
             kmpworker/build/test-results/testDebugUnitTest/
+            kmpworker-core/build/reports/tests/
+            kmpworker-core/build/test-results/
             kmpworker/build/reports/tests/testReleaseUnitTest/
             kmpworker/build/test-results/testReleaseUnitTest/
             kmpworker-http/build/reports/tests/testDebugUnitTest/
@@ -261,13 +206,11 @@ jobs:
           retention-days: 7
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Demo app builds. Sanity check that the Compose demo still assembles, and
-  # the iOS framework still links — catches K/N regressions the unit tests
-  # might miss.
+  # Demo app builds. Sanity check that the Android Compose demo still assembles.
   # ───────────────────────────────────────────────────────────────────────────
   demo-builds:
     name: Demo app builds
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     needs: [ common-tests ]
     steps:
       - uses: actions/checkout@v7
@@ -279,15 +222,6 @@ jobs:
       - run: chmod +x gradlew
       - name: Android demo APK
         run: ./gradlew :composeApp:assembleDebug
-      - name: iOS framework link (release, simulator-arm64)
-        run: ./gradlew :kmpworker:linkReleaseFrameworkIosSimulatorArm64
-      # Compiles the DEMO APP for iOS, not just the library framework. Without this,
-      # nothing in CI ever type-checks composeApp against a Kotlin/Native target: an
-      # androidx-lifecycle 2.10.0 bump passed every job here and still broke the iOS
-      # demo build with a klib ABI mismatch, because `assembleDebug` is Android-only
-      # and `linkReleaseFramework…` covers :kmpworker alone.
-      - name: iOS demo app compile (simulator-arm64)
-        run: ./gradlew :composeApp:compileKotlinIosSimulatorArm64
       - name: Upload demo artifacts
         if: always()
         uses: actions/upload-artifact@v4

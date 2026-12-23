@@ -1,31 +1,31 @@
 # 🏗️ KMP WorkManager Architecture
 
-This document provides a technical deep dive into the design and implementation of KMP WorkManager. It explains how we bridge the gap between Android's process-based backgrounding and iOS's task-based opportunistic scheduling.
+The supported build separates platform-neutral runtime and worker contracts from the
+Android scheduler. The JVM artifact is also available to third-party JVM backend
+authors; the first-party Desktop engine is tracked by #8.
 
-## 📐 High-Level Architecture
-
-KMP WorkManager is built on a layered architecture that prioritizes **Clean Boundaries** and **Platform Integrity**.
+## High-level architecture
 
 ```mermaid
 graph TD
-    UserApp[User Application] --> CommonAPI[Common API: BackgroundTaskScheduler]
-    CommonAPI --> AndroidEngine[Android Engine: WorkManager + AlarmManager]
-    CommonAPI --> IOSEngine[iOS Engine: BGTaskScheduler + custom Executor]
-    
-    subgraph "iOS Execution Engine"
-        IOSEngine --> MasterDispatcher[Master Dispatcher]
-        MasterDispatcher --> BinaryQueue[Binary Append-Only Queue]
-        BinaryQueue --> ChainExecutor[Chain Executor]
-        BinaryQueue --> SingleExecutor[Single Task Executor]
-    end
-    
-    subgraph "Reliability Layer"
-        BinaryQueue --> Okio[Okio Streaming O:1 RAM]
-        BinaryQueue --> CRC32[CRC32 Integrity Check]
-    end
+    AndroidApp[Android application] --> Facade[kmpworkmanager Android facade]
+    Facade --> Core[kmpworkmanager-core SPI and runtime]
+    Facade --> AndroidEngine[WorkManager and AlarmManager]
+    JVMApp[JVM Desktop application] --> Core
+    JVMApp --> External[Custom PlatformBackend]
+    External --> Core
+    Core --> Contract[WorkerFactory and BackendOperations]
+    AndroidEngine --> OS[Android platform scheduling and persistence]
 ```
 
----
+Core owns capability checks, runtime admission, worker execution and event flows.
+Platform backends own their scheduling, storage and recovery facilities.
+See the [Core README](../kmpworker-core/README.md) and
+[external JVM sample](../samples/external-backend/README.md).
+
+The following sections document the historical iOS engine and Android integration
+from the original multiplatform implementation. The iOS sources are retained
+pending retirement issues #27–#29.
 
 ## 🧵 Concurrency & Threading Model
 

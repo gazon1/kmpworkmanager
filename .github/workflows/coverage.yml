@@ -35,15 +35,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
 
-      # Every module with the Kover plugin applied (kmpworker, kmpworker-http). Kover
-      # cannot instrument Kotlin/Native, so this is JVM/Android-side line coverage only —
-      # see each module's build.gradle.kts for the coverage floor rationale.
+      # Core and the Android facade are aggregated under the existing facade gate.
+      # The separate Core report makes portable JVM coverage visible.
       # kmpworker-ksp, kmpworker-annotations, kmpworker-testing have no Kover plugin: KSP is
       # exercised through its own test task instead, and the other two are thin/pure
       # surfaces a line-coverage floor wouldn't say anything meaningful about.
       - name: Run Coverage (Kover)
         run: >-
           ./gradlew
+          :kmpworker-core:koverHtmlReport
           :kmpworker:koverHtmlReport :kmpworker:koverVerify
           :kmpworker-http:koverHtmlReport :kmpworker-http:koverVerify
 
@@ -53,6 +53,7 @@ jobs:
         with:
           name: coverage-report
           path: |
+            kmpworker-core/build/reports/kover/html
             kmpworker/build/reports/kover/html
             kmpworker-http/build/reports/kover/html
           retention-days: 7

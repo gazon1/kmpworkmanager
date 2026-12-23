@@ -8,7 +8,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendId
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.NativeSchedulerBackend
 import dev.brewkits.kmpworkmanager.backend.PlatformBackend
-import dev.brewkits.kmpworkmanager.backend.RuntimeImpl
+import dev.brewkits.kmpworkmanager.backend.NativeFacadeRuntime
 import dev.brewkits.kmpworkmanager.backend.androidBackendCapabilities
 import dev.brewkits.kmpworkmanager.backend.androidChainLimitation
 import dev.brewkits.kmpworkmanager.backend.androidTaskLimitation
@@ -75,7 +75,7 @@ internal class AndroidServiceRegistry(
             } else null
         }
     )
-    val runtime = RuntimeImpl(backend, workerFactory, config, backend)
+    val runtime = NativeFacadeRuntime(backend, workerFactory, config)
     val backgroundTaskScheduler: BackgroundTaskScheduler get() = runtime.legacyScheduler
 
     val eventStore: EventStore by lazy { AndroidEventStore(context) }

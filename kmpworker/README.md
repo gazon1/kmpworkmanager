@@ -1,11 +1,18 @@
-# KMP WorkManager
+# KMP WorkManager Android Facade
 
 [![Maven Central](https://img.shields.io/maven-central/v/dev.brewkits/kmpworkmanager?label=Maven%20Central)](https://central.sonatype.com/artifact/dev.brewkits/kmpworkmanager)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Kotlin](https://img.shields.io/badge/kotlin-2.1.21-blue.svg?logo=kotlin)](http://kotlinlang.org)
-[![Platform](https://img.shields.io/badge/platform-android%20|%20ios-lightgrey)](https://kotlinlang.org/docs/multiplatform.html)
+[![Platform](https://img.shields.io/badge/platform-android-lightgrey)](https://kotlinlang.org/docs/multiplatform.html)
 
-A robust, production-ready Kotlin Multiplatform library for scheduling and managing background tasks on **Android** and **iOS**.
+The Android compatibility artifact (`dev.brewkits:kmpworkmanager`) provides
+WorkManager and AlarmManager integration and exposes the portable
+[Core SPI and runtime](../kmpworker-core/README.md) transitively.
+Android and JVM Desktop are the supported first-party platforms; JVM backend
+authors consume Core directly.
+
+See the [root README](../README.md) for current installation instructions.
+The sections below document previous releases, including their historical iOS behavior.
 
 ---
 

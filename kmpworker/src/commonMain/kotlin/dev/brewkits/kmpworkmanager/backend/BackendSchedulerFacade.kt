@@ -14,18 +14,19 @@ import kotlin.uuid.Uuid
 
 @Suppress("TooManyFunctions") // The SPI/facade exposes independent operations on one interface.
 internal class BackendSchedulerFacade(
-    private val runtime: RuntimeImpl,
+    private val runtime: KmpWorkManagerRuntime,
     internal val nativeAdapter: NativeSchedulerBackend?,
     private val legacyCompatibility: Boolean
 ) : BackgroundTaskScheduler {
     private val operations get() = runtime.operations
+    private val legacyRuntime get() = runtime as NativeFacadeRuntime
 
     override suspend fun enqueue(
         id: String, trigger: TaskTrigger, workerClassName: String, constraints: Constraints,
         inputJson: String?, policy: ExistingPolicy, tags: Set<String>, deadlineMs: Long?
     ): ScheduleResult {
         val request = BackendTaskRequest(id, trigger, workerClassName, inputJson, constraints, tags, deadlineMs, policy)
-        if (legacyCompatibility) return runtime.legacyAsync { enqueueLegacy(request) }
+        if (legacyCompatibility) return legacyRuntime.legacyAsync { enqueueLegacy(request) }
         return when (val result = operations.enqueue(request)) {
             is BackendResult.Success -> ScheduleResult.ACCEPTED
             is BackendResult.Rejected -> when (result.reason) {
@@ -41,22 +42,22 @@ internal class BackendSchedulerFacade(
     }
 
     override fun cancel(id: String) =
-        if (legacyCompatibility) runtime.legacySync { nativeScheduler.cancel(id) }
+        if (legacyCompatibility) legacyRuntime.legacySync { nativeScheduler.cancel(id) }
         else operations.cancel(id).valueOrThrow()
     override fun cancelAll() =
-        if (legacyCompatibility) runtime.legacySync { nativeScheduler.cancelAll() }
+        if (legacyCompatibility) legacyRuntime.legacySync { nativeScheduler.cancelAll() }
         else operations.cancelAll().valueOrThrow()
     override fun cancelByTag(tag: String) = operations.cancelByTag(tag).valueOrThrow()
     override fun cancelByWorkerClass(workerClassName: String) =
         operations.cancelByWorkerKey(workerClassName).valueOrThrow()
     override fun observeTaskState(id: String): Flow<TaskState> =
-        if (legacyCompatibility) runtime.observeLegacy(id) else operations.observeTaskState(id).valueOrThrow()
+        if (legacyCompatibility) legacyRuntime.observeLegacy(id) else operations.observeTaskState(id).valueOrThrow()
     override suspend fun queryTasks(tags: Set<String>, workerClassNames: Set<String>, states: Set<TaskState.Kind>) =
         operations.queryTasks(BackendTaskQuery(tags, workerClassNames, states)).valueOrThrow()
     override suspend fun getExecutionHistory(limit: Int) = operations.getExecutionHistory(limit).valueOrThrow()
     override suspend fun clearExecutionHistory() = operations.clearExecutionHistory().valueOrThrow()
     override fun flushPendingProgress() {
-        if (legacyCompatibility) runtime.legacySync { nativeScheduler.flushPendingProgress() }
+        if (legacyCompatibility) legacyRuntime.legacySync { nativeScheduler.flushPendingProgress() }
         else operations.flushPendingProgress().valueOrThrow()
     }
     override fun beginWith(task: TaskRequest) = beginWith(listOf(task))
@@ -69,7 +70,7 @@ internal class BackendSchedulerFacade(
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun enqueueChain(chain: TaskChain, id: String?, policy: ExistingPolicy) {
         if (legacyCompatibility) {
-            runtime.legacyAsync { enqueueLegacyChain(chain, id, policy) }
+            legacyRuntime.legacyAsync { enqueueLegacyChain(chain, id, policy) }
         } else {
             val request = BackendChainRequest(id ?: Uuid.random().toString(), chain.getSteps(), policy)
             operations.enqueueChain(request).valueOrThrow()

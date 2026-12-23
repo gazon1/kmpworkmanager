@@ -1,20 +1,23 @@
-# External backend sample
+# External JVM backend sample
 
-This independent Gradle build demonstrates an injected `PlatformBackend` using the
-published Core artifact. Its source is entirely in `commonMain`, with no friend
-modules, project dependency, platform imports or DI framework. The inline backend
-is a compile-only example for zero-delay one-time tasks.
+This standalone Kotlin/JVM project uses the published
+`dev.brewkits:kmpworkmanager-core` coordinate. Its only library repository for
+`dev.brewkits` is the Maven staging directory (override using `-PcoreRepository`).
+The version defaults to the repository's `VERSION_NAME` (override using
+`-PcoreVersion`).
 
-From the repository root, publish a local verification version and compile the consumer.
+Run the following command from the repository root.
 
 ```sh
-./gradlew :kmpworker:publishAndroidReleasePublicationToMavenCentralLocalRepository \
-  :kmpworker:publishKotlinMultiplatformPublicationToMavenCentralLocalRepository \
-  -PVERSION_NAME=0.0.0-spi-local
-./gradlew -p samples/external-backend compileDebugKotlinAndroid
+scripts/test-core-consumer.sh
 ```
 
-On macOS, `publishAllPublicationsToMavenCentralLocalRepository` and
-`compileKotlinIosSimulatorArm64` also verify the iOS consumer. The sample resolves
-Core exclusively from the local publication repository. Set `-PcoreVersion` and
-`-PcoreRepository` to use a different local publication.
+This publishes Core into `build/maven-central-staging`, validates the POM and
+module metadata, then runs the sample's JVM test as a separate Gradle build.
+It needs a JDK and requires neither Android SDK nor Apple tooling.
+
+[InlineBackend](src/main/kotlin/example/backend/InlineBackend.kt) implements
+`PlatformBackend` using public SPI v1 contracts with zero-delay one-time execution
+and cancellation. The test verifies worker execution, progress, completion,
+unsupported operations, cancellation and runtime close. This example backend
+offers in-process execution.

@@ -11,11 +11,11 @@ plugins {
     alias(libs.plugins.detekt) apply false
 }
 
-// Shared detekt config for every module that applies the plugin (kmpworker,
+// Shared detekt config for every module that applies the plugin (kmpworker-core, kmpworker,
 // kmpworker-http, kmpworker-ksp, kmpworker-annotations, kmpworker-testing) — avoids
 // repeating the same config{}/baseline{} block in each module's build.gradle.kts. Each
 // module still applies `alias(libs.plugins.detekt)` itself since there's no buildSrc/
-// convention-plugin layer in this repo (5 modules doesn't justify introducing one).
+// convention-plugin layer in this repo.
 subprojects {
     plugins.withId("io.gitlab.arturbosch.detekt") {
         extensions.configure<io.gitlab.arturbosch.detekt.extensions.DetektExtension> {
@@ -29,6 +29,7 @@ subprojects {
             source.setFrom(
                 "src/main/kotlin",
                 "src/commonMain/kotlin",
+                "src/jvmMain/kotlin",
                 "src/androidMain/kotlin",
                 "src/iosMain/kotlin"
             )
@@ -116,6 +117,8 @@ subprojects {
 // second in, before `cleanMavenStaging` deleted the directory underneath it. Exit code 0, one
 // module short.
 val expectedMavenArtifacts = listOf(
+    "kmpworkmanager-core",
+    "kmpworkmanager-core-jvm",
     "kmpworkmanager",
     "kmpworkmanager-http",
     "kmpworker-annotations",
@@ -123,11 +126,77 @@ val expectedMavenArtifacts = listOf(
     "kmpworker-testing",
 )
 
+// Inspect both Maven coordinates because the root multiplatform publication
+// redirects JVM consumers to the JVM artifact through Gradle module metadata.
+val verifyCorePublication by tasks.registering {
+    group = "publishing"
+    description = "Verify the staged Core publication's coordinates, variants and dependencies."
+    dependsOn(":kmpworker-core:publishAllPublicationsToMavenCentralLocalRepository")
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    doLast {
+        fun portableDependency(group: String, name: String): Boolean =
+            when (group) {
+                "org.jetbrains.kotlin" -> name in setOf("kotlin-stdlib", "kotlin-stdlib-common")
+                "org.jetbrains.kotlinx" -> name.removeSuffix("-jvm") in setOf(
+                    "kotlinx-coroutines-core", "kotlinx-serialization-json",
+                    "kotlinx-serialization-core", "atomicfu"
+                )
+                else -> false
+            }
+        val artifacts = listOf("kmpworkmanager-core", "kmpworkmanager-core-jvm")
+        val modules = artifacts.map { artifact ->
+            val directory = staging.get().dir("$artifact/$versionName").asFile
+            val base = "$artifact-$versionName"
+            val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                .newDocumentBuilder().parse(directory.resolve("$base.pom"))
+            val root = xml.documentElement
+            check(root.getElementsByTagName("artifactId").item(0).textContent == artifact)
+            check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits")
+            check(root.getElementsByTagName("version").item(0).textContent == versionName)
+            val deps = root.getElementsByTagName("dependency")
+            for (index in 0 until deps.length) {
+                val dep = deps.item(index) as org.w3c.dom.Element
+                val group = dep.getElementsByTagName("groupId").item(0).textContent
+                val name = dep.getElementsByTagName("artifactId").item(0).textContent
+                check(portableDependency(group, name) || (group == "dev.brewkits" && name in artifacts)) {
+                    "Unexpected Core POM dependency $group:$name"
+                }
+            }
+            check(directory.resolve("$base-sources.jar").isFile) { "Missing Core sources for $artifact" }
+            val metadata = groovy.json.JsonSlurper().parse(directory.resolve("$base.module")) as Map<*, *>
+            val component = metadata["component"] as Map<*, *>
+            check(component["group"] == "dev.brewkits" && component["module"] == artifacts.first() &&
+                component["version"] == versionName) { "Invalid Core component in $artifact" }
+            val variants = (metadata["variants"] as List<*>).map { it as Map<*, *> }
+            variants.forEach { variant ->
+                val attributes = variant["attributes"] as Map<*, *>
+                check(attributes["org.jetbrains.kotlin.platform.type"] in setOf(null, "common", "jvm"))
+                (variant["dependencies"] as? List<*>)?.forEach { entry ->
+                    val dep = entry as Map<*, *>
+                    check(portableDependency(dep["group"].toString(), dep["module"].toString())) {
+                        "Unexpected Core module dependency ${dep["group"]}:${dep["module"]}"
+                    }
+                }
+                (variant["available-at"] as? Map<*, *>)?.let { target ->
+                    check(target["group"] == "dev.brewkits" && target["module"] in artifacts &&
+                        target["version"] == versionName)
+                }
+            }
+            variants
+        }
+        check(modules.first().any { (it["available-at"] as? Map<*, *>)?.get("module") == artifacts.last() })
+        check(modules.last().any { (it["attributes"] as Map<*, *>)["org.jetbrains.kotlin.platform.type"] == "jvm" })
+    }
+}
+
 val verifyMavenStaging by tasks.registering {
     group = "publishing"
-    description = "Fail unless every module is present in build/maven-central-staging."
+    description = "Fail unless every published artifact is present in build/maven-central-staging."
     val stagingDir = layout.buildDirectory.dir("maven-central-staging")
 
+    dependsOn(verifyCorePublication)
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
@@ -142,7 +211,7 @@ val verifyMavenStaging by tasks.registering {
         if (missing.isNotEmpty()) {
             throw GradleException(
                 "Maven staging is missing ${missing.size} of ${expectedMavenArtifacts.size} " +
-                    "module(s): ${missing.joinToString()}. Expected every module under " +
+                    "artifact(s): ${missing.joinToString()}. Expected every module under " +
                     "${groupDir.absolutePath}. This usually means a publish task ran before " +
                     "cleanMavenStaging deleted the directory."
             )
@@ -166,6 +235,7 @@ tasks.register<Zip>("generateFullMavenZip") {
     // (Said "all 3 modules" while listing five — kmpworker-annotations, -ksp and -testing
     // were added underneath without the comment being updated.)
     dependsOn(cleanMavenStaging)
+    dependsOn(verifyCorePublication)
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
