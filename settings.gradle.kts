@@ -21,6 +21,14 @@ plugins {
 
 dependencyResolutionManagement {
     repositories {
+        maven {
+            name = "FacadePublicationStaging"
+            url = uri(rootDir.resolve("build/maven-central-staging"))
+            content {
+                includeGroup("dev.brewkits")
+                onlyForConfigurations("publishedFacadeApiClasspath")
+            }
+        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")

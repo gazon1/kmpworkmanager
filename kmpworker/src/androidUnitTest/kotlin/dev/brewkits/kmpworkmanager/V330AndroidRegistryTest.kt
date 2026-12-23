@@ -51,9 +51,13 @@ class V330AndroidRegistryTest {
 
     @After
     fun tearDown() {
-        KmpWorkManager.shutdown()
-        TaskEventManager.resetForTest()
-        KmpWorkManagerRuntime.reset()
+        try {
+            awaitWorkManagerStartup(context)
+        } finally {
+            KmpWorkManager.shutdown()
+            TaskEventManager.resetForTest()
+            KmpWorkManagerRuntime.reset()
+        }
     }
 
     @Test

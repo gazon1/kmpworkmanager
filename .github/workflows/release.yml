@@ -48,6 +48,12 @@ jobs:
         run: |
           CURRENT=$(grep '^VERSION_NAME=' gradle.properties | cut -d= -f2)
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+          # The Core split changes the public Constraints/BackendConfiguration ABI.
+          # Require the first release after the 3.x line to be a major release.
+          if [[ "$MAJOR" -eq 3 && "${{ inputs.bump_type }}" != "major" ]]; then
+            echo "::error::The Core extraction requires bump_type=major for the first release after 3.x."
+            exit 1
+          fi
           case "${{ inputs.bump_type }}" in
             major) NEW="$((MAJOR + 1)).0.0" ;;
             minor) NEW="${MAJOR}.$((MINOR + 1)).0" ;;

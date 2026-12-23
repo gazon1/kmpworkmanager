@@ -1,5 +1,6 @@
 import java.util.Base64
 import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
+import org.gradle.api.attributes.Attribute
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -14,6 +15,24 @@ plugins {
 
 group = "dev.brewkits"
 version = (rootProject.findProperty("VERSION_NAME") as? String) ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+
+// Resolve the staged Maven coordinate with the same attributes as an Android
+// release consumer. This configuration has no project dependencies or parents.
+val publishedFacadeApiClasspath by configurations.creating {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    resolutionStrategy.useGlobalDependencySubstitutionRules = false
+}
+dependencies {
+    add(publishedFacadeApiClasspath.name, "dev.brewkits:kmpworkmanager:$version")
+}
+afterEvaluate {
+    val androidAttributes = configurations.getByName("releaseCompileClasspath").attributes
+    fun <T : Any> copyAttribute(key: Attribute<T>) {
+        publishedFacadeApiClasspath.attributes.attribute(key, checkNotNull(androidAttributes.getAttribute(key)))
+    }
+    androidAttributes.keySet().forEach { copyAttribute(it) }
+}
 
 // Include the extracted JVM runtime and its tests in the existing coverage gate.
 dependencies {
@@ -213,3 +232,5 @@ signing {
     }
     sign(publishing.publications)
 }
+
+apply(from = rootProject.file("gradle/verify-android-publication.gradle.kts"))

@@ -120,10 +120,14 @@ val expectedMavenArtifacts = listOf(
     "kmpworkmanager-core",
     "kmpworkmanager-core-jvm",
     "kmpworkmanager",
+    "kmpworkmanager-android",
     "kmpworkmanager-http",
+    "kmpworkmanager-http-android",
     "kmpworker-annotations",
+    "kmpworker-annotations-android",
     "kmpworker-ksp",
     "kmpworker-testing",
+    "kmpworker-testing-android",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -191,12 +195,25 @@ val verifyCorePublication by tasks.registering {
     }
 }
 
+tasks.register("verifyAndroidFacadePublication") {
+    group = "publishing"
+    description = "Verify the published Android facade and its public Core dependency."
+    dependsOn(":kmpworker:verifyAndroidFacadePublication")
+}
+
+tasks.register("testAndroidFacadePublicationVerification") {
+    group = "verification"
+    description = "Run the Android publication regression checks."
+    dependsOn(":kmpworker:testAndroidFacadePublicationVerification")
+}
+
 val verifyMavenStaging by tasks.registering {
     group = "publishing"
     description = "Fail unless every published artifact is present in build/maven-central-staging."
     val stagingDir = layout.buildDirectory.dir("maven-central-staging")
 
     dependsOn(verifyCorePublication)
+    dependsOn("testAndroidFacadePublicationVerification")
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
@@ -207,7 +224,9 @@ val verifyMavenStaging by tasks.registering {
 
     doLast {
         val groupDir = java.io.File(stagingDir.get().asFile, "dev/brewkits")
-        val missing = expectedMavenArtifacts.filterNot { java.io.File(groupDir, it).isDirectory }
+        val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+            ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+        val missing = expectedMavenArtifacts.filterNot { java.io.File(groupDir, "$it/$versionName").isDirectory }
         if (missing.isNotEmpty()) {
             throw GradleException(
                 "Maven staging is missing ${missing.size} of ${expectedMavenArtifacts.size} " +

@@ -169,6 +169,29 @@ class BackendRuntimeTest {
     }
 
     @Test
+    fun backendExceptionsBecomeFailureAndCancellationPropagates() = runTest {
+        val original = IllegalStateException("backend operation failed")
+        var thrown: Exception = original
+        val backend = object : TestBackend(supported = setOf(ONE_TIME, TASK_CANCELLATION)) {
+            override suspend fun enqueue(request: BackendTaskRequest): BackendResult<ScheduleReceipt> =
+                throw thrown
+
+            override fun cancel(id: String): BackendResult<Unit> = throw thrown
+        }
+        val runtime = BackendRuntime.create(backend, emptyFactory)
+        try {
+            assertEquals(BackendResult.Failure(original), runtime.operations.enqueue(request))
+            assertEquals(BackendResult.Failure(original), runtime.operations.cancel("task"))
+
+            thrown = CancellationException("backend cancelled")
+            assertFailsWith<CancellationException> { runtime.operations.enqueue(request) }
+            assertFailsWith<CancellationException> { runtime.operations.cancel("task") }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
     fun closeIsIdempotentAndRejectsNewOperationsAndCallbacks() = runTest {
         val backend = TestBackend()
         val runtime = BackendRuntime.create(backend, emptyFactory)

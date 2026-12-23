@@ -116,6 +116,25 @@ Full setup: [docs/platform-setup.md](docs/platform-setup.md)
 
 ---
 
+## Migration from 3.5.0 to the Core split
+
+The extraction of Core includes a **breaking source and binary API change** for the
+following public constructor parameters and properties.
+
+- `Constraints.exactAlarmIOSBehavior` — remove this argument when creating or copying
+  constraints. Exact-time scheduling is governed by the backend's capabilities.
+- `BackendConfiguration.minFreeDiskSpaceBytes` — remove this argument when creating
+  or copying the backend configuration. Storage policy belongs to the backend.
+
+Both settings are excluded from the portable Core API. The Android facade retains
+its existing initialization and scheduler APIs. Recompile consumers against the
+new artifacts and update any calls to the affected constructors and properties.
+
+This migration requires a **major release**. Use the existing
+[release workflow](.github/workflows/release.yml) with `bump_type=major` when
+publishing it. The repository's current `VERSION_NAME=3.5.0` remains the version
+source until that workflow performs the major bump.
+
 ## Quick start
 
 ### Schedule a task

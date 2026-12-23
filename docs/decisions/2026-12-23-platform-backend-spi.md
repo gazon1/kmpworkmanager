@@ -22,7 +22,7 @@ A backend owns OS registration, constraints, wakeups, retries, persistence/recov
 callbacks. The Android-facing `:kmpworker` facade depends on Core and retains its existing
 native worker bridge and artifact coordinate `dev.brewkits:kmpworkmanager`.
 
-The [public Kotlin declarations](../../kmpworker/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend)
+The [public Kotlin declarations](../../kmpworker-core/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend)
 are the current contract location. The source-level SPI declarations are common Kotlin, but this does not by itself prove a separately published Core boundary. See the [Core/SPI audit](../audits/2026-12-23-core-spi-boundary-audit.md).
 
 - One interface, `PlatformBackend`, extends `BackendOperations`. The runtime exposes the latter
@@ -179,7 +179,17 @@ Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduli
 
 ## Versioning and consequences
 
-Incompatible source, binary or semantic changes require a new SPI major. Additive capabilities
+The Core extraction removes `Constraints.exactAlarmIOSBehavior` and
+`BackendConfiguration.minFreeDiskSpaceBytes` from the portable contracts.
+Removing these settings changes the public constructor and property signatures
+and therefore breaks source and binary compatibility with the previous artifact.
+This facade migration requires a major release through the existing
+[release workflow](../../.github/workflows/release.yml) with `bump_type=major`.
+The repository version remains unchanged until the release workflow bumps it.
+The backend SPI major stays at 1 and its operation and lifecycle semantics are
+preserved. See the [migration notes](../../README.md#migration-from-350-to-the-core-split).
+
+Future incompatible changes to the SPI contract require a new SPI major. Additive capabilities
 and backward-compatible optional operations may be introduced without changing the major.
 Required operations have no no-op defaults. The existing engines remain behind adapters, and
 native constraints, exact alarms and recovery stay independently described. A production JVM

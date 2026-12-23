@@ -108,6 +108,9 @@ jobs:
           ./gradlew :kmpworker-core:apiCheck :kmpworker:apiCheck :kmpworker-http:apiCheck
           :kmpworker-annotations:apiCheck :kmpworker-testing:apiCheck
 
+      - name: Verify published Android facade and Core boundary
+        run: ./gradlew testAndroidFacadePublicationVerification
+
   # ───────────────────────────────────────────────────────────────────────────
   # Android unit tests (Robolectric). Cheap — runs on every commit.
   # ───────────────────────────────────────────────────────────────────────────
