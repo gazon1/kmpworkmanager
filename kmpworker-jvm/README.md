@@ -15,7 +15,7 @@ dependencies {
 
 ```kotlin
 val runtime = BackendRuntime.create(
-    backend = JvmBackend(), // optionally: JvmBackend(clock = Clock.systemUTC(), zone = ZoneId.of("UTC"))
+    backend = JvmBackend(), // optionally: JvmBackend(clock = Clock.systemUTC())
     workerFactory = MyWorkerFactory(),
 )
 try {
@@ -31,16 +31,6 @@ try {
 }
 ```
 
-Wall-clock recurrence (the SPI trigger set has no calendar variant) is exposed next to the
-SPI:
-
-```kotlin
-backend.enqueueCalendar(
-    BackendTaskRequest(id = "nightly", trigger = TaskTrigger.OneTime(), workerKey = "SyncWorker"),
-    JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0),
-)
-```
-
 `JvmBackend.runNow(taskId)` runs a registered task immediately without touching its
 schedule; a recurring task can be armed *and* run right away. A run-now asked for while an
 execution of that task is already in flight - the recurring loop's or an earlier run-now's -
@@ -54,24 +44,32 @@ is satisfied by that execution instead of running the worker twice at once.
 - Recurring loops are coroutine-owned, keyed by task id, and there is exactly one loop per
   task identity. `KEEP` does not reset an existing schedule, a `runNow` does not disturb a
   recurring schedule, and cancellation of a running worker is cooperative.
-- The next boundary is re-derived from the injected `Clock` and `ZoneId` after every run, so
-  a machine that slept for a day wakes up on the next boundary instead of firing a burst of
-  catch-ups.
+- The next run is measured from the end of the previous one, so a machine that slept for a
+  day wakes up on the next period instead of firing a burst of catch-ups.
+- A periodic task with a flex window runs in the second half of that window of every period;
+  a `flexMs` outside `1..intervalMs` is rejected instead of clamped.
+- A chain worker that asks for a retry is retried on its own, with its own retry policy; the
+  workers that already succeeded are not run again. A worker whose deadline passed is
+  skipped, and the stages that depend on it do not run.
+- A request that carries a system constraint the backend cannot observe (network, charging,
+  battery, storage, device-idle, allow-while-idle) is rejected with `BackendResult.Unsupported`
+  instead of being accepted without the constraint.
 - `close()` cancels the backend's own loops and leaves a caller-supplied scope alone.
 
 The full capability table, including the operations this backend deliberately does not
 support, is in [docs/jvm-backend.md](../docs/jvm-backend.md).
 
-## Calendar arithmetic and issue #9
+## Calendar recurrence and issue #9
 
-The recurrence arithmetic behind JvmCalendarSchedule is an **integration boundary with
-[#9](https://github.com/gazon1/kmpworkmanager/issues/9)**, which makes Core the owner of the
-shared calendar recurrence math. The helper this backend uses for it is internal, so it is
-not part of the published API and cannot compete with the Core contract. When the Core
-contract lands, the internal helper is deleted and the backend calls the Core helper instead.
+This backend has **no calendar recurrence**. [Issue
+[#9](https://github.com/gazon1/kmpworkmanager/issues/9) makes Core the owner of the shared
+calendar recurrence arithmetic, and a backend that keeps its own copy would be a second,
+competing implementation of the same contract. Until Core publishes that contract there is
+nothing to implement here.
 
-The SPI trigger set is untouched by this: there is no TaskTrigger.Daily or
-TaskTrigger.Weekly, and the SPI major version is unchanged.
+The SPI trigger set is untouched by this: there is no `TaskTrigger.Daily` or
+`TaskTrigger.Weekly`, and the SPI major version is unchanged. When the Core contract lands,
+the backend consumes the Core helper and keeps owning the timer lifecycle.
 
 ## Samples and tests
 

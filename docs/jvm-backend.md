@@ -26,7 +26,9 @@ What the backend does guarantee, for as long as the process lives:
 | Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A second call while a run is in flight is satisfied by that run. |
 | Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
 | Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
-| No catch-up burst | The next boundary is re-derived from the clock after every run, so a machine that slept for a day wakes up on the next boundary. |
+| No catch-up burst | The next run is measured from the end of the previous one, so a machine that slept for a day does not fire a burst of catch-up runs. |
+| Honest flex window | A periodic task with a flex window runs in the second half of that window of every period. |
+| Honest chain retry | A chain worker that asks for a retry is retried on its own; the workers that already succeeded are not run again. |
 | Deterministic close | `close()` cancels the backend-owned scope and waits for the loops to finish. It never cancels a scope the caller supplied. |
 
 ## Capability table
@@ -54,7 +56,7 @@ table: an absent capability means the operation is rejected with
 | `TASK_STATE_OBSERVATION` | `GUARANTEED` | In-memory state, valid for the lifetime of the process. |
 | `TASK_QUERY` | `GUARANTEED` | In-memory registry, valid for the lifetime of the process. |
 | `EXECUTION_HISTORY` | `BEST_EFFORT` | In-memory history; it is gone when the process exits. |
-| `TASK_CHAINS` | `BEST_EFFORT` | Steps run in order, the workers of one step run in parallel; no chain-level retry. |
+| `TASK_CHAINS` | `BEST_EFFORT` | Steps run in order, the workers of one step run in parallel; a worker that asks for a retry is retried on its own, the chain is not run again. |
 
 ### Not supported
 
@@ -80,59 +82,55 @@ capability that is missing, so a caller can tell the difference between "not sch
 
 ## Schedules
 
-Two different promises, kept apart on purpose:
+`TaskTrigger.Periodic(intervalMs)` is a **fixed interval**. It fires every `intervalMs`,
+measured from the end of the previous run, so a long run shifts the next one instead of
+piling catch-ups on it. With `runImmediately = false` the first run waits for the first
+period, as the SPI defines it.
 
-- `TaskTrigger.Periodic(intervalMs)` is a **fixed interval**. It fires every `intervalMs`,
-  measured from the end of the previous run, so a long run shifts the next one instead of
-  piling catch-ups on it. With `runImmediately = false` the first run is deferred by one
-  interval, as the SPI defines it.
-- `JvmCalendarSchedule` is a **wall-clock recurrence**. `Daily(atHour, atMinute)` and
-  `Weekly(dayOfWeek, atHour, atMinute)` are evaluated in the backend's `ZoneId`, and the next
-  boundary is recomputed after every run. A daily task that fired at 03:00 gets tomorrow's
-  03:00, never the one it just used. The comparison is on local wall-clock fields, so a DST
-  switch does not move the hour of day: a local time that does not exist on the spring-forward
-  day is resolved to the far side of the gap, and an ambiguous time on the fall-back day
-  resolves to the earlier of the two offsets.
+### The flex window
 
-The SPI trigger set has no calendar variant, so the recurrence is exposed next to the SPI on
-the backend itself:
+`TaskTrigger.Periodic(flexMs = ...)` narrows the moment of the run inside each period, and
+this backend honours it - it declares `PERIODIC_FLEX`, so the promise has to be real:
 
-```kotlin
-backend.enqueueCalendar(
-    BackendTaskRequest(id = "nightly", trigger = TaskTrigger.OneTime(), workerKey = "SyncWorker"),
-    JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0),
-)
-```
+- The flex window is the last `flexMs` of the period. The run is placed in the **second half**
+  of that window, so the wait between two runs is `intervalMs - flexMs / 2`.
+- The wait is measured from the **end of the previous run**, so a long run shifts the cadence
+  instead of producing a burst of catch-up runs.
+- A task with `runImmediately = false` waits for the flex window of its first period too - the
+  first run lands in the same place in the period as every later one.
+- A `flexMs` that is not between 1 ms and the interval is **rejected** with
+  `BackendResult.Rejected(INVALID_REQUEST)`. It is not clamped: a clamped window is a window
+  the caller did not ask for.
 
-## Where the calendar arithmetic lives
+A flex window is a window of *this* period. It is not a wall-clock recurrence:
+`Periodic(24h)` is not "daily at 03:00".
 
-The recurrence arithmetic is an **integration boundary with
-[#9](https://github.com/gazon1/kmpworkmanager/issues/9)**, which moves the shared calendar
-recurrence math into Core. Until that contract exists, the JVM backend keeps its own copy of
-the arithmetic - and that copy is **internal**:
+### No calendar recurrence - yet
 
-- The internal helper is not part of the published API, so it cannot become a second public
-  calendar contract competing with the one Core will own.
-- The published surface of this backend is the *input* type JvmCalendarSchedule and the
-  operation enqueueCalendar. The arithmetic behind them is an implementation detail.
-- When the Core contract lands, the internal helper is deleted and the backend calls the Core
-  helper instead. Nothing else in the backend depends on the arithmetic directly: the backend
-  owns the timer lifecycle, Core will own the arithmetic.
+This backend has **no calendar recurrence**, and that is deliberate.
 
-No TaskTrigger.Daily or TaskTrigger.Weekly was added to the SPI, and the SPI major version
-is unchanged.
+[Issue #9](https://github.com/gazon1/kmpworkmanager/issues/9) makes Core the owner of the shared
+calendar recurrence arithmetic, and a backend that keeps its own copy would be a second,
+competing implementation of the same contract. Until Core publishes that contract there is
+nothing to implement here - and inventing a second public calendar API in the backend would
+make the eventual Core contract harder to land, not easier.
 
-## Time and time zone
+So the JVM backend schedules what the SPI can express: one-time, exact, windowed and periodic
+work, with a flex window. A consumer that needs "every day at 03:00 in this time zone" waits
+for the Core contract; when it lands, the backend consumes the Core helper and keeps owning
+the timer lifecycle.
 
-The backend takes a `java.time.Clock` and a `java.time.ZoneId`:
+## Time
+
+The backend takes an injectable `java.time.Clock`:
 
 ```kotlin
-JvmBackend(clock = Clock.fixed(instant, ZoneOffset.UTC), zone = ZoneId.of("Europe/Berlin"))
+JvmBackend(clock = Clock.fixed(instant, ZoneOffset.UTC))
 ```
 
-Both are injectable so the recurrence arithmetic is testable without sleeping, and so a
-consumer can pin the zone instead of following the machine's. The defaults are
-`Clock.systemUTC()` and `ZoneId.systemDefault()`.
+The clock is used for the exact and windowed triggers, for the deadlines and for the execution
+history. It is injectable so the timing can be tested without sleeping. The default is
+`Clock.systemUTC()`.
 
 ## Lifecycle
 

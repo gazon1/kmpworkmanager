@@ -512,6 +512,62 @@ val verifyJvmBackendPublicationSelfTest by tasks.registering {
                     )
                 },
                 expectedMessage = "must point at kmpworkmanager-jvm-jvm"
+            ),
+            Scenario(
+                name = "the module metadata of the JVM artifact carries the wrong version",
+                corrupt = { root ->
+                    val module = File(
+                        root,
+                        "kmpworkmanager-jvm-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-jvm-" + versionName + ".module"
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    val metadata =
+                        groovy.json.JsonSlurper().parse(module) as MutableMap<String, Any?>
+                    @Suppress("UNCHECKED_CAST")
+                    val component = metadata["component"] as MutableMap<String, Any?>
+                    component["version"] = "0.0.0-TYPO"
+                    module.writeText(groovy.json.JsonOutput.toJson(metadata))
+                },
+                expectedMessage = "Wrong version in the module metadata of kmpworkmanager-jvm-jvm"
+            ),
+            Scenario(
+                name = "the JVM variant of the module metadata pulls in a foreign dependency",
+                corrupt = { root ->
+                    val module = File(
+                        root,
+                        "kmpworkmanager-jvm/" + versionName +
+                            "/kmpworkmanager-jvm-" + versionName + ".module"
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    val metadata =
+                        groovy.json.JsonSlurper().parse(module) as MutableMap<String, Any?>
+                    @Suppress("UNCHECKED_CAST")
+                    val variants = metadata["variants"] as MutableList<Any?>
+                    val jvmVariant = variants.first { variant ->
+                        @Suppress("UNCHECKED_CAST")
+                        val attributes = variant as Map<String, Any?>
+                        @Suppress("UNCHECKED_CAST")
+                        val variantAttributes = attributes["attributes"] as Map<String, Any?>
+                        variantAttributes[
+                            "org.jetbrains.kotlin.platform.type"
+                        ] == "jvm"
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val jvmVariantMap = jvmVariant as MutableMap<String, Any?>
+                    @Suppress("UNCHECKED_CAST")
+                    val dependencies = (jvmVariantMap["dependencies"] as? MutableList<Any?>)
+                        ?: mutableListOf<Any?>().also { jvmVariantMap["dependencies"] = it }
+                    dependencies.add(
+                        mapOf(
+                            "group" to "androidx.work",
+                            "module" to "work-runtime",
+                            "version" to mapOf("requires" to "2.9.0")
+                        )
+                    )
+                    module.writeText(groovy.json.JsonOutput.toJson(metadata))
+                },
+                expectedMessage = "Unexpected dependency androidx.work:work-runtime"
             )
         )
 

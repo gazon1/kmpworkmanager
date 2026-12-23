@@ -6,9 +6,6 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
-import java.time.ZoneOffset
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
@@ -19,6 +16,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The scheduler engine, tested at the only seam that matters: what happens to work over time.
@@ -58,44 +56,30 @@ class JvmTaskEngineTest {
         }
     }
 
-    /**
-     * A clock reporting `baseEpochMs` plus however much virtual time the test has advanced.
-     *
-     * A *frozen* clock looks like it would work here and does not: the loop re-derives its next
-     * boundary after every run, so a clock that never advances hands back the same delay forever
-     * and the task fires every few minutes until the test's budget runs out. Real time advances,
-     * which is why production is fine. The property worth pinning is exactly that: the cadence
-     * follows the clock.
-     */
-    private class VirtualClock(private val baseEpochMs: Long, private val currentTimeMs: () -> Long) : Clock() {
-        override fun getZone(): ZoneId = ZoneOffset.UTC
-        override fun withZone(zone: ZoneId): Clock = this
-        override fun instant(): Instant = Instant.ofEpochMilli(baseEpochMs + currentTimeMs())
-    }
+    /** A worker that takes its time, so the cadence can be observed from the end of a run. */
+    private class SlowRunner(private val duration: kotlin.time.Duration) : JvmTaskRunner {
+        var runs: Int = 0
+            private set
 
-    /**
-     * A clock that can jump forward, the way a machine does when it is suspended.
-     *
-     * The jump is what separates "the loop woke up" from "the loop replayed what it missed".
-     */
-    private class JumpingClock(private val baseEpochMs: Long, private val currentTimeMs: () -> Long) : Clock() {
-        @Volatile
-        var jumpMs: Long = 0
-
-        override fun getZone(): ZoneId = ZoneOffset.UTC
-        override fun withZone(zone: ZoneId): Clock = this
-        override fun instant(): Instant = Instant.ofEpochMilli(baseEpochMs + currentTimeMs() + jumpMs)
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs++
+            kotlinx.coroutines.delay(duration)
+            return WorkerResult.Success()
+        }
     }
 
     private fun engineFor(
         scope: TestScope,
         runner: JvmTaskRunner,
-        clock: Clock = Clock.systemUTC(),
-        zone: ZoneId = ZoneOffset.UTC
+        clock: Clock = Clock.systemUTC()
     ) = JvmTaskEngine(
         scope = scope.backgroundScope,
         clock = clock,
-        zone = zone,
         logger = BackendLogger { _, _, _, _ -> },
         runner = runner
     )
@@ -263,66 +247,83 @@ class JvmTaskEngineTest {
     }
 
     @Test
-    fun `a daily schedule fires once per boundary, not in a catch-up burst`() = runTest {
+    fun `a periodic task without a flex window runs every interval`() = runTest {
         val runner = RecordingRunner { WorkerResult.Success() }
-        // Five minutes before the boundary. Without a fixed clock this test would depend on the
-        // time of day it runs, and pass or fail by accident.
-        // 2026-10-06T02:55Z, five minutes short of a 03:00 boundary.
-        val engine = engineFor(
-            scope = this,
-            runner = runner,
-            clock = VirtualClock(1_791_255_300_000L) { testScheduler.currentTime }
-        )
+        val engine = engineFor(this, runner)
 
-        engine.schedule(plan(schedule = JvmSchedule.Calendar(JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0))))
-        // Ten minutes: crosses the boundary once, then the clock is past it and the next
-        // occurrence is tomorrow. Five hours would still be one run - the loop re-derives its
-        // boundary after each run rather than replaying the hours it slept through.
-        advanceTimeBy(10.minutes)
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the immediate first run did not happen")
 
-        assertEquals(1, runner.runs, "the daily loop fired more than once inside one window")
+        advanceTimeBy(58.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the task ran before its interval elapsed")
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(2, runner.runs, "the task did not run after its interval")
     }
 
     @Test
-    fun `a daily schedule does not fire again before the next boundary`() = runTest {
+    fun `a periodic task with a flex window runs in the second half of the window`() = runTest {
         val runner = RecordingRunner { WorkerResult.Success() }
-        val engine = engineFor(
-            scope = this,
-            runner = runner,
-            clock = VirtualClock(1_791_255_300_000L) { testScheduler.currentTime }
-        )
-
-        engine.schedule(plan(schedule = JvmSchedule.Calendar(JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0))))
-        advanceTimeBy(10.minutes)
+        val engine = engineFor(this, runner)
+        // One hour period, fifteen minutes of flex: the window is the last quarter of the
+        // period, and the run lands in its second half - 52 minutes and 30 seconds in.
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000, flexMs = 900_000)))
+        advanceTimeBy(52.minutes)
         runCurrent()
-        // Five hours later it is the same day, not the next boundary.
-        advanceTimeBy(5.hours)
-
-        assertEquals(1, runner.runs, "the daily loop fired again inside the same day")
+        // Only the immediate first run so far: the flex window has not been reached yet.
+        assertEquals(1, runner.runs, "the task ran before its flex window")
+        advanceTimeBy(30.seconds)
+        runCurrent()
+        assertEquals(2, runner.runs, "the task did not run in the second half of the flex window")
     }
 
     @Test
-    fun `a machine that slept for days does not wake up with a burst of catch-up runs`() = runTest {
+    fun `the first deferred run of a periodic task waits for the flex window`() = runTest {
         val runner = RecordingRunner { WorkerResult.Success() }
-        // Five minutes before the boundary, 2026-10-06T02:55Z.
-        val clock = JumpingClock(1_791_255_300_000L) { testScheduler.currentTime }
-        val engine = engineFor(scope = this, runner = runner, clock = clock)
+        val engine = engineFor(this, runner)
 
-        engine.schedule(plan(schedule = JvmSchedule.Calendar(JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0))))
-        advanceTimeBy(10.minutes)
-        assertEquals(1, runner.runs, "the daily task did not fire on its boundary")
-
-        // The machine slept for three days. The loop must not replay the three boundaries it
-        // slept through - it wakes up on the next one.
-        clock.jumpMs = 3L * 24 * 3_600_000
-        advanceTimeBy(12.hours)
+        engine.schedule(
+            plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000, flexMs = 900_000, runImmediately = false))
+        )
+        advanceTimeBy(52.minutes)
         runCurrent()
-        assertEquals(1, runner.runs, "the loop replayed the days it slept through")
-
-        // And it keeps its cadence afterwards: one run per boundary, no more.
-        advanceTimeBy(24.hours)
+        assertEquals(0, runner.runs, "the deferred task ran before its first period")
+        advanceTimeBy(30.seconds)
         runCurrent()
-        assertEquals(2, runner.runs, "the loop did not keep its one-run-per-boundary cadence")
+        assertEquals(1, runner.runs, "the deferred task did not run in its flex window")
+    }
+
+    @Test
+    fun `a deferred periodic task without a flex window waits a full interval`() = runTest {
+        val runner = RecordingRunner { WorkerResult.Success() }
+        val engine = engineFor(this, runner)
+
+        engine.schedule(
+            plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000, runImmediately = false))
+        )
+        advanceTimeBy(59.minutes)
+        runCurrent()
+        assertEquals(0, runner.runs, "the deferred task ran before its first interval")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, runner.runs, "the deferred task did not run after its first interval")
+    }
+
+    @Test
+    fun `a long run shifts the next run instead of producing a catch-up burst`() = runTest {
+        val runner = SlowRunner(10.minutes)
+        val engine = engineFor(this, runner)
+
+        engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000, flexMs = 900_000)))
+        advanceTimeBy(2.hours)
+        runCurrent()
+
+        // The first run occupies ten minutes, so the second one is due at 62 minutes and the
+        // third at 125 - outside the budget. A catch-up burst would have produced more.
+        assertEquals(2, runner.runs, "the loop replayed the periods it could not keep up with")
     }
 
     @Test

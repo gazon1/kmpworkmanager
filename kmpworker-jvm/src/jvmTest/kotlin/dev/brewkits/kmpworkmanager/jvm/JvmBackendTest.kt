@@ -6,22 +6,20 @@ import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
-import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -81,6 +79,19 @@ class JvmBackendTest {
     private fun factoryOf(worker: Worker) = object : WorkerFactory {
         override fun createWorker(workerClassName: String): Worker? =
             if (workerClassName == "Echo") worker else null
+    }
+
+    /**
+     * A factory that hands out a worker per worker key.
+     *
+     * A chain runs several workers, and the question "which of them ran?" is the whole point
+     * of the chain tests: one key per worker is what makes the answer observable.
+     */
+    private class KeyedFactory(private val onRun: (String) -> WorkerResult) : WorkerFactory {
+        override fun createWorker(workerClassName: String): Worker? = object : Worker {
+            override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult =
+                onRun(workerClassName)
+        }
     }
 
     @Test
@@ -444,36 +455,6 @@ class JvmBackendTest {
     }
 
     @Test
-    fun `a calendar schedule fires on its wall-clock boundary`() = runTest {
-        val worker = RecordingWorker { WorkerResult.Success() }
-        // Five minutes before a 03:00 boundary, 2026-10-06T02:55Z.
-        val clock = object : Clock() {
-            override fun getZone(): ZoneId = ZoneOffset.UTC
-            override fun withZone(zone: ZoneId): Clock = this
-            override fun instant(): Instant =
-                Instant.ofEpochMilli(1_791_255_300_000L + testScheduler.currentTime)
-        }
-        val backend = JvmBackend(clock = clock, zone = ZoneOffset.UTC, scope = backgroundScope)
-        val runtime = BackendRuntime.create(backend, factoryOf(worker))
-        try {
-            val request = BackendTaskRequest("daily", TaskTrigger.OneTime(), "Echo")
-            assertIs<BackendResult.Success<ScheduleReceipt>>(
-                backend.enqueueCalendar(request, JvmCalendarSchedule.Daily(atHour = 3, atMinute = 0))
-            )
-            advanceTimeBy(10.minutes)
-            runCurrent()
-            assertEquals(1, worker.runs.get(), "the daily task did not fire on its boundary")
-
-            // Five hours later it is still the same day: no second run.
-            advanceTimeBy(5.hours)
-            runCurrent()
-            assertEquals(1, worker.runs.get())
-        } finally {
-            runtime.close()
-        }
-    }
-
-    @Test
     fun `a constraint the JVM cannot honour is rejected by the backend itself`() = runTest {
         val backend = JvmBackend(scope = backgroundScope)
         val runtime = BackendRuntime.create(backend, factoryOf(RecordingWorker { WorkerResult.Success() }))
@@ -489,6 +470,348 @@ class JvmBackendTest {
                         constraints = Constraints(systemConstraints = setOf(SystemConstraint.DEVICE_IDLE))
                     )
                 )
+            )
+        } finally {
+            runtime.close()
+        }
+    }
+    @Test
+    fun `a periodic task with a flex window runs in the second half of the window`() = runTest {
+        val worker = RecordingWorker { WorkerResult.Success() }
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(
+                    BackendTaskRequest(
+                        "flex",
+                        TaskTrigger.Periodic(intervalMs = 3_600_000, flexMs = 900_000),
+                        "Echo"
+                    )
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(1, worker.runs.get(), "the immediate first run did not happen")
+
+            // One hour period, fifteen minutes of flex: the run belongs in the second half of
+            // the last quarter of the period, so 52 minutes and 30 seconds in.
+            advanceTimeBy(52.minutes)
+            runCurrent()
+            assertEquals(1, worker.runs.get(), "the task ran before its flex window")
+            advanceTimeBy(30.seconds)
+            runCurrent()
+            assertEquals(2, worker.runs.get(), "the task did not run in the second half of its flex window")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a flex window that does not fit the interval is rejected`() = runTest {
+        val runtime = BackendRuntime.create(
+            JvmBackend(scope = backgroundScope),
+            factoryOf(RecordingWorker { WorkerResult.Success() })
+        )
+        try {
+            val tooLong = runtime.operations.enqueue(
+                BackendTaskRequest(
+                    "too-long",
+                    TaskTrigger.Periodic(intervalMs = 3_600_000, flexMs = 7_200_000),
+                    "Echo"
+                )
+            )
+            assertIs<BackendResult.Rejected>(tooLong)
+            assertEquals(RejectionReason.INVALID_REQUEST, tooLong.reason)
+
+            val empty = runtime.operations.enqueue(
+                BackendTaskRequest(
+                    "empty",
+                    TaskTrigger.Periodic(intervalMs = 3_600_000, flexMs = 0),
+                    "Echo"
+                )
+            )
+            assertIs<BackendResult.Rejected>(empty)
+            assertEquals(RejectionReason.INVALID_REQUEST, empty.reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a chain with an unsupported constraint in a later step is rejected`() = runTest {
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(RecordingWorker { WorkerResult.Success() }))
+        try {
+            val cases = listOf(
+                Constraints(requiresNetwork = true) to BackendCapability.NETWORK_CONSTRAINTS,
+                Constraints(requiresUnmeteredNetwork = true) to BackendCapability.UNMETERED_NETWORK_CONSTRAINT,
+                Constraints(requiresCharging = true) to BackendCapability.CHARGING_CONSTRAINT,
+                Constraints(allowWhileIdle = true) to BackendCapability.ALLOW_WHILE_IDLE,
+                Constraints(systemConstraints = setOf(SystemConstraint.DEVICE_IDLE)) to BackendCapability.DEVICE_IDLE,
+                Constraints(systemConstraints = setOf(SystemConstraint.REQUIRE_BATTERY_NOT_LOW)) to
+                    BackendCapability.BATTERY_CONSTRAINTS,
+                Constraints(systemConstraints = setOf(SystemConstraint.ALLOW_LOW_STORAGE)) to
+                    BackendCapability.STORAGE_CONSTRAINTS
+            )
+            cases.forEach { (constraints, capability) ->
+                val result = backend.enqueueChain(
+                    BackendChainRequest(
+                        "chain",
+                        listOf(
+                            listOf(TaskRequest("Echo")),
+                            listOf(TaskRequest("Echo", constraints = constraints))
+                        )
+                    )
+                )
+                val unsupported = assertIs<BackendResult.Unsupported>(result)
+                assertEquals(capability, unsupported.capability, "the chain was not refused for $capability")
+            }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a chain step past its deadline is skipped and the dependent steps do not run`() = runTest {
+        val ran = mutableListOf<String>()
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                ran += key
+                WorkerResult.Success()
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest(
+                        "chain",
+                        listOf(
+                            listOf(TaskRequest("First")),
+                            listOf(TaskRequest("Second", deadlineMs = System.currentTimeMillis() - 1_000)),
+                            listOf(TaskRequest("Third"))
+                        )
+                    )
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+
+            assertEquals(listOf("First"), ran, "the chain ran a worker that was past its deadline")
+            val record = runtime.operations.getExecutionHistory(10).value().single()
+            assertEquals(ExecutionStatus.SKIPPED, record.status, "the skipped chain was not recorded as skipped")
+            assertEquals(1, record.completedSteps, "the skipped chain counts the wrong completed steps")
+            assertEquals(null, record.failedStep, "a skipped chain reported a failing step")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a chain retries only the worker that asked for it`() = runTest {
+        val counts = mutableMapOf<String, Int>()
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                val count = (counts[key] ?: 0) + 1
+                counts[key] = count
+                if (key == "Second" && count == 1) WorkerResult.Retry("flaky") else WorkerResult.Success()
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest(
+                        "chain",
+                        listOf(
+                            listOf(TaskRequest("First")),
+                            listOf(TaskRequest("Second", constraints = Constraints(backoffDelayMs = 1_000)))
+                        )
+                    )
+                )
+            )
+            advanceTimeBy(2.seconds)
+            runCurrent()
+
+            assertEquals(1, counts["First"], "the first step ran again after the retry of the second")
+            assertEquals(2, counts["Second"], "the second step was not retried")
+            val record = runtime.operations.getExecutionHistory(10).value().single()
+            assertEquals(ExecutionStatus.SUCCESS, record.status)
+            assertEquals(1, record.retryCount, "the history does not report the retry of the chain worker")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a successful sibling of a retried worker is not run again`() = runTest {
+        val counts = mutableMapOf<String, Int>()
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                val count = (counts[key] ?: 0) + 1
+                counts[key] = count
+                if (key == "Flaky" && count == 1) WorkerResult.Retry("flaky") else WorkerResult.Success()
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest(
+                        "chain",
+                        listOf(
+                            listOf(
+                                TaskRequest("Good"),
+                                TaskRequest("Flaky", constraints = Constraints(backoffDelayMs = 1_000))
+                            )
+                        )
+                    )
+                )
+            )
+            advanceTimeBy(2.seconds)
+            runCurrent()
+
+            assertEquals(1, counts["Good"], "the successful sibling ran again after the retry")
+            assertEquals(2, counts["Flaky"], "the failing worker was not retried")
+            assertEquals(ExecutionStatus.SUCCESS, runtime.operations.getExecutionHistory(10).value().single().status)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a chain worker respects its own delay and attempt cap`() = runTest {
+        val counts = mutableMapOf<String, Int>()
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                val count = (counts[key] ?: 0) + 1
+                counts[key] = count
+                WorkerResult.Retry("flaky", delayMs = 5_000, attemptCap = 2)
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest("chain", listOf(listOf(TaskRequest("Second"))))
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertEquals(1, counts["Second"])
+
+            advanceTimeBy(3.seconds)
+            runCurrent()
+            assertEquals(1, counts["Second"], "the retry ran before the delay it asked for")
+
+            advanceTimeBy(2.seconds)
+            runCurrent()
+            assertEquals(2, counts["Second"], "the retry did not run after its delay")
+
+            advanceTimeBy(30.seconds)
+            runCurrent()
+            assertEquals(2, counts["Second"], "the worker ran past its attempt cap")
+
+            val record = runtime.operations.getExecutionHistory(10).value().single()
+            assertEquals(ExecutionStatus.FAILURE, record.status)
+            assertEquals(0, record.failedStep, "the chain reported the wrong failing step")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a failed chain step does not run the next stage`() = runTest {
+        val ran = mutableListOf<String>()
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                ran += key
+                if (key == "Failing") WorkerResult.Failure("nope") else WorkerResult.Success()
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest(
+                        "chain",
+                        listOf(listOf(TaskRequest("Failing")), listOf(TaskRequest("Never")))
+                    )
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+
+            assertEquals(listOf("Failing"), ran, "the chain ran a stage after a failing one")
+            val record = runtime.operations.getExecutionHistory(10).value().single()
+            assertEquals(ExecutionStatus.FAILURE, record.status)
+            assertEquals(0, record.failedStep)
+            assertEquals(0, record.completedSteps)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `an exception in the third step of a chain is recorded as that step`() = runTest {
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                if (key == "Third") throw IllegalStateException("boom") else WorkerResult.Success()
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest(
+                        "chain",
+                        listOf(
+                            listOf(TaskRequest("First")),
+                            listOf(TaskRequest("Second")),
+                            listOf(TaskRequest("Third"))
+                        )
+                    )
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+
+            val record = runtime.operations.getExecutionHistory(10).value().single()
+            assertEquals(ExecutionStatus.FAILURE, record.status)
+            assertEquals(2, record.failedStep, "the history points at the wrong step of the chain")
+            assertEquals(2, record.completedSteps, "the history counts the wrong number of completed steps")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a cancellation in a chain is not recorded as a failure`() = runTest {
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(
+            backend,
+            KeyedFactory { key ->
+                if (key == "First") throw CancellationException("stop") else WorkerResult.Success()
+            }
+        )
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                backend.enqueueChain(
+                    BackendChainRequest("chain", listOf(listOf(TaskRequest("First")), listOf(TaskRequest("Second"))))
+                )
+            )
+            advanceTimeBy(1.seconds)
+            runCurrent()
+
+            assertTrue(
+                runtime.operations.getExecutionHistory(10).value().none { it.status == ExecutionStatus.FAILURE },
+                "a cancellation was written to the history as a failure"
             )
         } finally {
             runtime.close()

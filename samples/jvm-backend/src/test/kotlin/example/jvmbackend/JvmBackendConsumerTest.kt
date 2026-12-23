@@ -7,7 +7,6 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.jvm.JvmBackend
-import java.time.ZoneId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +32,7 @@ class JvmBackendConsumerTest {
     fun `a one-time task runs in the consumer process`() = runBlocking {
         val ran = CompletableDeferred<String?>()
         val runtime = BackendRuntime.create(
-            backend = JvmBackend(zone = ZoneId.of("UTC")),
+            backend = JvmBackend(),
             workerFactory = SampleWorkerFactory { ran.complete(it) },
         )
         try {
@@ -58,7 +57,7 @@ class JvmBackendConsumerTest {
         val runs = mutableListOf<String?>()
         val first = CompletableDeferred<Unit>()
         val runtime = BackendRuntime.create(
-            backend = JvmBackend(zone = ZoneId.of("UTC")),
+            backend = JvmBackend(),
             workerFactory = SampleWorkerFactory { input ->
                 synchronized(runs) { runs.add(input) }
                 first.complete(Unit)
@@ -83,7 +82,7 @@ class JvmBackendConsumerTest {
     @Test
     fun `runNow executes a scheduled task without touching its schedule`() = runBlocking {
         val ran = CompletableDeferred<Unit>()
-        val backend = JvmBackend(zone = ZoneId.of("UTC"))
+        val backend = JvmBackend()
         val runtime = BackendRuntime.create(
             backend = backend,
             workerFactory = SampleWorkerFactory { ran.complete(Unit) },
@@ -108,7 +107,7 @@ class JvmBackendConsumerTest {
     @Test
     fun `an operating-system constraint is rejected instead of ignored`() = runBlocking {
         val runtime = BackendRuntime.create(
-            backend = JvmBackend(zone = ZoneId.of("UTC")),
+            backend = JvmBackend(),
             workerFactory = SampleWorkerFactory(),
         )
         try {

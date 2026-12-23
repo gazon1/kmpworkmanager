@@ -27,7 +27,6 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
-import java.time.ZoneId
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -136,7 +135,8 @@ val jvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
         CapabilitySupport(
             BackendCapability.TASK_CHAINS,
             Guarantee.BEST_EFFORT,
-            "Steps run in order, the workers of one step run in parallel; no chain-level retry"
+            "Steps run in order, the workers of one step run in parallel; a worker that asks " +
+                "for a retry is retried on its own, the chain itself is not run again"
         )
     )
 )
@@ -147,7 +147,7 @@ val jvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
  * ## What it is
  *
  * A scheduler that runs the library's own workers inside the consumer's JVM process, using
- * coroutine-owned loops and an injected [Clock] and [ZoneId]. It implements the published SPI
+ * coroutine-owned loops and an injected [Clock]. It implements the published SPI
  * v1 ([PlatformBackend]) and depends on `kmpworker-core` only - no Android facade, no native
  * engine, no DI framework.
  *
@@ -181,7 +181,6 @@ val jvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
 @Suppress("TooManyFunctions") // The SPI exposes one operation per scheduling concern.
 class JvmBackend(
     private val clock: Clock = Clock.systemUTC(),
-    private val zone: ZoneId = ZoneId.systemDefault(),
     scope: CoroutineScope? = null,
     defaultMaxRetries: Int = DEFAULT_MAX_RETRIES
 ) : PlatformBackend {
@@ -218,7 +217,6 @@ class JvmBackend(
     private val engine: JvmTaskEngine = JvmTaskEngine(
         scope = backendScope,
         clock = clock,
-        zone = zone,
         logger = BackendLogger { level, tag, message, cause -> backendLogger.log(level, tag, message, cause) },
         runner = JvmTaskRunner { taskId, workerKey, inputJson, attempt ->
             val host = executionHost
@@ -241,33 +239,15 @@ class JvmBackend(
         if (request.id.isBlank() || request.workerKey.isBlank()) {
             return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task id and worker key must not be blank")
         }
-        unsupportedFeature(request)?.let { return it }
+        unsupportedConstraint(request.constraints)?.let { return it }
+        invalidFlex(request)?.let { return it }
         periodicDeadline(request)?.let { return it }
         val plan = planFor(request) ?: return BackendResult.Unsupported(BackendCapability.CONTENT_URI)
-        engine.schedule(plan)
-        return BackendResult.Success(ScheduleReceipt(request.id))
-    }
-
-    /**
-     * Arms [request] with a wall-clock recurrence instead of a fixed interval.
-     *
-     * The request is the same normalized request [enqueue] takes; only the trigger differs.
-     * The next boundary is derived from the injected [Clock] and [ZoneId] after every run, so a
-     * suspended machine lands on the next boundary instead of firing a burst of catch-ups.
-     */
-    suspend fun enqueueCalendar(
-        request: BackendTaskRequest,
-        schedule: JvmCalendarSchedule
-    ): BackendResult<ScheduleReceipt> {
-        notReady()?.let { return it }
-        if (request.id.isBlank() || request.workerKey.isBlank()) {
-            return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task id and worker key must not be blank")
+        if (!engine.schedule(plan)) {
+            // The engine was closed between the readiness check and the registration: a
+            // receipt for work that will never run would be a lie.
+            return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY, "The backend was closed")
         }
-        unsupportedFeature(request)?.let { return it }
-        periodicDeadline(request)?.let { return it }
-        val plan = planFor(request, JvmSchedule.Calendar(schedule))
-            ?: return BackendResult.Unsupported(BackendCapability.CONTENT_URI)
-        engine.schedule(plan)
         return BackendResult.Success(ScheduleReceipt(request.id))
     }
 
@@ -276,22 +256,35 @@ class JvmBackend(
         if (request.id.isBlank() || request.steps.isEmpty() || request.steps.any { it.isEmpty() }) {
             return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Chain must have an id and non-empty steps")
         }
-        unsupportedChainFeature(request)?.let { return it }
+        // Every worker of the chain is checked: a chain that carries a constraint the backend
+        // cannot honour is refused as a whole, before a single worker is armed.
+        request.steps.flatten().forEach { task ->
+            unsupportedConstraint(task.constraints ?: Constraints())?.let { return it }
+        }
         val plan = JvmChainPlan(
             id = request.id,
             steps = request.steps.map { step -> step.map { task -> task.toStep() } },
-            constraints = request.steps.flatten().firstOrNull()?.constraints ?: Constraints(),
             tags = request.steps.flatten().flatMap { it.tags }.toSet(),
             deadlineEpochMillis = null,
             policy = request.policy
         )
-        engine.schedule(plan)
+        if (!engine.schedule(plan)) {
+            // The engine was closed between the readiness check and the registration.
+            return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY, "The backend was closed")
+        }
         return BackendResult.Success(ScheduleReceipt(request.id))
     }
 
+    /**
+     * One chain step, with the constraints and the deadline of *its* worker.
+     *
+     * A chain has no settings of its own: the request that carries the constraint is the one
+     * that has to honour it, and the first step of the chain is not a stand-in for the others.
+     */
     private fun TaskRequest.toStep(): JvmChainStep = JvmChainStep(
         workerKey = workerClassName,
         inputJson = inputJson,
+        constraints = constraints ?: Constraints(),
         deadlineMs = deadlineMs,
         mergeOutputFromPreviousStep = mergeOutputFromPreviousStep
     )
@@ -339,6 +332,9 @@ class JvmBackend(
             // the caller already observed.
             JvmImmediateResult.CANCELLED ->
                 BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task '$taskId' was cancelled")
+            // A closed backend starts no new work: the run would outlive the close.
+            JvmImmediateResult.CLOSED ->
+                BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY, "The backend was closed")
         }
     }
 
@@ -385,36 +381,26 @@ class JvmBackend(
             null
         }
 
-    /** The features this backend cannot honour, with the capability that is missing. */
-    private fun unsupportedFeature(request: BackendTaskRequest): BackendResult.Unsupported? {
-        val constraints = request.constraints
-        return when {
-            constraints.requiresNetwork -> unsupported(BackendCapability.NETWORK_CONSTRAINTS)
-            constraints.requiresUnmeteredNetwork -> unsupported(BackendCapability.UNMETERED_NETWORK_CONSTRAINT)
-            constraints.requiresCharging -> unsupported(BackendCapability.CHARGING_CONSTRAINT)
-            constraints.allowWhileIdle -> unsupported(BackendCapability.ALLOW_WHILE_IDLE)
-            SystemConstraint.DEVICE_IDLE in constraints.systemConstraints -> unsupported(BackendCapability.DEVICE_IDLE)
-            SystemConstraint.ALLOW_LOW_BATTERY in constraints.systemConstraints ||
-                SystemConstraint.REQUIRE_BATTERY_NOT_LOW in constraints.systemConstraints ->
-                unsupported(BackendCapability.BATTERY_CONSTRAINTS)
+    /**
+     * The system constraints this backend cannot honour, with the capability that is missing.
+     *
+     * The same check serves a single task and every worker of a chain: a constraint that
+     * cannot be honoured is refused where it was asked for, not silently dropped.
+     */
+    private fun unsupportedConstraint(constraints: Constraints): BackendResult.Unsupported? = when {
+        constraints.requiresNetwork -> unsupported(BackendCapability.NETWORK_CONSTRAINTS)
+        constraints.requiresUnmeteredNetwork -> unsupported(BackendCapability.UNMETERED_NETWORK_CONSTRAINT)
+        constraints.requiresCharging -> unsupported(BackendCapability.CHARGING_CONSTRAINT)
+        constraints.allowWhileIdle -> unsupported(BackendCapability.ALLOW_WHILE_IDLE)
+        SystemConstraint.DEVICE_IDLE in constraints.systemConstraints -> unsupported(BackendCapability.DEVICE_IDLE)
+        SystemConstraint.ALLOW_LOW_BATTERY in constraints.systemConstraints ||
+            SystemConstraint.REQUIRE_BATTERY_NOT_LOW in constraints.systemConstraints ->
+            unsupported(BackendCapability.BATTERY_CONSTRAINTS)
 
-            SystemConstraint.ALLOW_LOW_STORAGE in constraints.systemConstraints ->
-                unsupported(BackendCapability.STORAGE_CONSTRAINTS)
+        SystemConstraint.ALLOW_LOW_STORAGE in constraints.systemConstraints ->
+            unsupported(BackendCapability.STORAGE_CONSTRAINTS)
 
-            else -> null
-        }
-    }
-
-    private fun unsupportedChainFeature(request: BackendChainRequest): BackendResult.Unsupported? {
-        val constraints = request.steps.flatten().mapNotNull { it.constraints }
-        return when {
-            constraints.any { it.requiresNetwork } -> unsupported(BackendCapability.NETWORK_CONSTRAINTS)
-            constraints.any { it.requiresUnmeteredNetwork } ->
-                unsupported(BackendCapability.UNMETERED_NETWORK_CONSTRAINT)
-            constraints.any { it.requiresCharging } -> unsupported(BackendCapability.CHARGING_CONSTRAINT)
-            constraints.any { it.allowWhileIdle } -> unsupported(BackendCapability.ALLOW_WHILE_IDLE)
-            else -> null
-        }
+        else -> null
     }
 
     private fun unsupported(capability: BackendCapability): BackendResult.Unsupported =
@@ -422,6 +408,23 @@ class JvmBackend(
             capability,
             "The in-process JVM backend cannot honour this constraint; no operating system is involved"
         )
+
+    /**
+     * A flex window that cannot describe a flex window.
+     *
+     * A flex window longer than the period it belongs to has no meaning, and a window of
+     * zero milliseconds is not a window. Such a request is refused at the boundary instead of
+     * being clamped into something the caller did not ask for.
+     */
+    private fun invalidFlex(request: BackendTaskRequest): BackendResult.Rejected? {
+        val trigger = request.trigger as? TaskTrigger.Periodic ?: return null
+        val flexMs = trigger.flexMs ?: return null
+        if (flexMs in 1..trigger.intervalMs) return null
+        return BackendResult.Rejected(
+            RejectionReason.INVALID_REQUEST,
+            "flexMs must be between 1 and the interval (${trigger.intervalMs}ms), got ${flexMs}ms"
+        )
+    }
 
     /**
      * A periodic task runs forever by design, so a total deadline on it is meaningless.
@@ -435,30 +438,23 @@ class JvmBackend(
         }
 
     /** Maps a normalized request onto the engine's schedule model. */
-    private fun planFor(
-        request: BackendTaskRequest,
-        scheduleOverride: JvmSchedule? = null
-    ): JvmTaskPlan? {
-        val schedule = scheduleOverride ?: when (val trigger = request.trigger) {
+    private fun planFor(request: BackendTaskRequest): JvmTaskPlan? {
+        val schedule = when (val trigger = request.trigger) {
             is TaskTrigger.OneTime -> JvmSchedule.OneShot(trigger.initialDelayMs.coerceAtLeast(0))
             is TaskTrigger.Exact -> JvmSchedule.OneShot((trigger.atEpochMillis - clock.millis()).coerceAtLeast(0))
             is TaskTrigger.Windowed -> JvmSchedule.OneShot((trigger.earliest - clock.millis()).coerceAtLeast(0))
             is TaskTrigger.Periodic -> JvmSchedule.Periodic(
                 intervalMs = trigger.intervalMs,
                 flexMs = trigger.flexMs,
-                // The SPI defers the first execution by one full interval when the task must not
-                // run immediately; everything after that is a plain fixed interval.
-                initialDelayMs = if (trigger.runImmediately) {
-                    trigger.initialDelayMs.coerceAtLeast(0)
-                } else {
-                    trigger.initialDelayMs + trigger.intervalMs
-                }
+                initialDelayMs = trigger.initialDelayMs.coerceAtLeast(0),
+                // The SPI defers the first execution when the task must not run immediately;
+                // the engine places that first run in the flex window of the first period.
+                runImmediately = trigger.runImmediately
             )
 
             is TaskTrigger.ContentUri -> return null
         }
         val deadline = when {
-            scheduleOverride != null -> request.deadlineEpochMillis
             request.trigger is TaskTrigger.Windowed -> minOf(
                 request.deadlineEpochMillis ?: Long.MAX_VALUE,
                 (request.trigger as TaskTrigger.Windowed).latest

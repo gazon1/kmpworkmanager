@@ -1,24 +1,32 @@
 package dev.brewkits.kmpworkmanager.jvm
 
 import dev.brewkits.kmpworkmanager.backend.BackendLogger
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendRuntime
+import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import dev.brewkits.kmpworkmanager.background.domain.Worker
+import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
+import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.time.Clock
-import java.time.ZoneId
-import java.time.ZoneOffset
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -28,6 +36,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -109,15 +118,42 @@ class JvmConcurrencyTest {
         }
     }
 
+    /**
+     * A worker that ignores the cancellation and finishes its work anyway.
+     *
+     * The cancellation of a worker is cooperative, so a worker *may* come back after it was
+     * cancelled. The engine has to survive that: the result belongs to the generation it
+     * started in and may not be published for the task that replaced it.
+     */
+    private class StubbornRunner : JvmTaskRunner {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val runs = AtomicInteger(0)
+
+        override suspend fun run(
+            taskId: String,
+            workerKey: String,
+            inputJson: String?,
+            attempt: Int
+        ): WorkerResult {
+            runs.incrementAndGet()
+            started.complete(Unit)
+            try {
+                release.await()
+            } catch (cause: CancellationException) {
+                // The worker does not stop: it finishes its work and reports the result.
+            }
+            return WorkerResult.Success()
+        }
+    }
+
     private fun engineFor(
         scope: TestScope,
         runner: JvmTaskRunner,
-        clock: Clock = Clock.systemUTC(),
-        zone: ZoneId = ZoneOffset.UTC
+        clock: Clock = Clock.systemUTC()
     ) = JvmTaskEngine(
         scope = scope.backgroundScope,
         clock = clock,
-        zone = zone,
         logger = BackendLogger { _, _, _, _ -> },
         runner = runner
     )
@@ -132,7 +168,6 @@ class JvmConcurrencyTest {
     private fun realEngine(runner: JvmTaskRunner) = JvmTaskEngine(
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
         clock = Clock.systemUTC(),
-        zone = ZoneOffset.UTC,
         logger = BackendLogger { _, _, _, _ -> },
         runner = runner
     )
@@ -185,6 +220,93 @@ class JvmConcurrencyTest {
         assertTrue(
             state == TaskState.Enqueued || state == TaskState.Cancelled,
             "the task ended up in an unexpected state: " + state
+        )
+    }
+
+    @Test
+    fun `a cancel racing a replace leaves the state and the loop in agreement`() = runTest {
+        val runner = CountingRunner()
+        val engine = engineFor(this, runner)
+        // The first run is an hour away, so nothing runs while the race itself happens.
+        engine.schedule(plan(schedule = hourly))
+
+        runBlocking {
+            val go = CompletableDeferred<Unit>()
+            val racers = listOf(
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.REPLACE))
+                },
+                async(Dispatchers.Default) {
+                    go.await()
+                    engine.cancel("job")
+                }
+            )
+            go.complete(Unit)
+            racers.awaitAll()
+        }
+
+        val state = engine.observeState("job").first()
+        advanceTimeBy(2.hours + 1.minutes)
+        runCurrent()
+
+        // The state and the loop have to agree. A task that says "cancelled" while its loop
+        // is still running is the bug this test is about: the cancellation of the old
+        // generation overwrote the state of the new one.
+        if (state == TaskState.Cancelled) {
+            assertEquals(0, runner.runs.get(), "a cancelled task kept running")
+        } else {
+            assertTrue(runner.runs.get() > 0, "an enqueued task did not run")
+        }
+    }
+
+    @Test
+    fun `a worker that finishes after a replace does not change the new generation`() = runTest {
+        val runner = StubbornRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        // The task is replaced while its worker is still running. The new generation waits an
+        // hour, so only the stale worker can produce a run in this test.
+        engine.schedule(
+            plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000, initialDelayMs = 3_600_000), policy = ExistingPolicy.REPLACE)
+        )
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(
+            TaskState.Enqueued,
+            engine.observeState("job").first(),
+            "the stale worker wrote the state of the task that replaced it"
+        )
+        assertTrue(
+            engine.history(10).none { it.status == ExecutionStatus.SUCCESS },
+            "the stale worker published a success for the task that replaced it"
+        )
+    }
+
+    @Test
+    fun `a worker that finishes after a cancel does not record a success`() = runTest {
+        val runner = StubbornRunner()
+        val engine = engineFor(this, runner)
+        engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+        runner.started.await()
+
+        engine.cancel("job")
+        runner.release.complete(Unit)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+
+        assertEquals(
+            TaskState.Cancelled,
+            engine.observeState("job").first(),
+            "the cancelled task is not in the cancelled state"
+        )
+        assertTrue(
+            engine.history(10).none { it.status == ExecutionStatus.SUCCESS },
+            "a cancelled run was written to the history as a success"
         )
     }
 
@@ -318,7 +440,8 @@ class JvmConcurrencyTest {
         engine.schedule(plan(schedule = hourly))
         engine.close()
 
-        engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.REPLACE))
+        val accepted = engine.schedule(plan(schedule = hourly, policy = ExistingPolicy.REPLACE))
+        assertFalse(accepted, "a closed engine accepted a task")
         advanceTimeBy(2.hours + 1.minutes)
         runCurrent()
 
@@ -362,6 +485,99 @@ class JvmConcurrencyTest {
             assertTrue(runTimes.size <= 1, "the race left more than one loop running: " + runTimes.size)
         } finally {
             engine.close()
+        }
+    }
+
+    @Test
+    fun `a run-now racing a close starts no work behind the close`() = runTest {
+        val runTimes = Collections.synchronizedList(mutableListOf<Long>())
+        val closedAt = AtomicLong(Long.MAX_VALUE)
+        val runner = JvmTaskRunner { _, _, _, _ ->
+            runTimes.add(System.nanoTime())
+            WorkerResult.Success()
+        }
+        // Real threads: a close that waits for the coroutines it owns can only finish when
+        // the scheduler that owns them is running.
+        val engine = realEngine(runner)
+        try {
+            engine.schedule(plan(schedule = JvmSchedule.OneShot(delayMs = 0)))
+            val results = Collections.synchronizedList(mutableListOf<JvmImmediateResult>())
+            runBlocking {
+                val go = CompletableDeferred<Unit>()
+                val racers = listOf(
+                    async(Dispatchers.Default) {
+                        go.await()
+                        results.add(engine.runNow("job"))
+                    },
+                    async(Dispatchers.Default) {
+                        go.await()
+                        engine.close()
+                        closedAt.set(System.nanoTime())
+                    }
+                )
+                go.complete(Unit)
+                racers.awaitAll()
+            }
+
+            // The run-now either started before the close and was cancelled with it, or it
+            // was refused. What must not happen is a worker that runs behind the close.
+            assertTrue(runTimes.all { it < closedAt.get() }, "a worker ran behind the close")
+            assertTrue(
+                results.all { it == JvmImmediateResult.STARTED || it == JvmImmediateResult.CLOSED },
+                "a run-now ended in an unexpected result: " + results
+            )
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
+    fun `an enqueue racing a close is acknowledged or refused, never silently dropped`() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val backend = JvmBackend(scope = scope)
+        val runtime = BackendRuntime.create(
+            backend,
+            object : WorkerFactory {
+                override fun createWorker(workerClassName: String): Worker? = object : Worker {
+                    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult =
+                        WorkerResult.Success()
+                }
+            }
+        )
+        val results = Collections.synchronizedList(mutableListOf<BackendResult<ScheduleReceipt>>())
+        try {
+            runBlocking {
+                val go = CompletableDeferred<Unit>()
+                val racers = listOf(
+                    async(Dispatchers.Default) {
+                        go.await()
+                        results.add(
+                            runtime.operations.enqueue(BackendTaskRequest("task", TaskTrigger.OneTime(), "Echo"))
+                        )
+                    },
+                    async(Dispatchers.Default) {
+                        go.await()
+                        // Only the backend is closed: the runtime stays usable, so the enqueue
+                        // in flight is not cancelled but answered.
+                        backend.close()
+                    }
+                )
+                go.complete(Unit)
+                racers.awaitAll()
+            }
+
+            // The caller gets an answer it can act on: either the task is registered, or the
+            // request is refused. A receipt for work that was never registered is the failure
+            // this test is about.
+            results.forEach { result ->
+                assertTrue(
+                    result is BackendResult.Success || result is BackendResult.Rejected,
+                    "the enqueue ended in an unexpected result: " + result
+                )
+            }
+        } finally {
+            runtime.close()
+            scope.cancel()
         }
     }
 
@@ -421,7 +637,6 @@ class JvmConcurrencyTest {
                 listOf(JvmChainStep("second")),
                 listOf(JvmChainStep("third"))
             ),
-            constraints = Constraints(),
             tags = emptySet(),
             deadlineEpochMillis = null,
             policy = ExistingPolicy.KEEP
