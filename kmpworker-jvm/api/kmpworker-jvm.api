@@ -1,0 +1,69 @@
+public final class dev/brewkits/kmpworkmanager/jvm/JvmBackend : dev/brewkits/kmpworkmanager/backend/PlatformBackend {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/jvm/JvmBackend$Companion;
+	public static final field DEFAULT_MAX_RETRIES I
+	public fun <init> ()V
+	public fun <init> (Ljava/time/Clock;Ljava/time/ZoneId;Lkotlinx/coroutines/CoroutineScope;I)V
+	public synthetic fun <init> (Ljava/time/Clock;Ljava/time/ZoneId;Lkotlinx/coroutines/CoroutineScope;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByWorkerKey (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueue (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun enqueueCalendar (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun flushPendingProgress ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public fun getDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun runNow (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/jvm/JvmBackend$Companion {
+}
+
+public final class dev/brewkits/kmpworkmanager/jvm/JvmBackendKt {
+	public static final fun getJvmBackendCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule {
+}
+
+public final class dev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Daily : dev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule {
+	public fun <init> (II)V
+	public final fun component1 ()I
+	public final fun component2 ()I
+	public final fun copy (II)Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Daily;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Daily;IIILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Daily;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAtHour ()I
+	public final fun getAtMinute ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Weekly : dev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule {
+	public fun <init> (Ljava/time/DayOfWeek;II)V
+	public final fun component1 ()Ljava/time/DayOfWeek;
+	public final fun component2 ()I
+	public final fun component3 ()I
+	public final fun copy (Ljava/time/DayOfWeek;II)Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Weekly;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Weekly;Ljava/time/DayOfWeek;IIILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule$Weekly;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAtHour ()I
+	public final fun getAtMinute ()I
+	public final fun getDayOfWeek ()Ljava/time/DayOfWeek;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/jvm/JvmScheduleMath {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/jvm/JvmScheduleMath;
+	public final fun delayUntil (Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule;Ljava/time/ZonedDateTime;)Ljava/time/Duration;
+	public final fun nextOccurrence (Ldev/brewkits/kmpworkmanager/jvm/JvmCalendarSchedule;Ljava/time/ZonedDateTime;)Ljava/time/ZonedDateTime;
+}
+

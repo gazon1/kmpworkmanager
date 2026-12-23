@@ -25,8 +25,10 @@ and runs against the published Maven coordinates. Run it with
 
 Android and JVM Desktop are the supported first-party platforms.
 The Android implementation and its existing `KmpWorkManager.initialize` API live in
-`dev.brewkits:kmpworkmanager`, which exposes Core transitively. A built-in Desktop
-scheduler is tracked by #8.
+`dev.brewkits:kmpworkmanager`, which exposes Core transitively. The official in-process
+JVM Desktop backend lives in [`dev.brewkits:kmpworkmanager-jvm`](../kmpworker-jvm/README.md)
+and depends on Core only; its capability table is in
+[docs/jvm-backend.md](../docs/jvm-backend.md).
 
 ## Migration boundary
 

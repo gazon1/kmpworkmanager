@@ -41,6 +41,7 @@ dependencyResolutionManagement {
 }
 
 include(":kmpworker-core")
+include(":kmpworker-jvm")
 include(":kmpworker")
 include(":kmpworker-http")
 include(":kmpworker-annotations")

@@ -1,0 +1,142 @@
+package example.jvmbackend
+
+import dev.brewkits.kmpworkmanager.backend.BackendCapability
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendRuntime
+import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import dev.brewkits.kmpworkmanager.jvm.JvmBackend
+import java.time.ZoneId
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+/**
+ * Consumes the published `dev.brewkits:kmpworkmanager-jvm` artifact.
+ *
+ * The point of this sample is the boundary: a plain JVM project, no Android SDK, no Apple
+ * tooling, and the backend comes from Maven with the Core SPI transitively.
+ */
+class JvmBackendConsumerTest {
+
+    @Test
+    fun `a one-time task runs in the consumer process`() = runBlocking {
+        val ran = CompletableDeferred<String?>()
+        val runtime = BackendRuntime.create(
+            backend = JvmBackend(zone = ZoneId.of("UTC")),
+            workerFactory = SampleWorkerFactory { ran.complete(it) },
+        )
+        try {
+            val receipt = runtime.operations.enqueue(
+                BackendTaskRequest(
+                    id = "sync-once",
+                    trigger = TaskTrigger.OneTime(initialDelayMs = 0),
+                    workerKey = "SyncWorker",
+                    inputJson = "{\"page\":1}",
+                )
+            )
+            assertIs<BackendResult.Success<*>>(receipt)
+            val input = withTimeout(10_000) { ran.await() }
+            assertEquals("{\"page\":1}", input)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a periodic task runs immediately and keeps its schedule`() = runBlocking {
+        val runs = mutableListOf<String?>()
+        val first = CompletableDeferred<Unit>()
+        val runtime = BackendRuntime.create(
+            backend = JvmBackend(zone = ZoneId.of("UTC")),
+            workerFactory = SampleWorkerFactory { input ->
+                synchronized(runs) { runs.add(input) }
+                first.complete(Unit)
+            },
+        )
+        try {
+            val result = runtime.operations.enqueue(
+                BackendTaskRequest(
+                    id = "sync-periodic",
+                    trigger = TaskTrigger.Periodic(intervalMs = 15 * 60 * 1000L, runImmediately = true),
+                    workerKey = "SyncWorker",
+                )
+            )
+            assertIs<BackendResult.Success<*>>(result)
+            withTimeout(10_000) { first.await() }
+            assertEquals(1, synchronized(runs) { runs.size })
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `runNow executes a scheduled task without touching its schedule`() = runBlocking {
+        val ran = CompletableDeferred<Unit>()
+        val backend = JvmBackend(zone = ZoneId.of("UTC"))
+        val runtime = BackendRuntime.create(
+            backend = backend,
+            workerFactory = SampleWorkerFactory { ran.complete(Unit) },
+        )
+        try {
+            // Armed far in the future, so only the immediate run can produce the execution.
+            runtime.operations.enqueue(
+                BackendTaskRequest(
+                    id = "sync-later",
+                    trigger = TaskTrigger.OneTime(initialDelayMs = 60 * 60 * 1000L),
+                    workerKey = "SyncWorker",
+                )
+            )
+            val now = backend.runNow("sync-later")
+            assertIs<BackendResult.Success<*>>(now)
+            withTimeout(10_000) { ran.await() }
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `an operating-system constraint is rejected instead of ignored`() = runBlocking {
+        val runtime = BackendRuntime.create(
+            backend = JvmBackend(zone = ZoneId.of("UTC")),
+            workerFactory = SampleWorkerFactory(),
+        )
+        try {
+            val result = runtime.operations.enqueue(
+                BackendTaskRequest(
+                    id = "sync-online",
+                    trigger = TaskTrigger.OneTime(),
+                    workerKey = "SyncWorker",
+                    constraints = Constraints(requiresNetwork = true),
+                )
+            )
+            val unsupported = assertIs<BackendResult.Unsupported>(result)
+            assertEquals(BackendCapability.NETWORK_CONSTRAINTS, unsupported.capability)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `closing the backend leaves the caller's scope alive`() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val backend = JvmBackend(scope = scope)
+            val runtime = BackendRuntime.create(backend = backend, workerFactory = SampleWorkerFactory())
+            runtime.close()
+            assertTrue(scope.isActive, "closing the backend cancelled the caller-owned scope")
+        } finally {
+            scope.cancel()
+        }
+    }
+}

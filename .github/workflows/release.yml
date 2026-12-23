@@ -81,8 +81,8 @@ jobs:
         run: |
           sed -i '' "s/^VERSION_NAME=.*/VERSION_NAME=${{ steps.version.outputs.new }}/" gradle.properties
           sed -i '' -E \
-            "s#(implementation\(\"dev\.brewkits:kmpworkmanager(-core|-http|-testing)?:)[0-9]+\.[0-9]+\.[0-9]+#\1${{ steps.version.outputs.new }}#g" \
-            README.md kmpworker-core/README.md
+            "s#(implementation\(\"dev\.brewkits:kmpworkmanager(-core|-http|-testing|-jvm)?:)[0-9]+\.[0-9]+\.[0-9]+#\1${{ steps.version.outputs.new }}#g" \
+            README.md kmpworker-core/README.md kmpworker-jvm/README.md
           echo "gradle.properties now contains:"
           grep VERSION_NAME gradle.properties
           echo "README coordinates now read:"
@@ -130,6 +130,7 @@ jobs:
             echo '```kotlin'
             echo 'implementation("dev.brewkits:kmpworkmanager:${{ steps.version.outputs.new }}")          // core engine (no Ktor)'
             echo 'implementation("dev.brewkits:kmpworkmanager-core:${{ steps.version.outputs.new }}")     // Core SPI for JVM backends'
+            echo 'implementation("dev.brewkits:kmpworkmanager-jvm:${{ steps.version.outputs.new }}")     // in-process JVM Desktop backend'
             echo 'implementation("dev.brewkits:kmpworkmanager-http:${{ steps.version.outputs.new }}")     // optional — Ktor 3 HTTP workers'
             echo '```'
           } >> release_notes_body.md
@@ -142,7 +143,7 @@ jobs:
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add gradle.properties README.md kmpworker-core/README.md CHANGELOG.md
+          git add gradle.properties README.md kmpworker-core/README.md kmpworker-jvm/README.md CHANGELOG.md
           git commit -m "release: ${{ steps.version.outputs.tag }}"
           git tag "${{ steps.version.outputs.tag }}"
           git push origin HEAD:main

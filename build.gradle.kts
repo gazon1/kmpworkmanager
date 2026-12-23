@@ -119,6 +119,8 @@ subprojects {
 val expectedMavenArtifacts = listOf(
     "kmpworkmanager-core",
     "kmpworkmanager-core-jvm",
+    "kmpworkmanager-jvm",
+    "kmpworkmanager-jvm-jvm",
     "kmpworkmanager",
     "kmpworkmanager-android",
     "kmpworkmanager-http",
@@ -201,6 +203,79 @@ tasks.register("verifyAndroidFacadePublication") {
     dependsOn(":kmpworker:verifyAndroidFacadePublication")
 }
 
+// The JVM backend is a separate artifact on purpose: it must build and run on a plain JVM,
+// without an Android SDK and without Apple tooling, and it must depend on the published Core
+// contract and nothing else. This task checks the second half of that promise against the
+// staged publication instead of against the build script, because the build script is exactly
+// the thing that could drift.
+val verifyJvmBackendPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify the staged JVM backend publication's coordinates and dependencies."
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    doLast {
+        // The root publication carries the multiplatform metadata (its dependency is the Core
+        // root artifact); the JVM publication carries the JVM variant (its dependency is the
+        // Core JVM artifact). Both must depend on Core and on nothing else but the stdlib.
+        val artifacts = listOf(
+            "kmpworkmanager-jvm" to "kmpworkmanager-core",
+            "kmpworkmanager-jvm-jvm" to "kmpworkmanager-core-jvm"
+        )
+        artifacts.forEach { (artifact, coreDependency) ->
+            val directory = staging.get().dir("$artifact/$versionName").asFile
+            val base = "$artifact-$versionName"
+            val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                .newDocumentBuilder().parse(directory.resolve("$base.pom"))
+            val root = xml.documentElement
+            check(root.getElementsByTagName("artifactId").item(0).textContent == artifact)
+            check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits")
+            val deps = root.getElementsByTagName("dependency")
+            val declared = (0 until deps.length).map { index ->
+                val dep = deps.item(index) as org.w3c.dom.Element
+                dep.getElementsByTagName("groupId").item(0).textContent to
+                    dep.getElementsByTagName("artifactId").item(0).textContent
+            }
+            // The Kotlin standard library is the language runtime, not a backend dependency.
+            val allowed = setOf(
+                "dev.brewkits" to coreDependency,
+                "org.jetbrains.kotlin" to "kotlin-stdlib"
+            )
+            check(declared.contains("dev.brewkits" to coreDependency)) {
+                "The JVM backend must depend on $coreDependency, found $declared"
+            }
+            check(declared.all { it in allowed }) {
+                "The JVM backend must depend on $coreDependency only, found $declared"
+            }
+            check(directory.resolve("$base-sources.jar").isFile) { "Missing JVM backend sources for $artifact" }
+            val metadata = groovy.json.JsonSlurper().parse(directory.resolve("$base.module")) as Map<*, *>
+            val component = metadata["component"] as Map<*, *>
+            check(component["group"] == "dev.brewkits" && component["module"] == artifacts.first().first &&
+                component["version"] == versionName) { "Invalid JVM backend component in $artifact" }
+            val variants = (metadata["variants"] as List<*>).map { it as Map<*, *> }
+            check(variants.any { (it["attributes"] as Map<*, *>)["org.jetbrains.kotlin.platform.type"] == "jvm" }) {
+                "The JVM backend publication has no JVM variant"
+            }
+            variants.forEach { variant ->
+                (variant["dependencies"] as? List<*>)?.forEach { entry ->
+                    val dep = entry as Map<*, *>
+                    // Gradle module metadata always names the Core root artifact; the JVM
+                    // variant of Core redirects to the Core JVM artifact on its own.
+                    check(
+                        (dep["group"].toString() == "dev.brewkits" &&
+                            dep["module"].toString() == "kmpworkmanager-core") ||
+                            (dep["group"].toString() == "org.jetbrains.kotlin" &&
+                                dep["module"].toString() == "kotlin-stdlib")
+                    ) {
+                        "Unexpected JVM backend module dependency ${dep["group"]}:${dep["module"]}"
+                    }
+                }
+            }
+        }
+    }
+}
+
 tasks.register("testAndroidFacadePublicationVerification") {
     group = "verification"
     description = "Run the Android publication regression checks."
@@ -213,8 +288,10 @@ val verifyMavenStaging by tasks.registering {
     val stagingDir = layout.buildDirectory.dir("maven-central-staging")
 
     dependsOn(verifyCorePublication)
+    dependsOn(verifyJvmBackendPublication)
     dependsOn("testAndroidFacadePublicationVerification")
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
@@ -255,7 +332,9 @@ tasks.register<Zip>("generateFullMavenZip") {
     // were added underneath without the comment being updated.)
     dependsOn(cleanMavenStaging)
     dependsOn(verifyCorePublication)
+    dependsOn(verifyJvmBackendPublication)
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")

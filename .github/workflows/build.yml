@@ -39,6 +39,7 @@ jobs:
       - name: kmpworker checks (excludes platform-specific tests)
         run: >-
           ./gradlew :kmpworker-core:check :kmpworker:check :kmpworker-http:check :kmpworker-testing:check
+          :kmpworker-jvm:check
           -x :kmpworker:connectedAndroidTest
           -x :kmpworker-http:connectedAndroidTest
       - name: KSP processor tests
@@ -72,6 +73,21 @@ jobs:
       - name: Run external backend against publication
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-core-consumer.sh
 
+  jvm-backend:
+    name: Published JVM backend sample
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build the JVM backend without an Android SDK
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew :kmpworker-jvm:clean :kmpworker-jvm:build
+      - name: Run the JVM backend against the publication
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-jvm-backend-consumer.sh
+
   # ───────────────────────────────────────────────────────────────────────────
   # Static analysis (detekt + binary compatibility) across all 6 publish modules.
   # Runs on ubuntu — neither check needs a macOS toolchain — in parallel with
@@ -92,7 +108,7 @@ jobs:
         run: >-
           ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt
           :kmpworker-ksp:detekt :kmpworker-annotations:detekt
-          :kmpworker-testing:detekt
+          :kmpworker-testing:detekt :kmpworker-jvm:detekt
       - name: Upload detekt reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -106,7 +122,7 @@ jobs:
       - name: Binary compatibility check
         run: >-
           ./gradlew :kmpworker-core:apiCheck :kmpworker:apiCheck :kmpworker-http:apiCheck
-          :kmpworker-annotations:apiCheck :kmpworker-testing:apiCheck
+          :kmpworker-annotations:apiCheck :kmpworker-testing:apiCheck :kmpworker-jvm:apiCheck
 
       - name: Verify published Android facade and Core boundary
         run: ./gradlew testAndroidFacadePublicationVerification
