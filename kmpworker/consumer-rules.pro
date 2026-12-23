@@ -49,3 +49,9 @@
 
 # ── Suppress notes for intentional keep rules ─────────────────────────────────────────
 -dontnote dev.brewkits.kmpworkmanager.**
+
+
+# The Android logger is loaded as a JVM service before the facade is initialized.
+-keep class dev.brewkits.kmpworkmanager.utils.AndroidLogSink {
+    public <init>();
+}

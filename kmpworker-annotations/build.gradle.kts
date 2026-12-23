@@ -30,17 +30,8 @@ kotlin {
     // Support Maven Central requirements
     withSourcesJar()
 
-    // iOS targets
-    listOf(
-        iosX64(),
-        iosArm64(),
-        iosSimulatorArm64()
-    ).forEach {
-        it.binaries.framework {
-            baseName = "kmpworker-annotations"
-            isStatic = true
-        }
-    }
+    // The active release graph uses Android/JVM platforms. The historical
+    // iOS API snapshot is retained pending #29.
 
     sourceSets {
         val commonMain by getting {
@@ -109,17 +100,6 @@ publishing {
             name = "MavenCentralLocal"
             url = uri(rootProject.layout.buildDirectory.dir("maven-central-staging"))
         }
-    }
-}
-
-// Binary Compatibility Validator normally guards only the JVM/Android surface. Enabling the
-// klib check extends it to the Kotlin/Native (iOS) API, which was otherwise unguarded —
-// `apiCheck` passed while `klibApiCheck` sat SKIPPED, so any change to an iOS-only public
-// declaration went unnoticed.
-apiValidation {
-    @OptIn(kotlinx.validation.ExperimentalBCVApi::class)
-    klib {
-        enabled = true
     }
 }
 

@@ -15,9 +15,14 @@ Android uses WorkManager and AlarmManager. The first-party supported platform po
 
 ## Decision
 
-`PlatformBackend` and its runtime currently live in `:kmpworker` commonMain and are published as part of the monolithic `dev.brewkits:kmpworkmanager` artifact. This is the accepted SPI v1 implementation, **not yet a separately published Core artifact**. Extraction into `:kmpworker-core` and a standalone portable publication is tracked by [#5](https://github.com/gazon1/kmpworkmanager/issues/5). The intended Core owns portable contracts, normalized requests, checked runtime operations and common worker execution. A backend owns OS registration, constraints, wakeups, retries, persistence/recovery and native callbacks. The existing Android-native worker bridge remains in the built-in Android adapter.
+The accepted SPI v1 implementation lives in `:kmpworker-core` and publishes as
+`dev.brewkits:kmpworkmanager-core`, with a common source set and a JVM target. Core owns portable
+contracts, normalized requests, checked runtime operations and common worker execution.
+A backend owns OS registration, constraints, wakeups, retries, persistence/recovery and native
+callbacks. The Android-facing `:kmpworker` facade depends on Core and retains its existing
+native worker bridge and artifact coordinate `dev.brewkits:kmpworkmanager`.
 
-The [public Kotlin declarations](../../kmpworker/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend)
+The [public Kotlin declarations](../../kmpworker-core/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend)
 are the current contract location. The source-level SPI declarations are common Kotlin, but this does not by itself prove a separately published Core boundary. See the [Core/SPI audit](../audits/2026-12-23-core-spi-boundary-audit.md).
 
 - One interface, `PlatformBackend`, extends `BackendOperations`. The runtime exposes the latter
@@ -43,7 +48,7 @@ are the current contract location. The source-level SPI declarations are common 
   state). Exceptions from an operation become Failure, and coroutine cancellation propagates.
 - `BackendTaskRequest` reuses `TaskTrigger`, `Constraints`, `ExistingPolicy` and string worker
   keys. Tags and deadline are independent of cancellation/query support. The strict API gates
-  Android-only trigger/constraint features. QoS and heavy-task flags remain platform execution
+  trigger and constraint features according to backend capabilities. QoS and heavy-task flags remain platform execution
   hints, and retry policy is owned by the backend. `BackendTaskQuery` filters are AND across axes
   and OR within each axis. `TaskState.Unknown` means an id is absent from supported tracking or
   aged out of retention, never an unsupported operation.
@@ -63,24 +68,24 @@ are the current contract location. The source-level SPI declarations are common 
 ## Runtime and facade
 
 ```kotlin
-val runtime = KmpWorkManagerRuntime.create(
+val runtime = BackendRuntime.create(
     backend = MyBackend(),
     workerFactory = MyWorkerFactory(),
-    config = KmpWorkManagerConfig(),
 )
 try {
     val support = runtime.backendCapabilities.supportFor(BackendCapability.TASK_QUERY)
     val receipt = runtime.operations.enqueue(
         BackendTaskRequest("sync", TaskTrigger.OneTime(), "SyncWorker")
     )
-    // Or use runtime.scheduler, the application facade.
 } finally {
     runtime.close()
 }
 ```
 
-The common factory takes an explicit backend and worker factory as separate parameters to preserve
-`KmpWorkManagerConfig`'s existing constructor and binary surface. The Android compatibility entry point exposes `KmpWorkManager.create` with the same parameters. A future platform-specific artifact may expose an equivalent convenience factory. Each call owns a fresh backend and its own
+The Core factory accepts an explicit backend, worker factory, portable configuration,
+logger and optional event store. The Android compatibility facade retains
+`KmpWorkManagerRuntime.create` and `KmpWorkManager.create` with the existing
+`KmpWorkManagerConfig` parameter and scheduler accessor. Each call owns a fresh backend and its own
 worker registration, event streams, operations and lifecycle. No Koin or platform registry is
 needed. A backend instance belongs to one runtime and must not be reused between runtimes.
 
@@ -148,7 +153,7 @@ Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduli
 | Class or file | SPI responsibility |
 |---|---|
 | `BackgroundTaskScheduler`, `TaskChain` | Application facade and chain builder, retained for compatibility |
-| `KmpWorkManagerConfig`, `backend.KmpWorkManagerRuntime`, `RuntimeImpl`, `BackendSchedulerFacade` | Runtime injection, lifecycle, checked operations and result mapping |
+| `BackendRuntime` and `RuntimeImpl` in Core; `KmpWorkManagerRuntime` and `BackendSchedulerFacade` in the facade | Runtime injection, lifecycle, checked operations and result mapping |
 | `KmpWorkManager.android.kt`, `AndroidBackend.kt`, `NativeSchedulerBackend` | Android adapter construction, capabilities and delegation |
 | Android `NativeTaskScheduler`, `AlarmStore`, `AlarmReceiver`, `AlarmBootReceiver` | WorkManager and exact alarm registration, cancellation, native recovery |
 | `KmpWorker`, `KmpHeavyWorker`, `BaseKmpWorker`, `AndroidWorkerFactory` | Existing AndroidX execution bridge and worker resolution |
@@ -167,11 +172,24 @@ Exact alarms bypass WorkManager tags, deadlines and constraints. Strict scheduli
   `V340QueryTasksAndroidTest`, `ContentUriStressTest`, `AndroidExactAlarmTest` and
   `QA_AlarmBootRestoreTest` cover engine-specific behavior and OS integration.
 - Historical iOS conformance tests are not part of the current supported target matrix or CI.
-- `samples/external-backend` exists, but it currently declares Android and iOS targets, no `jvm()` target, and depends on the monolithic `dev.brewkits:kmpworkmanager` artifact. It is **not yet evidence of a Linux/JVM consumer of a separate Core artifact**. This gap is tracked by [#11](https://github.com/gazon1/kmpworkmanager/issues/11) and documented in the [Core/SPI audit](../audits/2026-12-23-core-spi-boundary-audit.md).
+- [Core](../../kmpworker-core/README.md) publishes the JVM SPI as
+  `dev.brewkits:kmpworkmanager-core`. The standalone
+  [JVM sample](../../samples/external-backend/README.md) runs against the staged
+  Maven publication through `scripts/test-core-consumer.sh`.
 
 ## Versioning and consequences
 
-Incompatible source, binary or semantic changes require a new SPI major. Additive capabilities
+The Core extraction removes `Constraints.exactAlarmIOSBehavior` and
+`BackendConfiguration.minFreeDiskSpaceBytes` from the portable contracts.
+Removing these settings changes the public constructor and property signatures
+and therefore breaks source and binary compatibility with the previous artifact.
+This facade migration requires a major release through the existing
+[release workflow](../../.github/workflows/release.yml) with `bump_type=major`.
+The repository version remains unchanged until the release workflow bumps it.
+The backend SPI major stays at 1 and its operation and lifecycle semantics are
+preserved. See the [migration notes](../../README.md#migration-from-350-to-the-core-split).
+
+Future incompatible changes to the SPI contract require a new SPI major. Additive capabilities
 and backward-compatible optional operations may be introduced without changing the major.
 Required operations have no no-op defaults. The existing engines remain behind adapters, and
 native constraints, exact alarms and recovery stay independently described. A production JVM

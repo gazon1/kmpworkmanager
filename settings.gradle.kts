@@ -16,11 +16,19 @@ pluginManagement {
     }
 }
 plugins {
-    id("org.gradle.toolchains.foojay-resolver-convention") version "0.10.0"
+    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
 dependencyResolutionManagement {
     repositories {
+        maven {
+            name = "FacadePublicationStaging"
+            url = uri(rootDir.resolve("build/maven-central-staging"))
+            content {
+                includeGroup("dev.brewkits")
+                onlyForConfigurations("publishedFacadeApiClasspath")
+            }
+        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")
@@ -32,6 +40,7 @@ dependencyResolutionManagement {
     }
 }
 
+include(":kmpworker-core")
 include(":kmpworker")
 include(":kmpworker-http")
 include(":kmpworker-annotations")

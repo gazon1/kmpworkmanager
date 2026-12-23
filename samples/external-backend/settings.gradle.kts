@@ -2,10 +2,13 @@ rootProject.name = "external-backend-sample"
 
 pluginManagement {
     repositories {
-        google()
         mavenCentral()
         gradlePluginPortal()
     }
+}
+
+plugins {
+    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
 dependencyResolutionManagement {
@@ -19,7 +22,6 @@ dependencyResolutionManagement {
             }
             filter { includeGroup("dev.brewkits") }
         }
-        google()
         mavenCentral()
     }
 }

@@ -18,3 +18,9 @@ internal actual object LoggerPlatform {
         }
     }
 }
+
+
+/** A JVM service provider so legacy logging works even before facade initialization. */
+internal class AndroidLogSink : PlatformLogSink {
+    override fun log(level: Logger.Level, message: String) = LoggerPlatform.log(level, message)
+}

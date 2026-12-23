@@ -1,5 +1,6 @@
 import java.util.Base64
 import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
+import org.gradle.api.attributes.Attribute
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -15,10 +16,30 @@ plugins {
 group = "dev.brewkits"
 version = (rootProject.findProperty("VERSION_NAME") as? String) ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
 
-// Coverage floor for the JVM/Android side (Kover cannot instrument Kotlin/Native — iOS
-// coverage is not part of this number, see docs/COVERAGE.md). Measured LINE coverage at
-// the time this gate was last ratcheted was 65.72% — the bound is set a few points below
-// that so normal iteration doesn't trip the gate, while still catching an actual regression.
+// Resolve the staged Maven coordinate with the same attributes as an Android
+// release consumer. This configuration has no project dependencies or parents.
+val publishedFacadeApiClasspath by configurations.creating {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    resolutionStrategy.useGlobalDependencySubstitutionRules = false
+}
+dependencies {
+    add(publishedFacadeApiClasspath.name, "dev.brewkits:kmpworkmanager:$version")
+}
+afterEvaluate {
+    val androidAttributes = configurations.getByName("releaseCompileClasspath").attributes
+    fun <T : Any> copyAttribute(key: Attribute<T>) {
+        publishedFacadeApiClasspath.attributes.attribute(key, checkNotNull(androidAttributes.getAttribute(key)))
+    }
+    androidAttributes.keySet().forEach { copyAttribute(it) }
+}
+
+// Include the extracted JVM runtime and its tests in the existing coverage gate.
+dependencies {
+    kover(project(":kmpworker-core"))
+}
+
+// Preserve the existing line coverage floor across Core and the Android facade.
 kover {
     reports {
         verify {
@@ -39,25 +60,15 @@ kotlin {
 
     jvmToolchain(17)
 
-    listOf(
-        iosX64(),
-        iosArm64(),
-        iosSimulatorArm64()
-    ).forEach { iosTarget ->
-        iosTarget.binaries.all {
-            freeCompilerArgs += listOf("-Xoverride-konan-properties=min_ios_version=15.0")
-        }
-        iosTarget.binaries.framework {
-            baseName = "KMPWorkManager"
-            isStatic = true
-        }
-    }
+    // Legacy iOS sources are retained pending #27–#29. Supported builds use
+    // Android and the JVM Core dependency, which intentionally has no Native variant.
 
     targets.all {
         compilations.all {
             compileTaskProvider.configure {
                 compilerOptions {
                     freeCompilerArgs.add("-Xexpect-actual-classes")
+                    optIn.add("dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi")
                 }
             }
         }
@@ -76,6 +87,7 @@ kotlin {
         }
 
         commonMain.dependencies {
+            api(project(":kmpworker-core"))
             // Kotlinx Datetime for handling dates and times
             implementation(libs.kotlinx.datetime)
             // Kotlinx Serialization for JSON processing
@@ -170,7 +182,7 @@ afterEvaluate {
 
             pom {
                 name.set("KMP WorkManager")
-                description.set("Kotlin Multiplatform library for background task scheduling on Android and iOS.")
+                description.set("Android background task scheduling with WorkManager and AlarmManager.")
                 url.set("https://github.com/brewkits/kmpworkmanager")
                 licenses {
                     license {
@@ -210,33 +222,6 @@ tasks.withType<AbstractPublishToMaven>().configureEach {
     mustRunAfter(tasks.withType<Sign>())
 }
 
-// K/N test runner defaults to one worker per CPU core. Multiple workers emit test events
-// concurrently, triggering a ConcurrentModificationException in Gradle's non-thread-safe
-// TestOutputStore$Writer. SIMCTL_CHILD_ prefix passes the var into the simulator process.
-tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
-    environment("SIMCTL_CHILD_KOTLIN_TEST_WORKERS", "1")
-
-    // Opt-in gate for the stress tests (see iosTest/StressTests.kt). Same SIMCTL_CHILD_ trick
-    // as above and for the same reason: without the prefix the variable stops at `xcrun simctl
-    // spawn` and never reaches the test binary, so `KMP_RUN_STRESS_TESTS=1 ./gradlew ...`
-    // would silently do nothing — a switch that looks flippable but is welded off, which is
-    // worse than the @Ignore it replaced.
-    providers.environmentVariable("KMP_RUN_STRESS_TESTS").orNull?.let {
-        environment("SIMCTL_CHILD_KMP_RUN_STRESS_TESTS", it)
-    }
-}
-
-// Binary Compatibility Validator normally guards only the JVM/Android surface. Enabling the
-// klib check extends it to the Kotlin/Native (iOS) API, which was otherwise unguarded —
-// `apiCheck` passed while `klibApiCheck` sat SKIPPED, so any change to an iOS-only public
-// declaration went unnoticed.
-apiValidation {
-    @OptIn(kotlinx.validation.ExperimentalBCVApi::class)
-    klib {
-        enabled = true
-    }
-}
-
 signing {
     val signingKeyBase64 = project.findProperty("signing.key") as String?
     val signingPassword = project.findProperty("signing.password") as String? ?: ""
@@ -247,3 +232,5 @@ signing {
     }
     sign(publishing.publications)
 }
+
+apply(from = rootProject.file("gradle/verify-android-publication.gradle.kts"))
