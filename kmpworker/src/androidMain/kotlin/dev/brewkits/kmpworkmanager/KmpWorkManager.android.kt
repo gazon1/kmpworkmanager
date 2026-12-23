@@ -113,9 +113,10 @@ internal class AndroidServiceRegistry(
         } catch (cause: Throwable) {
             // A half-started registry must not leave its process-wide compatibility state
             // behind: the next initialize() would install a second, stale store, and the
-            // workers would report into the wrong one.
-            TaskEventManager.releaseStore()
-            KmpWorkManagerRuntime.clearHistoryStore()
+            // workers would report into the wrong one. The state is dropped before the
+            // runtime is closed, so a failing cleanup cannot keep the references of a dead
+            // initialization alive.
+            KmpWorkManagerAndroid.clearCompatibilityState()
             try {
                 // Closes the backend exactly once and releases its ownership. The startup
                 // failure stays the primary error; a failing cleanup is attached to it.
@@ -143,6 +144,9 @@ internal object KmpWorkManagerAndroid {
     private var registry: AndroidServiceRegistry? = null
     private val initLock = Any()
 
+    // TooGenericExceptionCaught: an initialization attempt may fail with any exception.
+    // ThrowsCount: the third throw is the rethrow of the startup failure.
+    @Suppress("TooGenericExceptionCaught", "ThrowsCount")
     fun initialize(
         context: Context,
         workerFactory: WorkerFactory,
@@ -172,40 +176,31 @@ internal object KmpWorkManagerAndroid {
             Logger.setMinLevel(config.logLevel)
             config.customLogger?.let { Logger.setCustomLogger(it) }
 
-            // Propagate runtime-accessible config (telemetry, battery guard, etc.)
-            KmpWorkManagerRuntime.configure(config)
+            val created = try {
+                // Propagate runtime-accessible config (telemetry, battery guard, etc.)
+                KmpWorkManagerRuntime.configure(config)
 
-            // Propagate optional foreground notification title to KmpWorker
-            dev.brewkits.kmpworkmanager.background.data.BaseKmpWorker.configNotificationTitle =
-                config.androidForegroundNotificationTitle
+                // Propagate optional foreground notification title to KmpWorker
+                dev.brewkits.kmpworkmanager.background.data.BaseKmpWorker.configNotificationTitle =
+                    config.androidForegroundNotificationTitle
 
-            // Register KmpWorkerFactory with WorkManager so KmpWorker / KmpHeavyWorker receive
-            // AndroidWorkerFactory via constructor injection instead of a Service Locator lookup.
-            // Only attempted when WorkManager has not yet been initialized by the host app.
-            val androidWorkerFactory = workerFactory as? AndroidWorkerFactory
-            if (androidWorkerFactory != null) {
-                if (!WorkManager.isInitialized()) {
-                    val delegating = DelegatingWorkerFactory()
-                    delegating.addFactory(KmpWorkerFactory(androidWorkerFactory))
-                    WorkManager.initialize(
-                        context,
-                        Configuration.Builder()
-                            .setWorkerFactory(delegating)
-                            .build()
-                    )
-                    Logger.i("KmpWorkManager", "✅ WorkManager initialized with KmpWorkerFactory")
-                } else {
-                    Logger.w(
-                        "KmpWorkManager",
-                        "WorkManager already initialized by host app — KmpWorkerFactory not registered. " +
-                            "Add KmpWorkerFactory to your DelegatingWorkerFactory to eliminate the " +
-                            "Service Locator fallback. See KmpWorkerFactory KDoc for setup instructions."
-                    )
+                registerWorkerFactoryWithWorkManager(context, workerFactory)
+
+                val created = AndroidServiceRegistry(context = context, workerFactory = workerFactory, config = config)
+                created.createEagerServices()
+                created
+            } catch (cause: Throwable) {
+                // A failed attempt must not leave its process-wide compatibility state
+                // behind: the next initialize() would otherwise inherit the telemetry hook
+                // and the battery threshold of an attempt that never came up. The startup
+                // failure stays the primary error; a failing cleanup is attached to it.
+                try {
+                    clearCompatibilityState()
+                } catch (cleanup: Throwable) {
+                    cause.addSuppressed(cleanup)
                 }
+                throw cause
             }
-
-            val created = AndroidServiceRegistry(context = context, workerFactory = workerFactory, config = config)
-            created.createEagerServices()
             registry = created
 
             // Cleanup stale overflow temp files from previous sessions.
@@ -215,6 +210,34 @@ internal object KmpWorkManagerAndroid {
             cleanupStaleOverflowFiles(created, context)
 
             Logger.i("KmpWorkManager", "✅ Initialized (no DI framework required)")
+        }
+    }
+
+    /**
+     * Registers the worker factory with WorkManager, so KmpWorker / KmpHeavyWorker receive
+     * the AndroidWorkerFactory via constructor injection instead of a Service Locator lookup.
+     *
+     * Only attempted when WorkManager has not yet been initialized by the host app.
+     */
+    private fun registerWorkerFactoryWithWorkManager(context: Context, workerFactory: WorkerFactory) {
+        val androidWorkerFactory = workerFactory as? AndroidWorkerFactory ?: return
+        if (!WorkManager.isInitialized()) {
+            val delegating = DelegatingWorkerFactory()
+            delegating.addFactory(KmpWorkerFactory(androidWorkerFactory))
+            WorkManager.initialize(
+                context,
+                Configuration.Builder()
+                    .setWorkerFactory(delegating)
+                    .build()
+            )
+            Logger.i("KmpWorkManager", "✅ WorkManager initialized with KmpWorkerFactory")
+        } else {
+            Logger.w(
+                "KmpWorkManager",
+                "WorkManager already initialized by host app — KmpWorkerFactory not registered. " +
+                    "Add KmpWorkerFactory to your DelegatingWorkerFactory to eliminate the " +
+                    "Service Locator fallback. See KmpWorkerFactory KDoc for setup instructions."
+            )
         }
     }
 
@@ -264,10 +287,29 @@ internal object KmpWorkManagerAndroid {
     internal fun release(owner: AndroidServiceRegistry) = synchronized(initLock) {
         if (registry === owner) {
             registry = null
-            TaskEventManager.releaseStore()
-            KmpWorkManagerRuntime.clearHistoryStore()
+            // The compatibility state belongs to the registry that is going away: its
+            // telemetry hook and its battery threshold must not outlive it either.
+            clearCompatibilityState()
             Logger.i("KmpWorkManager", "✅ Shutdown complete - resources released")
         }
+    }
+
+    /**
+     * Drops the process-wide compatibility state of the built-in Android path.
+     *
+     * The state belongs to a single initialization attempt: the telemetry hook and the
+     * battery threshold come from its config, the event and the history store from its
+     * registry. A failed attempt and a shutdown must both leave the bridge empty, so that
+     * the next attempt starts from a clean slate and no worker reports into a store that
+     * nobody owns any more.
+     *
+     * Only the owner of the state may call this: the registry check in [release] and the
+     * initialization lock in [initialize] guard it. An injected runtime never touches this
+     * state: it owns its own telemetry hook, event store and configuration.
+     */
+    internal fun clearCompatibilityState() {
+        TaskEventManager.releaseStore()
+        KmpWorkManagerRuntime.reset()
     }
 
     /**

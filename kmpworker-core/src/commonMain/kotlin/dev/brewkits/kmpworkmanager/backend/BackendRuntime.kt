@@ -266,7 +266,7 @@ internal class RuntimeImpl(
                 is WorkerResult.Retry -> null
             }
             completion?.let { TaskEventManager.emit(it) }
-            notifyOutcome(request, outcome, execution.durationMs)
+            notifyOutcome(request, outcome, execution.durationMs, execution.workerStarted)
             BackendResult.Success(outcome)
         }
         return when (result) {
@@ -322,7 +322,12 @@ internal class RuntimeImpl(
         }
     }
 
-    private fun notifyOutcome(request: BackendExecutionRequest, outcome: WorkerResult, durationMs: Long) {
+    private fun notifyOutcome(
+        request: BackendExecutionRequest,
+        outcome: WorkerResult,
+        durationMs: Long,
+        workerStarted: Boolean
+    ) {
         val hook = telemetry ?: return
         val platform = backendDescriptor.id.value
         val retryCount = request.attempt
@@ -339,7 +344,9 @@ internal class RuntimeImpl(
             }
 
             is WorkerResult.Failure -> {
-                if (!outcome.shouldRetry) {
+                // A completion event means that a worker really ran. A worker that could
+                // not be created or resolved never started, so only the failure is reported.
+                if (!outcome.shouldRetry && workerStarted) {
                     emitTelemetry("onTaskCompleted") {
                         hook.onTaskCompleted(
                             TelemetryHook.TaskCompletedEvent(
@@ -379,13 +386,26 @@ internal class RuntimeImpl(
         }
     }
 
-    @Suppress("TooGenericExceptionCaught") // Worker code may throw anything.
+    // ThrowsCount: the third throw is the rethrow of a real cancellation.
+    @Suppress("TooGenericExceptionCaught", "ThrowsCount") // Worker code may throw anything.
     private suspend fun executeWorker(request: BackendExecutionRequest): WorkerExecution {
-        val worker = workerFactory.createWorker(request.workerKey)
-            ?: return WorkerExecution(
-                WorkerResult.Failure("Worker not registered: ${request.workerKey}"),
-                0L
+        val worker = try {
+            workerFactory.createWorker(request.workerKey)
+        } catch (cause: CancellationException) {
+            throw cause
+        } catch (cause: Exception) {
+            // The worker was never created: the worker lifecycle did not start, so the
+            // failure is reported without a completion event.
+            return WorkerExecution(
+                WorkerResult.Failure(cause.message ?: "Worker execution failed"),
+                0L,
+                workerStarted = false
             )
+        } ?: return WorkerExecution(
+            WorkerResult.Failure("Worker not registered: ${request.workerKey}"),
+            0L,
+            workerStarted = false
+        )
         val executionJob = currentCoroutineContext()[Job]
         val cleanup: Result<Unit>
         var durationMs = 0L
@@ -603,8 +623,16 @@ internal class RuntimeImpl(
  * The result of one worker run.
  *
  * The duration is the measured duration of the doWork() call alone, in milliseconds.
+ *
+ * @param workerStarted whether the worker lifecycle really started. A worker that could
+ *   not be created or resolved never started: its failure is reported as a failure only,
+ *   without a completion event.
  */
-internal class WorkerExecution(val outcome: WorkerResult, val durationMs: Long)
+internal class WorkerExecution(
+    val outcome: WorkerResult,
+    val durationMs: Long,
+    val workerStarted: Boolean = true
+)
 
 @Suppress("TooGenericExceptionCaught") // Convert exceptions from arbitrary backend implementations.
 @InternalKmpWorkManagerApi

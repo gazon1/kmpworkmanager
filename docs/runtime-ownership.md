@@ -155,3 +155,10 @@ runtime never touches them, and the Android initialization keeps its existing be
 built-in engine is a per-app singleton with a duplicate-initialization guard, while independent
 Core runtimes have no such restriction.
 
+The state belongs to a single initialization attempt. A failed attempt releases all of it —
+the telemetry hook, the battery threshold, the event store and the history store — before it
+reports the startup failure, so a failing backend cleanup cannot keep the configuration of a
+dead attempt alive. A shutdown releases it as well. The next initialization therefore starts
+from a clean slate and never inherits the configuration of an attempt that failed or that was
+shut down.
+

@@ -146,8 +146,37 @@ class TelemetryOwnershipTest {
         try {
             backend.context.executionHost.execute(BackendExecutionRequest("task", "Worker"))
             assertTrue(telemetry.started.isEmpty(), "No worker ran, so no start event is reported")
+            assertTrue(
+                telemetry.completed.isEmpty(),
+                "A worker that was never created never completed, so no completion event is reported"
+            )
             assertEquals(1, telemetry.failed.size)
             assertEquals("factory failed", telemetry.failed.single().error)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun anUnknownWorkerReportsFailureWithoutCompletion() = runTest {
+        val telemetry = RecordingTelemetry()
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(
+            backend,
+            object : WorkerFactory {
+                override fun createWorker(workerClassName: String): Worker? = null
+            },
+            telemetry = telemetry
+        )
+        try {
+            backend.context.executionHost.execute(BackendExecutionRequest("task", "Unknown"))
+            assertTrue(telemetry.started.isEmpty(), "No worker ran, so no start event is reported")
+            assertTrue(
+                telemetry.completed.isEmpty(),
+                "A worker that was never created never completed, so no completion event is reported"
+            )
+            assertEquals(1, telemetry.failed.size)
+            assertEquals("Worker not registered: Unknown", telemetry.failed.single().error)
         } finally {
             runtime.close()
         }
