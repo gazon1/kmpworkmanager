@@ -44,8 +44,8 @@ class HttpUploadWorker(
             }
 
             // v3.5.0: this worker was the only HTTP worker that validated the URL but not the
-            // path it reads from — ParallelHttpUploadWorker, HttpDownloadWorker (savePath) and
-            // IosBackgroundUploadWorker all validate theirs. That mattered because `filePath`
+            // path it reads from — ParallelHttpUploadWorker and HttpDownloadWorker (savePath)
+            // validate theirs. That mattered because `filePath`
             // is not necessarily author-controlled: in a chain step with
             // `mergeOutputFromPreviousStep = true`, the PREVIOUS step's output wins on a key
             // collision (ChainInputMerger), so an earlier, less-trusted step could redirect
@@ -87,8 +87,7 @@ class HttpUploadWorker(
             // v3.5.0: HttpUploadConfig.timeoutMs was validated in the config's `init` but never
             // applied here, so it was dead configuration — a server that accepted the
             // connection and then stalled held the multipart body open indefinitely (burning
-            // an Android dataSync FGS budget, or a whole iOS BGTask window). Same three-way
-            // timeout the download workers set.
+            // an Android dataSync FGS budget). Same three-way timeout the download workers set.
             timeout {
                 requestTimeoutMillis = config.timeoutMs
                 connectTimeoutMillis = config.timeoutMs

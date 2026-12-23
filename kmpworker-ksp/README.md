@@ -23,9 +23,9 @@ plugins {
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager:2.4.3")
-    implementation("dev.brewkits:kmpworker-annotations:2.4.3")
-    ksp("dev.brewkits:kmpworker-ksp:2.4.3")
+    implementation("dev.brewkits:kmpworkmanager:4.0.0")
+    implementation("dev.brewkits:kmpworker-annotations:4.0.0")
+    ksp("dev.brewkits:kmpworker-ksp:4.0.0")
 }
 ```
 
@@ -93,36 +93,35 @@ AndroidWorkerFactoryGenerated().also {
 }
 ```
 
-## iOS Support
+## JVM Support
 
-Works the same way with `IosWorker`:
+Portable workers — those extending the Core `Worker` interface instead of the Android-only
+`AndroidWorker` — get a second generated factory:
 
 ```kotlin
-@Worker(name = "SyncWorker", bgTaskId = "com.example.sync")
-class SyncWorker : IosWorker {
+@Worker("UploadWorker")
+class UploadWorker : Worker {
     override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
-        return WorkerResult.Success("Synced")
+        return WorkerResult.Success("Uploaded")
     }
 }
 
 // Use generated factory
-import dev.brewkits.kmpworkmanager.generated.IosWorkerFactoryGenerated
+import dev.brewkits.kmpworkmanager.generated.WorkerFactoryGenerated
 
-KmpWorkManager.initialize(
-    workerFactory = IosWorkerFactoryGenerated()  // ✨ Auto-generated
+KmpWorkManagerJvm.initialize(
+    workerFactory = WorkerFactoryGenerated()  // ✨ Auto-generated
 )
 ```
 
-When any worker declares a `bgTaskId`, the generated `IosWorkerFactoryGenerated` also implements
-`BgTaskIdProvider`, and `KmpWorkManager.initialize()` validates all declared BGTask IDs against
-`Info.plist → BGTaskSchedulerPermittedIdentifiers` at startup.
+`WorkerFactoryGenerated` implements the Core SPI `WorkerFactory`, so the same worker class can
+run on the Android facade and on the JVM backend without any per-platform factory code.
 
 ## Annotation Parameters
 
 ```kotlin
 @Worker(
     name    = "SyncWorker",             // Factory key. Required for ProGuard safety.
-    bgTaskId = "com.example.sync",      // iOS BGTaskScheduler identifier (iOS only)
     aliases  = ["OldSyncWorker"]        // Legacy names that also resolve to this class
 )
 class SyncWorker : AndroidWorker { ... }
@@ -131,7 +130,6 @@ class SyncWorker : AndroidWorker { ... }
 | Parameter  | Default          | Description |
 |------------|------------------|-------------|
 | `name`     | simple class name | Factory lookup key. Explicit name is strongly recommended — see ProGuard note below. |
-| `bgTaskId` | `""`             | iOS BGTask identifier. Validated against `Info.plist` at startup. |
 | `aliases`  | `[]`             | Additional lookup keys, e.g. old class names after a rename. |
 
 ### ProGuard / Rename Safety
@@ -187,7 +185,7 @@ files appear in `build/generated/ksp/…/kotlin/`.
 
 Checklist:
 - [ ] Class is annotated with `@Worker`
-- [ ] Class extends `AndroidWorker` or `IosWorker` (directly or indirectly)
+- [ ] Class extends `AndroidWorker` (Android) or `Worker` (portable/JVM), directly or indirectly
 - [ ] Project was rebuilt after adding or modifying the annotation
 - [ ] Explicit `name` matches the value stored in the task queue
 
@@ -195,9 +193,10 @@ Checklist:
 
 KSP generates separate factories:
 - `AndroidWorkerFactoryGenerated` — for `AndroidWorker` subclasses
-- `IosWorkerFactoryGenerated` — for `IosWorker` subclasses
+- `WorkerFactoryGenerated` — for portable `Worker` subclasses
 
-Use the appropriate one per platform.
+Use the appropriate one per platform: the Android facade takes
+`AndroidWorkerFactoryGenerated`, the JVM backend takes `WorkerFactoryGenerated`.
 
 ## Benefits
 
@@ -211,5 +210,5 @@ Use the appropriate one per platform.
 
 ---
 
-**Version:** 2.4.3
+**Version:** 4.0.0
 **Feedback:** https://github.com/brewkits/kmpworkmanager/issues

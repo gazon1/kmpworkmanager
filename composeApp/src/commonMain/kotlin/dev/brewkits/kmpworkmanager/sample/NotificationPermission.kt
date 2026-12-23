@@ -4,7 +4,7 @@ import androidx.compose.runtime.Composable
 
 /**
  * Expected function declaration for managing notification permission state in a Compose context.
- * The actual implementation will be provided by platform-specific modules (e.g., Android, iOS).
+ * The actual implementation will be provided by platform-specific modules (e.g., Android, JVM desktop).
  *
  * @param onPermissionResult A callback function invoked when the permission status is retrieved or updated.
  * @return NotificationPermissionState containing the current status and request function.

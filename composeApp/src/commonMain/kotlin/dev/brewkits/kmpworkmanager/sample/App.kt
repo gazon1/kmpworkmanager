@@ -66,7 +66,7 @@ fun App(
             if (isGranted) "Notification permission granted." else "Notification permission denied."
     }
 
-    // State for managing exact alarm permission on Android (iOS implementation is a no-op/always true).
+    // State for managing exact alarm permission on Android.
     val exactAlarmPermissionState = rememberExactAlarmPermissionState()
 
     // State for managing the horizontal pager (tab view).
@@ -155,7 +155,7 @@ fun App(
 }
 
 /**
- * Composable for scheduling and managing background tasks (WorkManager/BGTaskScheduler).
+ * Composable for scheduling and managing background tasks (WorkManager on Android, the JVM backend on the desktop).
  */
 @Composable
 fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope, statusText: String, snackbarHostState: SnackbarHostState) {
@@ -163,7 +163,7 @@ fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope,
         Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("WorkManager / BGTaskScheduler", style = MaterialTheme.typography.headlineSmall)
+        Text("WorkManager / JVM backend", style = MaterialTheme.typography.headlineSmall)
         Spacer(modifier = Modifier.height(16.dp))
 
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -213,8 +213,8 @@ fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope,
                 }) {
                     Text("Schedule Heavy Task (30s)")
                 }
-                Text("⚡ Run a heavy background task (Foreground Service / BGProcessingTask).", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                InfoBox("Note: Heavy tasks on iOS have a time limit (usually around 30 minutes) and require the device to be charging and connected to a network.")
+                Text("⚡ Run a heavy background task (Foreground Service on Android).", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                InfoBox("Note: On Android, a heavy task runs in a foreground service, so it survives the app going to the background.")
                 Spacer(modifier = Modifier.height(16.dp))
 
                 // Button to schedule a task with network constraints
@@ -235,7 +235,7 @@ fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope,
                     Text("Schedule Task with Network Constraint")
                 }
                 Text("🌐 Schedule a task that requires a network connection.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                InfoBox("Note: On Android, this uses WorkManager's network constraints. The task will only run when the device has a network connection.\n\nNote: On iOS, network constraints are only supported for heavy tasks (BGProcessingTask). Regular tasks (BGAppRefreshTask) do not support this constraint.")
+                InfoBox("Note: On Android, this uses WorkManager's network constraints. The task will only run when the device has a network connection.\n\nNote: On the desktop JVM backend there is no operating system to enforce the constraint - the request is rejected with REJECTED_OS_POLICY rather than silently ignored.")
             }
         }
 
@@ -262,8 +262,8 @@ fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope,
                 }) {
                     Text("Schedule Periodic Sync (15 min)")
                 }
-                Text("🔄 Schedule a recurring task using BGTaskScheduler/WorkManager.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                InfoBox("Note: Periodic tasks on Android are not exact and may be delayed by Doze mode. The minimum interval is 15 minutes.\n\nNote: Periodic tasks on iOS are not guaranteed to run. The system decides when to run them based on app usage, battery, and network conditions. The minimum interval is not guaranteed.")
+                Text("🔄 Schedule a recurring task using WorkManager or the JVM backend.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                InfoBox("Note: Periodic tasks on Android are not exact and may be delayed by Doze mode. The minimum interval is 15 minutes.\n\nOn the JVM backend a periodic task is an in-process timer — it only runs while the process is alive.")
             }
         }
 
@@ -272,7 +272,7 @@ fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope,
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("Advanced Triggers (Android Only)", style = MaterialTheme.typography.titleLarge)
-                InfoBox("These triggers use Android-specific features and will be rejected on iOS.")
+                InfoBox("These triggers use Android-specific features and are not available on the JVM backend.")
                 Spacer(modifier = Modifier.height(16.dp))
 
                 // ContentUri trigger
@@ -353,7 +353,7 @@ fun TasksTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineScope,
                 Text("💤 Only runs when device is idle (screen off, not moving).", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                 Spacer(modifier = Modifier.height(8.dp))
 
-                InfoBox("Note: These triggers are Android-only and use WorkManager's advanced constraints. ContentUri triggers fire when content changes, while BatteryOkay and DeviceIdle are constraint-based triggers.\n\nOn iOS, these triggers will be rejected with REJECTED_OS_POLICY status.")
+                InfoBox("Note: These triggers are Android-only and use WorkManager's advanced constraints. ContentUri triggers fire when content changes, while BatteryOkay and DeviceIdle are constraint-based triggers.\n\nOn the JVM backend these triggers are rejected with REJECTED_OS_POLICY status.")
             }
         }
 
@@ -515,7 +515,7 @@ fun TaskChainsTab(scheduler: BackgroundTaskScheduler, coroutineScope: CoroutineS
                 Text("⚡ Execute: (Sync ∥ Upload) → Sync", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                 Spacer(modifier = Modifier.height(16.dp))
 
-                InfoBox("Note on Android: Task chains use WorkManager's continuation API. Tasks in parallel groups run concurrently.\n\nNote on iOS: Task chains are serialized and stored in UserDefaults. A special chain executor task processes them step by step. Parallel tasks within a step are executed using coroutines.")
+                InfoBox("Note on Android: Task chains use WorkManager's continuation API. Tasks in parallel groups run concurrently.\n\nNote on the JVM backend: chains run in-process, step by step; parallel tasks within a step are executed using coroutines.")
             }
         }
     }
@@ -554,7 +554,7 @@ fun AlarmsAndPushTab(scheduler: BackgroundTaskScheduler, coroutineScope: Corouti
                     Text("Schedule Reminder in 10s")
                 }
                 Text("⏰ Set an exact alarm/notification.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                InfoBox("Note: On Android 14+, the USE_EXACT_ALARM permission is required. If not granted, the reminder will not be exact.\n\nNote: Exact alarms on iOS are scheduled as local notifications. The app is not guaranteed to be woken up to run code at the exact time.")
+                InfoBox("Note: On Android 14+, the USE_EXACT_ALARM permission is required. If not granted, the reminder will not be exact.\n\nOn the JVM backend an exact trigger is an in-process timer — best effort only.")
             }
         }
 
@@ -571,7 +571,7 @@ fun AlarmsAndPushTab(scheduler: BackgroundTaskScheduler, coroutineScope: Corouti
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                InfoBox("To test on Android, send a push notification to the app while it's in the background. You can use the Firebase console or a tool like `adb`.\n\nTo test on iOS, send a silent push notification to the simulator using the `xcrun simctl push` command. Make sure the `push.apns` file contains `\"content-available\": 1`.")
+                InfoBox("To test on Android, send a push notification to the app while it's in the background. You can use the Firebase console or a tool like `adb`.\n\nOn the desktop JVM target there is no push channel: the sample's push handler is a no-op there.")
             }
         }
     }

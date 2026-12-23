@@ -1,8 +1,9 @@
 # 🏗️ KMP WorkManager Architecture
 
-The supported build separates platform-neutral runtime and worker contracts from the
-Android scheduler. The JVM artifact is also available to third-party JVM backend
-authors; the first-party Desktop engine is tracked by #8.
+The supported build separates the platform-neutral runtime and worker contracts from
+the platform implementations. **Android and JVM (Desktop)** are the supported targets:
+the Android facade is built on WorkManager and AlarmManager, the JVM backend is an
+in-process engine, and any third party can implement the same SPI.
 
 ## High-level architecture
 
@@ -11,7 +12,8 @@ graph TD
     AndroidApp[Android application] --> Facade[kmpworkmanager Android facade]
     Facade --> Core[kmpworkmanager-core SPI and runtime]
     Facade --> AndroidEngine[WorkManager and AlarmManager]
-    JVMApp[JVM Desktop application] --> Core
+    JVMApp[JVM Desktop application] --> JvmBackend[kmpworkmanager-jvm backend]
+    JvmBackend --> Core
     JVMApp --> External[Custom PlatformBackend]
     External --> Core
     Core --> Contract[WorkerFactory and BackendOperations]
@@ -20,49 +22,41 @@ graph TD
 
 Core owns capability checks, runtime admission, worker execution and event flows.
 Platform backends own their scheduling, storage and recovery facilities.
-See the [Core README](../kmpworker-core/README.md) and
+See the [Core README](../kmpworker-core/README.md),
+[the JVM backend guide](jvm-backend.md) and the
 [external JVM sample](../samples/external-backend/README.md).
 
-The following sections document the historical iOS engine and Android integration
-from the original multiplatform implementation. The iOS sources are retained
-pending retirement issues #27–#29.
+A backend advertises only the capabilities it can actually satisfy. An operation the
+active backend does not support is rejected with an explicit unsupported result -
+never with a silent success.
+
+---
 
 ## 🧵 Concurrency & Threading Model
 
 Background work is inherently concurrent. We follow a strict threading policy to ensure zero hangs on the Main thread.
 
 ### 1. Threading Policy
+
 - **Android**: All scheduling calls (`enqueue`) are dispatched to `Dispatchers.Default`. The actual work runs on WorkManager's worker pool.
-- **iOS**: 
-    - **Scheduling**: Offloaded to a dedicated GCD-backed `IosDispatchers.IO`. 
-    - **Execution**: Workers run within a `Managed Scope`. If the OS expiration handler fires, we use an `AtomicInt` flag and `Job.cancel()` to ensure a sub-second graceful shutdown.
+- **JVM**: The backend owns a `SupervisorJob`-scoped executor. One failing task never
+  cancels the others, and the executor is closed with the runtime.
 
 ### 2. Thread Safety
-We use a **Double-Locking & Mutex** strategy for the iOS `AppendOnlyQueue`:
-- `queueMutex`: Protects the physical file write operations.
-- `progressMutex`: Independent lock for tracking step-level completion in chains, preventing deadlocks when a worker tries to update progress while the queue is being drained.
 
----
-
-## 🍎 iOS Execution Engine: The "Master Dispatcher" Pattern
-
-iOS's `BGTaskScheduler` normally requires every task ID to be hardcoded in `Info.plist`. To support **Dynamic Task IDs**, we developed a proprietary dispatching system.
-
-### 1. The Append-Only Binary Queue
-- **Integrity**: Every record is prefixed with a CRC32 checksum.
-- **Resilience**: If the app is killed during a write, the system detects the corruption point and truncates the file to the last known-good state.
-- **O(1) Memory**: (v2.4.3) Powered by **Okio**. Peak RAM remains constant regardless of queue size.
+- The Android facade delegates persistence to WorkManager and to its own chain store.
+- The JVM backend keeps its state in memory behind a lock; nothing is written to disk,
+  because the backend does not claim process-death survival.
 
 ---
 
 ## 🛡️ Failure Recovery Matrix (Resilience)
 
-| Event | System Behavior | Recovery Action |
+| Event | Android | JVM (Desktop) |
 | :--- | :--- | :--- |
-| **Process Death** | Immediate kill by OS. | Current step status is saved. Next wake-up resumes from exactly that step. |
-| **Queue Corruption**| Binary file parity mismatch. | System identifies the CRC32 failure point and truncates the file to preserve history. |
-| **Disk Full** | `IOException` on write. | Scheduling returns `REJECTED_OS_POLICY`. Library enters "Safety Mode" to prevent crashes. |
-| **iOS Expiration** | System calls `expirationHandler`. | `ChainExecutor` stops current worker, flushes all pending progress, and marks task for immediate resume. |
+| **Process Death** | WorkManager re-runs the work; chain progress is persisted per step. | The in-memory schedule is gone. The backend does not claim process-death recovery. |
+| **Disk Full** | `IOException` on write; scheduling is rejected. | Not applicable - nothing is persisted. |
+| **Expiration** | The OS stops the work; the chain resumes from the last persisted step. | The work runs to completion or is cancelled; there is no OS expiration. |
 
 ---
 
@@ -76,9 +70,9 @@ Android's `PeriodicWorkRequest` has a minimum interval of 15 minutes. To support
 ## 📡 Observability & Telemetry
 
 - **EventBus**: Powered by `SharedFlow` (replay=0, buffer=64). Decoupled UI monitoring.
-- **Telemetry Hook**: Pluggable interface for production monitoring (Sentry, Crashlytics). We route internal errors (e.g., migration failures) through this hook.
+- **Telemetry Hook**: Pluggable interface for production monitoring (Sentry, Crashlytics). We route internal errors (e.g., migration failures) through this hook. The JVM backend does not ship a telemetry hook.
 
 ---
 
-**Last Updated:** May 2026
-**Version:** 2.5.0
+**Last Updated:** December 2026
+**Version:** 4.0.0

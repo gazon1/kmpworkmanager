@@ -7,10 +7,11 @@ import kotlinx.serialization.json.JsonObject
 /**
  * Shared implementation of the chain InputMerger used by [TaskRequest.mergeOutputFromPreviousStep].
  *
- * Lives in `commonMain` deliberately: Android and iOS execute chains through completely
- * different engines (WorkManager's `WorkContinuation` vs. `ChainExecutor`), but the *merge
- * semantics* a user observes must be identical on both. Keeping one implementation here is
- * what makes that guarantee testable in `commonTest` rather than asserted twice.
+ * Lives in `commonMain` deliberately: the Android facade and the JVM backend execute chains
+ * through completely different engines (WorkManager's `WorkContinuation` vs. the JVM
+ * backend's own chain planner), but the *merge semantics* a user observes must be identical
+ * on both. Keeping one implementation here is what makes that guarantee testable in
+ * `commonTest` rather than asserted twice.
  */
 internal object ChainInputMerger {
 
@@ -21,8 +22,7 @@ internal object ChainInputMerger {
      *
      * Semantics: **overwriting merge** — fields from [previousOutput] win over same-key
      * fields in [baseInputJson]. This mirrors `OverwritingInputMerger`, WorkManager's
-     * default merger for chained work, so Android's native behaviour and iOS's emulated
-     * behaviour agree.
+     * default merger for chained work, so every backend's behaviour agrees.
      *
      * ```
      * base:     { "url": "https://host", "retries": 3 }

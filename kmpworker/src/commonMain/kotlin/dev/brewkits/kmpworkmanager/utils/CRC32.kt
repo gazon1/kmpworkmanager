@@ -3,15 +3,14 @@ package dev.brewkits.kmpworkmanager.utils
 /**
  * CRC32 checksum calculator for data integrity verification
  *
- * Uses platform-native implementations:
- * - iOS: zlib.crc32 (native C)
+ * Uses a platform-native implementation:
  * - Android: java.util.zip.CRC32 (optimized JVM)
  *
  * **Features:**
  * - IEEE 802.3 polynomial (0xEDB88320)
  * - Platform-optimized implementations
  * - Extension functions for convenience
- * - Validates data integrity in append-only queue
+ * - Validates data integrity of persisted payloads
  *
  * **Usage:**
  * ```kotlin
@@ -26,9 +25,8 @@ package dev.brewkits.kmpworkmanager.utils
  * ```
  *
  * **Performance:**
- * - iOS (zlib): ~0.2ms for 1MB, ~2ms for 10MB (5-10x faster than pure Kotlin)
  * - Android (java.util.zip): ~0.1ms for 1MB, ~1ms for 10MB (10x faster than pure Kotlin)
- * - Benchmark results on iPhone 13 Pro / Pixel 7 Pro
+ * - Benchmark results on Pixel 7 Pro
  */
 object CRC32 {
 
@@ -78,7 +76,6 @@ object CRC32 {
 
 /**
  * Platform-specific CRC32 implementation
- * - iOS: Uses zlib.crc32 (native C via c-interop)
  * - Android: Uses java.util.zip.CRC32 (JVM optimized)
  */
 internal expect object CRC32Platform {

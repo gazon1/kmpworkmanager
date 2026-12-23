@@ -24,14 +24,14 @@ subprojects {
             baseline = file("detekt-baseline.xml")
             // detekt's default task only looks at src/main/kotlin — this repo mixes plain
             // JVM modules (kmpworker-ksp) with Kotlin Multiplatform modules (commonMain/
-            // androidMain/iosMain). Listing every possible source dir here is harmless for
+            // androidMain/jvmMain). Listing every possible source dir here is harmless for
             // modules missing some of them (nonexistent dirs just contribute nothing).
             source.setFrom(
                 "src/main/kotlin",
                 "src/commonMain/kotlin",
                 "src/jvmMain/kotlin",
                 "src/androidMain/kotlin",
-                "src/iosMain/kotlin"
+                "src/jvmCommonMain/kotlin"
             )
         }
     }
@@ -58,6 +58,18 @@ subprojects {
 // Task to clean root build directory
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
+}
+
+// The platform dependency boundary guard (issue #31). It fails when an Apple or Kotlin/Native
+// dependency leaks into the supported Android + JVM artifacts, and it carries its own negative
+// and positive regression fixtures so it cannot silently stop checking anything.
+apply(from = rootProject.file("gradle/verify-platform-boundary.gradle.kts"))
+
+// A single entry point for CI and for local verification: the guard plus its regression test.
+tasks.register("verifySupportedPlatforms") {
+    group = "verification"
+    description = "Verify that the supported artifacts carry no Apple or Kotlin/Native dependency."
+    dependsOn("verifyPlatformBoundary", "verifyPlatformBoundarySelfTest")
 }
 
 // Point git at the committed .githooks/ directory so the commit-msg guard
@@ -125,11 +137,14 @@ val expectedMavenArtifacts = listOf(
     "kmpworkmanager-android",
     "kmpworkmanager-http",
     "kmpworkmanager-http-android",
+    "kmpworkmanager-http-jvm",
     "kmpworker-annotations",
     "kmpworker-annotations-android",
+    "kmpworker-annotations-jvm",
     "kmpworker-ksp",
     "kmpworker-testing",
     "kmpworker-testing-android",
+    "kmpworker-testing-jvm",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -157,6 +172,11 @@ val verifyCorePublication by tasks.registering {
                 // does not weaken the point of this allowlist: Core must not drag in a platform
                 // SDK. The writer that reaches Logcat lives in the host artifact, not here.
                 "co.touchlab" -> name.removeSuffix("-jvm") in setOf("kermit")
+                // Okio is the cross-platform file I/O library behind Core's public
+                // `platformFileSystem` accessor. It is platform-neutral
+                // (JVM/Android/Native), so it does not weaken the point of this allowlist:
+                // Core must not drag in a platform SDK.
+                "com.squareup.okio" -> name.removeSuffix("-jvm") in setOf("okio")
                 else -> false
             }
         val artifacts = listOf("kmpworkmanager-core", "kmpworkmanager-core-jvm")

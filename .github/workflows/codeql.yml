@@ -16,7 +16,7 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
@@ -25,10 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `java-kotlin` covers all Kotlin sources (commonMain + androidMain).
-        # iosMain is K/N — CodeQL has no native analyzer for K/N today, so it
-        # is intentionally not in the matrix. When CodeQL ships K/N support,
-        # add it here.
+        # `java-kotlin` covers all Kotlin sources (commonMain + androidMain +
+        # jvmMain). The project has no Kotlin/Native sources any more, so the
+        # matrix covers every published source set.
         language: [ 'java-kotlin' ]
 
     steps:

@@ -406,7 +406,8 @@ func application(
 }
 ```
 
-Full guide: [`docs/IOS_BACKGROUND_URL_SESSION.md`](IOS_BACKGROUND_URL_SESSION.md).
+Full guide: `docs/IOS_BACKGROUND_URL_SESSION.md` (this guide was removed in 4.0.0, when iOS
+support was dropped from the library).
 
 ### If you don't use `IosBackgroundDownloadWorker`
 
@@ -455,7 +456,7 @@ After upgrading:
 ## Got stuck?
 
 - [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md) — common issues.
-- [`docs/IOS_BGTASK_LIMITS.md`](IOS_BGTASK_LIMITS.md) — what iOS background
+- `docs/IOS_BGTASK_LIMITS.md` (removed in 4.0.0) — what iOS background
   execution actually guarantees (read before designing schedule-sensitive
   features).
 - File an issue at https://github.com/Brewkits/kmpworkmanager/issues.

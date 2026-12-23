@@ -2,7 +2,7 @@ package dev.brewkits.kmpworkmanager.sample.push
 
 /**
  * Interface defining the necessary methods for handling push notification events
- * across different platforms (Android/iOS).
+ * across different platforms (Android / JVM desktop).
  */
 interface PushNotificationHandler {
     /**

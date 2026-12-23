@@ -10,7 +10,6 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
  * per record) to keep I/O cheap in a background context.
  *
  * Platform implementations:
- * - iOS: [IosExecutionHistoryStore] — JSONL file in Application Support
  * - Android: [AndroidExecutionHistoryStore] — JSONL file in filesDir
  */
 interface ExecutionHistoryStore {

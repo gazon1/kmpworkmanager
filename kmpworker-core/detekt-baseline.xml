@@ -1,0 +1,16 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues/>
+  <CurrentIssues>
+    <ID>ComplexCondition:SecurityValidator.kt$SecurityValidator$hostname == "169.254.169.254" || // AWS / GCP / Azure instance metadata hostname == "fd00:ec2::254" || // AWS IPv6 metadata hostname == "100.100.100.200" || // Alibaba Cloud ECS metadata hostname == "metadata.google.internal"</ID>
+    <ID>ComplexCondition:SecurityValidator.kt$SecurityValidator$hostname.contains("0x", ignoreCase = true) &amp;&amp; hostname.all { it.isDigit() || it == '.' || it.lowercaseChar() in 'a'..'f' || it.lowercaseChar() == 'x' }</ID>
+    <ID>CyclomaticComplexMethod:SecurityValidator.kt$SecurityValidator$private fun isPrivateIPv4(hostname: String): Boolean</ID>
+    <ID>CyclomaticComplexMethod:SecurityValidator.kt$SecurityValidator$private fun isPrivateIPv6(hostname: String): Boolean</ID>
+    <ID>MaxLineLength:SecurityValidator.kt$SecurityValidator$val expanded = if (hostname.contains("::")) expandIPv6(hostname) ?: return true else hostname // Reject if expansion fails</ID>
+    <ID>NestedBlockDepth:SecurityValidator.kt$SecurityValidator$private fun extractHostname(url: String): String?</ID>
+    <ID>SwallowedException:SecurityValidator.kt$SecurityValidator$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:SecurityValidator.kt$SecurityValidator$e: Exception</ID>
+    <ID>TooManyFunctions:BackgroundTaskScheduler.kt$BackgroundTaskScheduler</ID>
+    <ID>TooManyFunctions:SecurityValidator.kt$SecurityValidator</ID>
+  </CurrentIssues>
+</SmellBaseline>

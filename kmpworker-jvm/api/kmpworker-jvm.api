@@ -30,3 +30,20 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmBackendKt {
 	public static final fun getJvmBackendCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
 }
 
+public final class dev/brewkits/kmpworkmanager/jvm/JvmTaskScheduler : dev/brewkits/kmpworkmanager/background/domain/BackgroundTaskScheduler {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendRuntime;)V
+	public fun beginWith (Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
+	public fun beginWith (Ljava/util/List;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
+	public fun cancel (Ljava/lang/String;)V
+	public fun cancelAll ()V
+	public fun cancelByTag (Ljava/lang/String;)V
+	public fun cancelByWorkerClass (Ljava/lang/String;)V
+	public fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueue (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;Ljava/util/Set;Ljava/lang/Long;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun flushPendingProgress ()V
+	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun observeTaskState (Ljava/lang/String;)Lkotlinx/coroutines/flow/Flow;
+	public fun queryTasks (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+

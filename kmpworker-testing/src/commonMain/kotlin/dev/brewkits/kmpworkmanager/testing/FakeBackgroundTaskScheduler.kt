@@ -13,7 +13,7 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
  * Test double for [BackgroundTaskScheduler].
  *
  * Captures all scheduling calls so tests can assert on them without touching
- * real Android WorkManager or iOS BGTaskScheduler.
+ * the real Android WorkManager scheduler or the JVM backend.
  *
  * **Usage:**
  * ```kotlin

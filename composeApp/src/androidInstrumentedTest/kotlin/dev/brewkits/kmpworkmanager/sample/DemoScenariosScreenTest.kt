@@ -12,7 +12,7 @@ import org.junit.Test
 /**
  * Instrumented UI tests for the newly-added Demo Scenarios cards (see the
  * production-readiness follow-up: bandwidth throttling, TokenRefresh, ExistingPolicy.UPDATE,
- * InputMerger, background URLSession, TaskRequest priority/idempotency). Uses
+ * InputMerger, TaskRequest priority/idempotency). Uses
  * [SpyBackgroundTaskScheduler] instead of [FakeBackgroundTaskScheduler] specifically because
  * these tests assert *what* was scheduled, not just that tapping doesn't crash.
  *

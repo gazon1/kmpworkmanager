@@ -17,13 +17,18 @@ on:
         required: false
         default: false
         type: boolean
+      version:
+        description: 'Explicit version to release (e.g. 4.0.0). Leave empty to bump from the current VERSION_NAME.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
 
     steps:
       # ── 1. Checkout ──────────────────────────────────────────────────────────
@@ -48,17 +53,28 @@ jobs:
         run: |
           CURRENT=$(grep '^VERSION_NAME=' gradle.properties | cut -d= -f2)
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-          # The Core split changes the public Constraints/BackendConfiguration ABI.
-          # Require the first release after the 3.x line to be a major release.
-          if [[ "$MAJOR" -eq 3 && "${{ inputs.bump_type }}" != "major" ]]; then
-            echo "::error::The Core extraction requires bump_type=major for the first release after 3.x."
-            exit 1
+          if [[ -n "${{ inputs.version }}" ]]; then
+            # An explicit version wins over the computed bump. It still has to respect the
+            # major-release rule: the first release after the 3.x line is a major one.
+            NEW="${{ inputs.version }}"
+            IFS='.' read -r NEW_MAJOR _ _ <<< "$NEW"
+            if [[ "$NEW_MAJOR" -lt 4 && "$MAJOR" -lt 4 ]]; then
+              echo "::error::The Core extraction and the iOS removal require a major release for the first release after 3.x."
+              exit 1
+            fi
+          else
+            # The Core split changes the public Constraints/BackendConfiguration ABI.
+            # Require the first release after the 3.x line to be a major release.
+            if [[ "$MAJOR" -lt 4 && "${{ inputs.bump_type }}" != "major" ]]; then
+              echo "::error::The Core extraction and the iOS removal require bump_type=major for the first release after 3.x."
+              exit 1
+            fi
+            case "${{ inputs.bump_type }}" in
+              major) NEW="$((MAJOR + 1)).0.0" ;;
+              minor) NEW="${MAJOR}.$((MINOR + 1)).0" ;;
+              patch) NEW="${MAJOR}.${MINOR}.$((PATCH + 1))" ;;
+            esac
           fi
-          case "${{ inputs.bump_type }}" in
-            major) NEW="$((MAJOR + 1)).0.0" ;;
-            minor) NEW="${MAJOR}.$((MINOR + 1)).0" ;;
-            patch) NEW="${MAJOR}.${MINOR}.$((PATCH + 1))" ;;
-          esac
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "new=$NEW"         >> "$GITHUB_OUTPUT"
           echo "tag=v${NEW}"      >> "$GITHUB_OUTPUT"
@@ -79,8 +95,8 @@ jobs:
       # you widen this pattern, re-check that line first.
       - name: Bump version
         run: |
-          sed -i '' "s/^VERSION_NAME=.*/VERSION_NAME=${{ steps.version.outputs.new }}/" gradle.properties
-          sed -i '' -E \
+          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${{ steps.version.outputs.new }}/" gradle.properties
+          sed -i -E \
             "s#(implementation\(\"dev\.brewkits:kmpworkmanager(-core|-http|-testing|-jvm)?:)[0-9]+\.[0-9]+\.[0-9]+#\1${{ steps.version.outputs.new }}#g" \
             README.md kmpworker-core/README.md kmpworker-jvm/README.md
           echo "gradle.properties now contains:"
@@ -90,7 +106,20 @@ jobs:
 
       # ── 5. Generate CHANGELOG with git-cliff ─────────────────────────────────
       - name: Install git-cliff
-        run: brew install git-cliff
+        # Linux runner: Homebrew is not available. Download the pinned linux
+        # release binary instead. The version is pinned so a breaking upstream
+        # release cannot silently change the generated CHANGELOG format.
+        run: |
+          set -euo pipefail
+          GIT_CLIFF_VERSION="2.14.2"
+          GIT_CLIFF_ARCHIVE="git-cliff-$GIT_CLIFF_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl -sSL -o "/tmp/$GIT_CLIFF_ARCHIVE" \
+            "https://github.com/orhun/git-cliff/releases/download/v$GIT_CLIFF_VERSION/$GIT_CLIFF_ARCHIVE"
+          tar -xzf "/tmp/$GIT_CLIFF_ARCHIVE" -C /tmp "git-cliff-$GIT_CLIFF_VERSION-x86_64-unknown-linux-gnu/git-cliff"
+          sudo install -m 0755 \
+            "/tmp/git-cliff-$GIT_CLIFF_VERSION-x86_64-unknown-linux-gnu/git-cliff" \
+            /usr/local/bin/git-cliff
+          git-cliff --version
 
       # --prepend, NOT --output. `--output CHANGELOG.md` regenerates the WHOLE file from
       # commit subjects, so every release silently replaced the hand-written changelog with
