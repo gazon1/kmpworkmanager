@@ -2,6 +2,9 @@ package dev.brewkits.kmpworkmanager.persistence
 
 import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
 import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -68,11 +71,13 @@ class FileEventStoreTest {
     }
 
     @Test
-    fun malformedAndTruncatedLines_areSkippedAndDroppedOnRewrite() = runTest {
+    fun malformedAndTruncatedLines_arePreservedWhenMarkingConsumed() = runTest {
         seedEvent(id = "good-1", taskName = "Good1", timestamp = 1_000L)
-        file.lines.add("{broken json")
+        val broken = "{broken json"
+        file.lines.add(broken)
         file.lines.add("")
-        file.lines.add("{\"id\":\"truncated\"")
+        val truncated = "{\"id\":\"truncated\""
+        file.lines.add(truncated)
         seedEvent(id = "good-2", taskName = "Good2", timestamp = 2_000L)
 
         val eventStore = createStore()
@@ -82,10 +87,17 @@ class FileEventStoreTest {
 
         eventStore.markEventConsumed("good-1")
 
-        assertEquals(2, file.lines.size)
-        val rewritten = file.lines.map { json.decodeFromString<StoredEvent>(it) }
-        assertTrue(rewritten.single { it.id == "good-1" }.consumed)
-        assertFalse(rewritten.single { it.id == "good-2" }.consumed)
+        assertEquals(1, file.replaceCount)
+        assertEquals(4, file.lines.size)
+        assertEquals(broken, file.lines[1])
+        assertEquals(truncated, file.lines[2])
+
+        val good1 = json.decodeFromString<StoredEvent>(file.lines[0])
+        val good2 = json.decodeFromString<StoredEvent>(file.lines[3])
+        assertEquals("good-1", good1.id)
+        assertTrue(good1.consumed)
+        assertEquals("good-2", good2.id)
+        assertFalse(good2.consumed)
     }
 
     @Test
@@ -100,6 +112,24 @@ class FileEventStoreTest {
         assertEquals(listOf("other"), eventStore.getUnconsumedEvents().map { it.id })
         val stored = file.lines.map { json.decodeFromString<StoredEvent>(it) }
         assertEquals(2, stored.count { it.id == "dup" && it.consumed })
+    }
+
+    @Test
+    fun markEventConsumed_isIdempotentAndDoesNotRewriteUnknownId() = runTest {
+        seedEvent(id = "e1", taskName = "E1", timestamp = 1_000L)
+        val eventStore = createStore()
+
+        eventStore.markEventConsumed("e1")
+        assertEquals(1, file.replaceCount)
+        val afterFirstWrite = file.lines.toList()
+
+        eventStore.markEventConsumed("e1")
+        assertEquals(1, file.replaceCount)
+        assertEquals(afterFirstWrite, file.lines)
+
+        eventStore.markEventConsumed("missing-id")
+        assertEquals(1, file.replaceCount)
+        assertEquals(afterFirstWrite, file.lines)
     }
 
     @Test
@@ -128,6 +158,25 @@ class FileEventStoreTest {
         assertEquals(0, deleted)
         assertEquals(0, file.replaceCount)
         assertEquals(1, file.lines.size)
+    }
+
+    @Test
+    fun clearOldEvents_preservesMalformedLinesWhileDeletingOnlyValidOldEvents() = runTest {
+        nowMs = 10_000L
+        seedEvent(id = "old", taskName = "Old", timestamp = nowMs - 2_000L)
+        val broken = "{broken-old"
+        file.lines.add(broken)
+        val recentLine = seedEvent(id = "recent", taskName = "Recent", timestamp = nowMs - 500L)
+        val truncated = "{truncated-old"
+        file.lines.add(truncated)
+
+        val eventStore = createStore()
+        val deleted = eventStore.clearOldEvents(olderThanMs = 1_000L)
+
+        assertEquals(1, deleted)
+        assertEquals(1, file.replaceCount)
+        assertEquals(listOf(broken, recentLine, truncated), file.lines)
+        assertEquals(listOf("recent"), eventStore.getUnconsumedEvents().map { it.id })
     }
 
     @Test
@@ -180,6 +229,132 @@ class FileEventStoreTest {
         assertEquals(listOf("e3", newId), eventStore.getUnconsumedEvents().map { it.id })
     }
 
+    @Test
+    fun autoCleanup_preservesMalformedLinesDuringRetentionCleanup() = runTest {
+        nowMs = 10_000L
+        val config = EventStoreConfig(
+            maxEvents = 100,
+            consumedEventRetentionMs = 1_000L,
+            unconsumedEventRetentionMs = 10_000L,
+            autoCleanup = true,
+            cleanupIntervalMs = 0L
+        )
+
+        val brokenBefore = "{broken-before"
+        file.lines.add(brokenBefore)
+        seedEvent(id = "consumed-old", taskName = "Old", timestamp = nowMs - 2_000L, consumed = true)
+        val brokenMiddle = "{broken-middle"
+        file.lines.add(brokenMiddle)
+        val recentLine = seedEvent(id = "consumed-recent", taskName = "Recent", timestamp = nowMs - 500L, consumed = true)
+        val brokenAfter = "{broken-after"
+        file.lines.add(brokenAfter)
+
+        val eventStore = createStore(config)
+        val newId = eventStore.saveEvent(TaskCompletionEvent("New", true, "new"))
+
+        assertEquals(1, file.replaceCount)
+        assertEquals(listOf(brokenBefore, brokenMiddle, recentLine, brokenAfter), file.lines.dropLast(1))
+        val newLine = file.lines.last()
+        assertTrue(newLine.contains(newId))
+        assertFalse(file.lines.any { it.contains("consumed-old") })
+
+        val stored = file.lines.mapNotNull { runCatching { json.decodeFromString<StoredEvent>(it) }.getOrNull() }
+        assertEquals(setOf("consumed-recent", newId), stored.map { it.id }.toSet())
+    }
+
+    @Test
+    fun autoCleanup_maxEventsKeepsNewestValidEventsAndPreservesMalformedLines() = runTest {
+        nowMs = 10_000L
+        val config = EventStoreConfig(
+            maxEvents = 2,
+            consumedEventRetentionMs = Long.MAX_VALUE,
+            unconsumedEventRetentionMs = Long.MAX_VALUE,
+            autoCleanup = true,
+            cleanupIntervalMs = 0L
+        )
+
+        val broken1 = "{broken-1"
+        file.lines.add(broken1)
+        seedEvent(id = "e1", taskName = "E1", timestamp = 1_000L)
+        val broken2 = "{broken-2"
+        file.lines.add(broken2)
+        seedEvent(id = "e2", taskName = "E2", timestamp = 2_000L)
+        val e3Line = seedEvent(id = "e3", taskName = "E3", timestamp = 3_000L)
+        val broken3 = "{broken-3"
+        file.lines.add(broken3)
+
+        val eventStore = createStore(config)
+        val newId = eventStore.saveEvent(TaskCompletionEvent("E4", true, "e4"))
+
+        assertEquals(1, file.replaceCount)
+        assertEquals(listOf(broken1, broken2, e3Line, broken3), file.lines.dropLast(1))
+        val newLine = file.lines.last()
+        assertTrue(newLine.contains(newId))
+
+        val stored = file.lines.mapNotNull { runCatching { json.decodeFromString<StoredEvent>(it) }.getOrNull() }
+        assertEquals(listOf("e3", newId), stored.sortedBy { it.timestamp }.map { it.id })
+        assertEquals(listOf("e3", newId), eventStore.getUnconsumedEvents().map { it.id })
+    }
+
+    @Test
+    fun cancellationDuringCleanupReplace_propagatesToCaller() = runTest {
+        nowMs = 10_000L
+        val config = EventStoreConfig(
+            maxEvents = 100,
+            consumedEventRetentionMs = 1_000L,
+            unconsumedEventRetentionMs = 10_000L,
+            autoCleanup = true,
+            cleanupIntervalMs = 0L
+        )
+        seedEvent(id = "old-consumed", taskName = "Old", timestamp = nowMs - 2_000L, consumed = true)
+
+        val replaceEntered = CompletableDeferred<Unit>()
+        val replaceGate = CompletableDeferred<Unit>()
+        file.replaceEntered = replaceEntered
+        file.replaceGate = replaceGate
+
+        val eventStore = createStore(config)
+        val deferred = async { eventStore.saveEvent(TaskCompletionEvent("New", true, "new")) }
+
+        replaceEntered.await()
+        deferred.cancel()
+
+        assertFailsWith<CancellationException> {
+            deferred.await()
+        }
+        replaceGate.complete(Unit)
+    }
+
+    @Test
+    fun cleanupFailureDoesNotFailSuccessfulSaveAndAllowsRetry() = runTest {
+        nowMs = 1_000_000_000_000L
+        val config = EventStoreConfig(
+            maxEvents = 100,
+            consumedEventRetentionMs = 1_000L,
+            unconsumedEventRetentionMs = 10_000L,
+            autoCleanup = true,
+            cleanupIntervalMs = 300_000L
+        )
+        seedEvent(id = "old-consumed", taskName = "Old", timestamp = nowMs - 2_000L, consumed = true)
+
+        val eventStore = createStore(config)
+
+        file.replaceError = IllegalStateException("atomic replace failed")
+        val firstId = eventStore.saveEvent(TaskCompletionEvent("New1", true, "new1"))
+        assertEquals("id-0", firstId)
+        assertEquals(1, file.replaceCount)
+
+        file.replaceError = null
+        val secondId = eventStore.saveEvent(TaskCompletionEvent("New2", true, "new2"))
+        assertEquals("id-1", secondId)
+        assertEquals(2, file.replaceCount)
+
+        val stored = file.lines.map { json.decodeFromString<StoredEvent>(it) }
+        assertEquals(setOf(firstId, secondId), stored.map { it.id }.toSet())
+        assertFalse(file.lines.any { it.contains("old-consumed") })
+        assertEquals(2, eventStore.getUnconsumedEvents().size)
+    }
+
     private fun createStore(
         config: EventStoreConfig = EventStoreConfig(autoCleanup = false)
     ): FileEventStore {
@@ -197,14 +372,16 @@ class FileEventStoreTest {
         taskName: String,
         timestamp: Long,
         consumed: Boolean = false
-    ) {
+    ): String {
         val storedEvent = StoredEvent(
             id = id,
             event = TaskCompletionEvent(taskName, true, "message-$taskName"),
             timestamp = timestamp,
             consumed = consumed
         )
-        file.lines.add(json.encodeToString(storedEvent))
+        val line = json.encodeToString(storedEvent)
+        file.lines.add(line)
+        return line
     }
 
     private class InMemoryEventFileAccess : EventStoreFileAccess {
@@ -213,6 +390,9 @@ class FileEventStoreTest {
         var replaceCount = 0
         var clearCount = 0
         var failAppend = false
+        var replaceEntered: CompletableDeferred<Unit>? = null
+        var replaceGate: CompletableDeferred<Unit>? = null
+        var replaceError: Throwable? = null
 
         override suspend fun sizeBytes(): Long = lines.sumOf { it.length.toLong() + 1L }
 
@@ -230,6 +410,9 @@ class FileEventStoreTest {
 
         override suspend fun replaceAtomically(lines: List<String>) {
             replaceCount++
+            replaceEntered?.complete(Unit)
+            replaceGate?.await()
+            replaceError?.let { throw it }
             this.lines.clear()
             this.lines.addAll(lines)
         }

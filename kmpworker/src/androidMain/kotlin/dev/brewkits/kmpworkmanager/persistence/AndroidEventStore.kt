@@ -82,6 +82,7 @@ internal class AndroidEventStoreFileAccess(
         }
     }
 
+    @Suppress("TooGenericExceptionCaught")
     override suspend fun replaceAtomically(lines: List<String>) = withContext(Dispatchers.IO) {
         synchronized(fileLock) {
             val tempFile = File(baseDir, "events.jsonl.tmp")
@@ -95,7 +96,7 @@ internal class AndroidEventStoreFileAccess(
                 }
 
                 if (!tempFile.renameTo(eventsFile)) {
-                    throw IllegalStateException("Failed to rename temp file to events file")
+                    error("Failed to rename temp file to events file")
                 }
             } catch (e: Exception) {
                 if (tempFile.exists()) {

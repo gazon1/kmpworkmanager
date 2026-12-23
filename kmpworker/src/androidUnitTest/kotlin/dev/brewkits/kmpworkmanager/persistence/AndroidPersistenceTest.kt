@@ -8,6 +8,7 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import org.junit.Assume.assumeFalse
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
@@ -128,6 +129,39 @@ class AndroidPersistenceTest {
         val content = eventsFile.readText()
         assertTrue(content.contains("Recovery"))
         assertFalse(content.contains("interrupted-write"))
+        assertEquals(1, eventStore.getEventCount())
+        assertEquals(0, eventStore.getUnconsumedEvents().size)
+    }
+
+    @Test
+    fun failedAtomicRewriteLeavesOriginalFileAndRetryRecovers() = runTest {
+        assumeFalse(
+            "Root bypasses directory write-permission failure injection",
+            "root" == System.getProperty("user.name")
+        )
+
+        val eventId = eventStore.saveEvent(TaskCompletionEvent("AtomicRecovery", true, "original"))
+        val eventsDir = File(testFilesDir, "events")
+        val eventsFile = File(eventsDir, "events.jsonl")
+        val tempFile = File(eventsDir, "events.jsonl.tmp")
+        val originalContent = eventsFile.readText()
+
+        eventsDir.setWritable(false, false)
+        try {
+            eventStore.markEventConsumed(eventId)
+
+            assertEquals(originalContent, eventsFile.readText())
+            assertFalse(tempFile.exists())
+            assertEquals(1, eventStore.getEventCount())
+            assertEquals(1, eventStore.getUnconsumedEvents().size)
+        } finally {
+            eventsDir.setWritable(true, true)
+        }
+
+        eventStore.markEventConsumed(eventId)
+
+        assertFalse(tempFile.exists())
+        assertTrue(eventsFile.readText().contains("AtomicRecovery"))
         assertEquals(1, eventStore.getEventCount())
         assertEquals(0, eventStore.getUnconsumedEvents().size)
     }

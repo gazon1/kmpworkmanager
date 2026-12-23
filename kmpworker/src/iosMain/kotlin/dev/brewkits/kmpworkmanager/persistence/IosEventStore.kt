@@ -47,12 +47,12 @@ internal class IosEventStoreFileAccess : EventStoreFileAccess {
             NSUserDomainMask
         ) as List<*>
         val appSupportDir = urls.firstOrNull() as? NSURL
-            ?: throw IllegalStateException("Could not locate Application Support directory")
+            ?: error("Could not locate Application Support directory")
 
         val eventsDirURL = appSupportDir
             .URLByAppendingPathComponent("dev.brewkits.kmpworkmanager", isDirectory = true)
             ?.URLByAppendingPathComponent("events", isDirectory = true)
-            ?: throw IllegalStateException("Failed to construct events directory URL")
+            ?: error("Failed to construct events directory URL")
 
         ensureDirectoryExists(eventsDirURL)
         eventsDirURL
@@ -60,7 +60,7 @@ internal class IosEventStoreFileAccess : EventStoreFileAccess {
 
     private val eventsFileURL: NSURL by lazy {
         val url = baseDir.URLByAppendingPathComponent("events.jsonl")
-            ?: throw IllegalStateException("Failed to construct events.jsonl URL")
+            ?: error("Failed to construct events.jsonl URL")
         if (!fileManager.fileExistsAtPath(url.path ?: "")) {
             fileManager.createFileAtPath(url.path ?: "", null, null)
         }

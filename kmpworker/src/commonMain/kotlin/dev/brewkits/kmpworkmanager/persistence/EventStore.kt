@@ -5,6 +5,7 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.currentTimeMillis
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -159,6 +160,7 @@ internal interface EventStoreFileAccess {
     suspend fun clear()
 }
 
+@Suppress("TooGenericExceptionCaught")
 internal class FileEventStore(
     private val fileAccess: EventStoreFileAccess,
     private val config: EventStoreConfig = EventStoreConfig(),
@@ -169,6 +171,8 @@ internal class FileEventStore(
 
     private val mutex = Mutex()
     private var lastCleanupTimeMs: Long = 0L
+
+    private data class StoredRecord(val raw: String, val event: StoredEvent?)
 
     override suspend fun saveEvent(event: TaskCompletionEvent): String = mutex.withLock {
         try {
@@ -182,13 +186,29 @@ internal class FileEventStore(
             val line = json.encodeToString(storedEvent)
             fileAccess.appendLine(line, MIN_FREE_SPACE_BYTES)
 
-            if (config.autoCleanup && shouldPerformCleanup(storedEvent.timestamp)) {
-                runCatching { performCleanup(storedEvent.timestamp) }
-                    .onFailure { Logger.w(LogTags.SCHEDULER, "EventStore: Cleanup failed", it) }
-                lastCleanupTimeMs = storedEvent.timestamp
+            if (config.autoCleanup) {
+                var cleanupRan = false
+                var cleanupSucceeded = false
+                try {
+                    if (shouldPerformCleanup(storedEvent.timestamp)) {
+                        cleanupRan = true
+                        performCleanup(storedEvent.timestamp)
+                        cleanupSucceeded = true
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.w(LogTags.SCHEDULER, "EventStore: Cleanup failed", e)
+                }
+
+                if (cleanupRan && cleanupSucceeded) {
+                    lastCleanupTimeMs = storedEvent.timestamp
+                }
             }
 
             eventId
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(LogTags.SCHEDULER, "EventStore: Failed to save event", e)
             throw e
@@ -206,6 +226,8 @@ internal class FileEventStore(
             }
             unconsumed.sortBy { it.timestamp }
             unconsumed
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(LogTags.SCHEDULER, "EventStore: Failed to read events", e)
             emptyList()
@@ -215,15 +237,27 @@ internal class FileEventStore(
     override suspend fun markEventConsumed(eventId: String) {
         mutex.withLock {
             try {
-                val updatedEvents = readEvents().map { storedEvent ->
-                    if (storedEvent.id == eventId) {
-                        storedEvent.copy(consumed = true)
+                val records = readRecords()
+                var changed = false
+                val output = records.map { record ->
+                    val storedEvent = record.event
+                    if (storedEvent != null &&
+                        storedEvent.id == eventId &&
+                        !storedEvent.consumed
+                    ) {
+                        changed = true
+                        json.encodeToString(storedEvent.copy(consumed = true))
                     } else {
-                        storedEvent
+                        record.raw
                     }
                 }
-                fileAccess.replaceAtomically(updatedEvents.map { json.encodeToString(it) })
-                Logger.d(LogTags.SCHEDULER, "EventStore: Marked event $eventId as consumed")
+
+                if (changed) {
+                    fileAccess.replaceAtomically(output)
+                    Logger.d(LogTags.SCHEDULER, "EventStore: Marked event $eventId as consumed")
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.e(LogTags.SCHEDULER, "EventStore: Failed to mark event consumed", e)
             }
@@ -232,17 +266,30 @@ internal class FileEventStore(
 
     override suspend fun clearOldEvents(olderThanMs: Long): Int = mutex.withLock {
         try {
-            val events = readEvents()
+            val records = readRecords()
             val cutoffTime = now() - olderThanMs
-            val eventsToKeep = events.filter { it.timestamp > cutoffTime }
-            val deletedCount = events.size - eventsToKeep.size
+            var deletedCount = 0
+
+            val eventsToKeep = records.mapNotNull { record ->
+                val storedEvent = record.event
+                if (storedEvent == null) {
+                    record.raw
+                } else if (storedEvent.timestamp <= cutoffTime) {
+                    deletedCount += 1
+                    null
+                } else {
+                    record.raw
+                }
+            }
 
             if (deletedCount > 0) {
-                fileAccess.replaceAtomically(eventsToKeep.map { json.encodeToString(it) })
+                fileAccess.replaceAtomically(eventsToKeep)
                 Logger.i(LogTags.SCHEDULER, "EventStore: Deleted $deletedCount old events")
             }
 
             deletedCount
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(LogTags.SCHEDULER, "EventStore: Failed to clear old events", e)
             0
@@ -254,6 +301,8 @@ internal class FileEventStore(
             try {
                 fileAccess.clear()
                 Logger.i(LogTags.SCHEDULER, "EventStore: Cleared all events")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.e(LogTags.SCHEDULER, "EventStore: Failed to clear all events", e)
             }
@@ -265,6 +314,8 @@ internal class FileEventStore(
             var count = 0
             fileAccess.forEachNonBlankLine { count++ }
             count
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(LogTags.SCHEDULER, "EventStore: Failed to get event count", e)
             0
@@ -291,37 +342,60 @@ internal class FileEventStore(
     }
 
     private suspend fun performCleanup(nowMs: Long) {
-        val events = readEvents()
-        val eventsWithinRetention = events.filter { event ->
+        val records = readRecords()
+
+        val retainedEvents = records.mapIndexedNotNull { index, record ->
+            val event = record.event ?: return@mapIndexedNotNull null
             val retentionMs = if (event.consumed) {
                 config.consumedEventRetentionMs
             } else {
                 config.unconsumedEventRetentionMs
             }
-            nowMs - event.timestamp <= retentionMs
+
+            if (nowMs - event.timestamp <= retentionMs) {
+                index to event
+            } else {
+                null
+            }
         }
 
-        val finalEvents = if (eventsWithinRetention.size > config.maxEvents) {
-            eventsWithinRetention.sortedByDescending { it.timestamp }.take(config.maxEvents)
+        val keptIndices = if (retainedEvents.size > config.maxEvents) {
+            retainedEvents
+                .sortedByDescending { it.second.timestamp }
+                .take(config.maxEvents)
+                .map { it.first }
+                .toSet()
         } else {
-            eventsWithinRetention
+            retainedEvents.map { it.first }.toSet()
         }
 
-        if (finalEvents.size < events.size) {
-            fileAccess.replaceAtomically(finalEvents.map { json.encodeToString(it) })
-            Logger.d(
-                LogTags.SCHEDULER,
-                "EventStore: Cleanup removed ${events.size - finalEvents.size} events"
-            )
+        var keptValidEvents = 0
+        val output = records.mapIndexedNotNull { index, record ->
+            if (record.event == null) {
+                record.raw
+            } else if (index in keptIndices) {
+                keptValidEvents += 1
+                record.raw
+            } else {
+                null
+            }
+        }
+
+        val validEventCount = records.count { it.event != null }
+        val removedCount = validEventCount - keptValidEvents
+
+        if (removedCount > 0) {
+            fileAccess.replaceAtomically(output)
+            Logger.d(LogTags.SCHEDULER, "EventStore: Cleanup removed $removedCount events")
         }
     }
 
-    private suspend fun readEvents(): List<StoredEvent> {
-        val events = mutableListOf<StoredEvent>()
+    private suspend fun readRecords(): List<StoredRecord> {
+        val records = mutableListOf<StoredRecord>()
         fileAccess.forEachNonBlankLine { line ->
-            decodeEventOrNull(line)?.let(events::add)
+            records.add(StoredRecord(line, decodeEventOrNull(line)))
         }
-        return events
+        return records
     }
 
     private fun decodeEventOrNull(line: String): StoredEvent? {
