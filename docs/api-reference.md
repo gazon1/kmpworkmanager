@@ -1277,7 +1277,7 @@ enum class ExistingPolicy {
               // already there. The successor starts only after the running execution has
               // physically exited, and it never runs next to it. A request that arrives
               // while that follow-up is pending is coalesced into it - the backlog never
-              // grows beyond one. The payload of the first registration wins.
+              // grows beyond one.
 }
 ```
 
@@ -1285,6 +1285,19 @@ enum class ExistingPolicy {
 
 `QUEUE_ONE_FOLLOW_UP` needs the `FOLLOW_UP_SCHEDULING` capability. A backend that does
 not advertise it rejects the request instead of pretending to retain it.
+
+**Which payload the follow-up runs.** The rule is deterministic, and it is the same on both
+backends:
+
+- the task is **running**: the follow-up runs the payload of the **first** request that
+  reserved it. A request that arrives while that follow-up is pending is coalesced into it
+  and contributes nothing - its payload is not merged in, and the running execution's own
+  input is never replaced;
+- the task is **armed but not started**: the request is coalesced into the pending execution,
+  and the payload of the **first registration** wins.
+
+A cancel, a replace, a deadline expiry and a close drop the pending follow-up; no waiter is
+left behind, and the recurring schedule of the task is never reset by a follow-up request.
 
 `APPEND`/`APPEND_OR_REPLACE` do **not** exist on this enum. Appending steps to an
 already-queued-or-running chain is a real, tracked, unimplemented gap — see

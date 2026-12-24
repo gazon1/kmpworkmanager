@@ -53,7 +53,7 @@ internal class NativeExecutionCoordinator(
 ) {
     private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val store = NativeExecutionStore(context, lock)
+    internal val store = NativeExecutionStore(context, lock)
     private val outcomes = NativeOutcomeRegistry(lock)
     private val slots = NativeExecutionSlots(lock)
     private val work = NativeExecutionWork(workManager, outcomes, slots, scope)

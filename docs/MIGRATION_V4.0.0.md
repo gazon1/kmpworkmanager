@@ -142,7 +142,11 @@ implement them.
 
 The new `ExistingPolicy.QUEUE_ONE_FOLLOW_UP` works the same way on both backends: an
 enqueue request that collides with running work retains exactly one successor for it,
-which starts only after the running execution has physically exited. The payload of the
+which starts only after the running execution has physically exited. A request that arrives
+while that successor is pending is coalesced into it, and the payload of the request that
+reserved it wins: a later request never merges its payload into the retained follow-up, and
+the running execution's own input is never replaced. A request against a task that is armed
+but not started is coalesced into the pending execution instead, and there the payload of the
 first registration wins.
 
 ---

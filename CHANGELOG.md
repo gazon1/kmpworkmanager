@@ -46,7 +46,8 @@ for the release notes.
 - `ExistingPolicy.QUEUE_ONE_FOLLOW_UP`: an enqueue request that collides with running
   work retains exactly one successor for it. The successor starts only after the running
   execution has physically exited, a request that arrives while it is pending is
-  coalesced into it, and the payload of the first registration wins.
+  coalesced into it, and the payload of the request that reserved it wins - the payload of
+  a later request is never merged into the retained follow-up.
 - New artifact `kmpworker-koin` (`dev.brewkits:kmpworkmanager-koin`): an **optional**
   Koin integration. `koinWorkerFactory(koin)` resolves the workers of a runtime from a
   Koin instance you pass in. Koin is a dependency of this artifact and of no other one -
