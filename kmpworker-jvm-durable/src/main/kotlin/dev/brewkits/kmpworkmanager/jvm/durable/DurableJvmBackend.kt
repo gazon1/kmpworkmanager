@@ -419,7 +419,7 @@ class DurableJvmBackend(
                     // registration does not start then.
                     context.ensureActive()
                     try {
-                        registerLocked(payload, executionTime, settlement, scheduler)
+                        registerLocked(payload, executionTime, settlement, scheduler) { context.ensureActive() }
                     } finally {
                         val outcome = if (settlement.effect == DurableRegistrationEffect.COMMITTED) {
                             DurableRegistrationOutcome.CONSISTENT
@@ -458,15 +458,24 @@ class DurableJvmBackend(
         payload: DurableWorkPayload,
         executionTime: Instant,
         settlement: RegistrationSettlement,
-        scheduler: DurableSchedulerAdapter
+        scheduler: DurableSchedulerAdapter,
+        ensureActive: () -> Unit
     ): BackendResult<ScheduleReceipt> {
         // The row as it is right now: it is the snapshot the compensation of a failed
         // registration gives back - its payload and its next run.
         val previousRow = store.schedulerRow(payload.workId)
         val existing = previousRow != null
-        fun scheduleIfAbsent(): DurableSchedulerAdapter.WriteResult.Written {
+        var before: DurableRegistrationMetadata? = null
+        fun writeScheduler(action: () -> DurableSchedulerAdapter.WriteResult): DurableSchedulerAdapter.WriteResult {
+            // Take the snapshot before the scheduler row becomes runnable. The mutation lock
+            // keeps a claimed row from completing and becoming writable after this snapshot.
+            before = store.registrationMetadata(payload.workId)
+            ensureActive()
+            return action()
+        }
+        fun scheduleIfAbsent(): DurableSchedulerAdapter.WriteResult = writeScheduler {
             val created = scheduler.scheduleIfAbsent(payload, executionTime)
-            return DurableSchedulerAdapter.WriteResult.Written(created = created, changed = created)
+            DurableSchedulerAdapter.WriteResult.Written(created = created, changed = created)
         }
         val write: DurableSchedulerAdapter.WriteResult = when (payload.policy) {
             ExistingPolicy.KEEP.name -> {
@@ -481,7 +490,7 @@ class DurableJvmBackend(
 
             ExistingPolicy.REPLACE.name -> {
                 if (existing) {
-                    scheduler.reschedule(payload, executionTime)
+                    writeScheduler { scheduler.reschedule(payload, executionTime) }
                 } else {
                     scheduleIfAbsent()
                 }
@@ -500,13 +509,15 @@ class DurableJvmBackend(
                         else -> {
                             // The attempt counter and the chain checkpoint belong to the library.
                             val meta = store.metaOf(payload.workId)
-                            scheduler.updatePayload(
-                                payload,
-                                current.copy(
-                                    attempt = meta?.attempt ?: current.attempt,
-                                    completedStepIndex = meta?.completedStepIndex ?: current.completedStepIndex
+                            writeScheduler {
+                                scheduler.updatePayload(
+                                    payload,
+                                    current.copy(
+                                        attempt = meta?.attempt ?: current.attempt,
+                                        completedStepIndex = meta?.completedStepIndex ?: current.completedStepIndex
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -521,21 +532,12 @@ class DurableJvmBackend(
                     return BackendResult.Success(ScheduleReceipt(payload.workId))
                 }
                 settlement.effect = DurableRegistrationEffect.FAILED
-                try {
-                    val row = checkNotNull(store.schedulerRow(payload.workId)) {
-                        "The written scheduler row is missing"
-                    }
-                    settlement.claimVersion = row.claimVersion
-                    settlement.identity = checkNotNull(decodeRowPayload(row)) { "The written payload cannot be read" }
-                    writeMetadata(settlement.identity)
-                    settlement.effect = DurableRegistrationEffect.COMMITTED
-                } catch (cancelled: CancellationException) {
-                    compensateFailedRegistration(payload, write, previousRow, settlement)
-                    throw cancelled
-                } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
-                    compensateFailedRegistration(payload, write, previousRow, settlement)
-                    return BackendResult.Failure(cause)
+                val row = checkNotNull(store.schedulerRow(payload.workId)) {
+                    "The written scheduler row is missing"
                 }
+                settlement.claimVersion = row.claimVersion
+                settlement.identity = checkNotNull(decodeRowPayload(row)) { "The written payload cannot be read" }
+                writeMetadata(row, write.created, previousRow, settlement, checkNotNull(before))
                 return BackendResult.Success(ScheduleReceipt(payload.workId))
             }
 
@@ -575,27 +577,18 @@ class DurableJvmBackend(
      * item that was already committed.
      */
     private fun compensateFailedRegistration(
-        payload: DurableWorkPayload,
-        write: DurableSchedulerAdapter.WriteResult.Written,
+        currentRow: DurableSchedulerRow,
+        created: Boolean,
         previousRow: DurableSchedulerRow?,
         settlement: RegistrationSettlement
     ) {
-        if (write.created) {
+        if (created) {
             // The compensation removes the registration of the failed enqueue - unless the
             // scheduler claimed it in the meantime: a claimed row belongs to the execution
             // that is running, and that execution removes it when it is done. The execution
             // does not run a worker: the registration did not commit.
-            val current = currentPayloadOf(payload.workId)
-            if (current != null && current != settlement.identity) {
-                // The row belongs to another registration: it is not removed, and the
-                // registration that owns it survives.
-                log(
-                    Logger.Level.WARN,
-                    "The registration of '${payload.workId}' failed and its " +
-                        "row belongs to another registration; the row was left alone"
-                )
-            } else if (current == null ||
-                runCatching { store.deleteSchedulerRowIfNotPicked(payload.workId) }.getOrDefault(false)
+            if (!currentRow.picked &&
+                store.deleteSchedulerRowIfNotPicked(currentRow.taskInstance, currentRow.version)
             ) {
                 settlement.claimVersion = null
             }
@@ -605,22 +598,7 @@ class DurableJvmBackend(
         // the failure. It is given back - its payload and its next run - unless the scheduler
         // claimed the row in the meantime: then the execution restores it when it is done, and
         // it runs no worker in the meantime.
-        restorePreviousRegistration(payload, previousRow, settlement)
-    }
-
-    /**
-     * The payload of the registration that was really written.
-     *
-     * The registration is the truth: it is the row under the work id, and it holds the payload
-     * the engine will execute. The metadata describes that registration, so it is written from
-     * the row and not from the intention of the caller - two registrations of the same work id
-     * that race each other must not leave a metadata that describes the loser.
-     *
-     * A registration that disappeared in the meantime (the work ran and was removed) falls back
-     * to the payload of the caller: the metadata then describes what the caller asked for.
-     */
-    private fun registeredPayload(requested: DurableWorkPayload): DurableWorkPayload {
-        return store.schedulerRow(requested.workId)?.let(::decodeRowPayload) ?: requested
+        restorePreviousRegistration(currentRow, previousRow, settlement)
     }
 
     /**
@@ -637,38 +615,25 @@ class DurableJvmBackend(
      * the previous registration back in its completion, and it runs no worker in the meantime.
      */
     private fun restorePreviousRegistration(
-        payload: DurableWorkPayload,
+        currentRow: DurableSchedulerRow,
         previousRow: DurableSchedulerRow?,
         settlement: RegistrationSettlement
     ) {
         if (previousRow == null) return
         val previousPayload = decodeRowPayload(previousRow) ?: return
-        val previousOwner = registrationGate.owner(payload.workId, previousRow.claimVersion)
+        val workId = currentRow.taskInstance
+        val previousOwner = registrationGate.owner(workId, previousRow.claimVersion)
         val canRun = previousOwner?.outcome == DurableRegistrationOutcome.CONSISTENT &&
             previousOwner.identity == previousPayload
-        // The compensation is **conditional**: the previous registration is given back while
-        // the row still holds the registration that failed. A row that another registration
-        // owns in the meantime is not overwritten - that registration is the one that is in
-        // the database, and its metadata is the one that describes it.
-        val currentRow = store.schedulerRow(payload.workId)
-        val current = currentRow?.let(::decodeRowPayload)
-        if (current != null && current != settlement.identity) {
-            log(
-                Logger.Level.WARN,
-                "The registration of '${payload.workId}' failed and its row belongs to another " +
-                    "registration; the previous registration was not written over it"
-            )
-            return
-        }
         val scheduler = adapter ?: return
         when (scheduler.restoreRegistration(previousPayload, previousRow.executionTimeMillis)) {
             DurableSchedulerAdapter.RestoreOutcome.Restored -> {
                 settlement.identity = previousPayload
-                settlement.claimVersion = currentRow?.claimVersion?.plus(1)
+                settlement.claimVersion = currentRow.claimVersion + 1
                 if (canRun) settlement.effect = DurableRegistrationEffect.COMMITTED
                 log(
                     Logger.Level.WARN,
-                    "The registration of '${payload.workId}' failed; the previous registration " +
+                    "The registration of '$workId' failed; the previous registration " +
                         "was given back"
                 )
             }
@@ -677,7 +642,6 @@ class DurableJvmBackend(
                 // previous registration back when it is done, and it runs no worker in the
                 // meantime. The information about it belongs to the failed registration and
                 // has to survive until that execution handled it.
-                settlement.claimVersion = currentRow?.claimVersion ?: settlement.claimVersion
                 settlement.previous = DurablePreviousRegistration(
                     payload = previousPayload,
                     executionTimeMillis = previousRow.executionTimeMillis,
@@ -685,7 +649,7 @@ class DurableJvmBackend(
                 )
                 log(
                     Logger.Level.WARN,
-                    "The registration of '${payload.workId}' failed; the previous registration is " +
+                    "The registration of '$workId' failed; the previous registration is " +
                         "restored by the execution that claimed the row"
                 )
             }
@@ -693,34 +657,98 @@ class DurableJvmBackend(
                 settlement.claimVersion = null
                 log(
                     Logger.Level.WARN,
-                    "The registration of '${payload.workId}' failed and the previous registration " +
+                    "The registration of '$workId' failed and the previous registration " +
                         "is gone: the work item was not registered again"
                 )
             }
         }
     }
 
-    /**
-     * Writes the metadata of a registration.
-     *
-     * The metadata describes the registration that was **really written**: the row is read, the
-     * metadata is written, and the row is read again. If the row changed in between, the
-     * metadata is written once more - two registrations of the same work id that race each other
-     * may not leave a metadata that describes the loser.
-     *
-     * The row is read outside of the transaction on purpose: a transaction that reads the
-     * scheduler table and writes the metadata may not be able to commit when the engine writes
-     * the scheduler table at the same time.
-     */
-    private fun writeMetadata(payload: DurableWorkPayload) {
-        repeat(METADATA_WRITE_ATTEMPTS) {
-            val snapshot = registeredPayload(payload)
+    /** Writes the metadata under the mutation lock, keeping the scheduler reads outside the transaction. */
+    private fun writeMetadata(
+        row: DurableSchedulerRow,
+        created: Boolean,
+        previousRow: DurableSchedulerRow?,
+        settlement: RegistrationSettlement,
+        before: DurableRegistrationMetadata
+    ) {
+        val workId = row.taskInstance
+        var written: DurableRegistrationMetadata? = null
+        val failure = try {
             store.transaction { connection ->
-                store.upsertMetadata(connection, snapshot, DurableWorkState.ENQUEUED)
+                store.upsertMetadata(connection, settlement.identity, DurableWorkState.ENQUEUED)
+                written = store.registrationMetadata(connection, workId)
             }
-            if (registeredPayload(payload) == snapshot) return
+            null
+        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+            cause
+        }
+        if (failure == null) {
+            check(store.schedulerRow(workId)?.matchesRegistration(row) == true) {
+                "The scheduler registration of '$workId' changed during its metadata write"
+            }
+            settlement.effect = DurableRegistrationEffect.COMMITTED
+            return
+        }
+
+        val committed = try {
+            reconcileMetadataFailure(row, created, previousRow, settlement, before, written, failure)
+        } catch (cancelled: CancellationException) {
+            if (failure !is CancellationException) {
+                cancelled.addSuppressed(failure)
+                throw cancelled
+            }
+            if (cancelled !== failure) failure.addSuppressed(cancelled)
+            false
+        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+            if (cause !== failure) failure.addSuppressed(cause)
+            log(Logger.Level.WARN, "Could not verify or compensate the metadata write of '$workId'", failure)
+            false
+        }
+        if (failure is CancellationException || !committed) throw failure
+    }
+
+    /**
+     * The pre-write and in-transaction snapshots include the tag index and chain state.
+     * Identical snapshots cannot distinguish a committed write from a rollback.
+     */
+    private fun reconcileMetadataFailure(
+        row: DurableSchedulerRow,
+        created: Boolean,
+        previousRow: DurableSchedulerRow?,
+        settlement: RegistrationSettlement,
+        before: DurableRegistrationMetadata,
+        written: DurableRegistrationMetadata?,
+        failure: Throwable
+    ): Boolean {
+        val workId = row.taskInstance
+        val current = store.schedulerRow(workId)
+        if (current == null || !current.matchesRegistration(row)) {
+            log(Logger.Level.WARN, "The scheduler row of '$workId' no longer belongs to the metadata write", failure)
+            return false
+        }
+        val persisted = store.registrationMetadata(workId)
+        return when {
+            persisted == written && persisted != before -> {
+                settlement.effect = DurableRegistrationEffect.COMMITTED
+                log(Logger.Level.WARN, "Read-back confirmed the metadata commit of '$workId'", failure)
+                true
+            }
+            persisted == before && persisted != written -> {
+                compensateFailedRegistration(current, created, previousRow, settlement)
+                false
+            }
+            else -> {
+                log(Logger.Level.WARN, "Read-back could not determine the metadata commit of '$workId'", failure)
+                false
+            }
         }
     }
+
+    private fun DurableSchedulerRow.matchesRegistration(expected: DurableSchedulerRow): Boolean =
+        claimVersion == expected.claimVersion &&
+            executionTimeMillis == expected.executionTimeMillis &&
+            taskData.contentEquals(expected.taskData)
 
     // ── Cancellation ───────────────────────────────────────────────────────────────
 
@@ -745,10 +773,12 @@ class DurableJvmBackend(
      *
      * A storage failure is a failure of the operation - it never escapes this method.
      */
-    override fun cancel(id: String): BackendResult<Unit> {
+    override fun cancel(id: String): BackendResult<Unit> = cancellationResult { cancelWorkItem(id) }
+
+    private inline fun cancellationResult(block: () -> BackendResult<Unit>): BackendResult<Unit> {
         notReady()?.let { return it }
         return try {
-            cancelWorkItem(id)
+            block()
         } catch (cancelled: CancellationException) {
             // A cancellation is not a storage failure: the caller is told that its call was
             // cancelled.
@@ -828,10 +858,16 @@ class DurableJvmBackend(
         } catch (cancelled: CancellationException) {
             // The state of the work item is settled all the same - and the cancellation is
             // passed on to the caller: it is not a storage failure.
-            settleStateOfUnregisteredWorkItem(id)
+            try {
+                settleStateOfUnregisteredWorkItem(id)
+            } catch (retryCancelled: CancellationException) {
+                if (retryCancelled !== cancelled) cancelled.addSuppressed(retryCancelled)
+            }
             throw cancelled
         } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
-            val state = runCatching { store.metaOf(id) }.getOrNull()?.state
+            val readBack = runCatching { store.metaOf(id) }
+            (readBack.exceptionOrNull() as? CancellationException)?.let { throw it }
+            val state = readBack.getOrNull()?.state
             if (state == DurableWorkState.CANCELLED) {
                 // The commit did happen: the work item is cancelled, although the storage
                 // reported an error. The cancellation is complete.
@@ -858,14 +894,15 @@ class DurableJvmBackend(
      * The original payload was stored in the deleted scheduler row and is unavailable to recovery.
      */
     private fun settleStateOfUnregisteredWorkItem(id: String) {
-        val settled = runCatching { writeCancelledState(id) }
-        if (settled.isFailure) {
+        val failure = runCatching { writeCancelledState(id) }.exceptionOrNull()
+        if (failure is CancellationException) throw failure
+        if (failure != null) {
             log(
                 Logger.Level.WARN,
                 "The cancellation of '$id' failed and its state could not be settled either; " +
                     "the work item is not registered, but its metadata still claims that it " +
                     "is queued",
-                settled.exceptionOrNull()
+                failure
             )
         }
     }
@@ -952,13 +989,12 @@ class DurableJvmBackend(
         )
     }
 
-    override fun cancelAll(): BackendResult<Unit> {
-        notReady()?.let { return it }
+    override fun cancelAll(): BackendResult<Unit> = cancellationResult {
         val ids = store.schedulerRows()
             .filter { it.taskName == DurableSchedulerAdapter.WORK_TASK }
             .map { it.taskInstance }
         val summary = cancelEach(ids)
-        return when {
+        when {
             summary.failure != null -> failureOf(summary, "work items")
             summary.running > 0 -> BackendResult.Rejected(
                 RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
@@ -973,11 +1009,10 @@ class DurableJvmBackend(
         }
     }
 
-    override fun cancelByTag(tag: String): BackendResult<Unit> {
-        notReady()?.let { return it }
+    override fun cancelByTag(tag: String): BackendResult<Unit> = cancellationResult {
         val ids = store.workIdsByTag(tag)
         val summary = cancelEach(ids)
-        return when {
+        when {
             summary.failure != null -> failureOf(summary, "work items with the tag '$tag'")
             summary.running > 0 -> BackendResult.Rejected(
                 RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
@@ -992,11 +1027,10 @@ class DurableJvmBackend(
         }
     }
 
-    override fun cancelByWorkerKey(workerKey: String): BackendResult<Unit> {
-        notReady()?.let { return it }
+    override fun cancelByWorkerKey(workerKey: String): BackendResult<Unit> = cancellationResult {
         val ids = store.workIdsByWorkerKey(workerKey)
         val summary = cancelEach(ids)
-        return when {
+        when {
             summary.failure != null -> failureOf(summary, "work items of '$workerKey'")
             summary.running > 0 -> BackendResult.Rejected(
                 RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
@@ -1237,7 +1271,7 @@ class DurableJvmBackend(
         registration: DurableRegistrationState?
     ): String = when {
         registration?.outcome == DurableRegistrationOutcome.INCONSISTENT ->
-            "The registration of '${payload.workId}' did not commit its metadata; " +
+            "The metadata commit of '${payload.workId}' could not be confirmed; " +
                 "the work was not run"
         registration == null ->
             "The outcome of the scheduler claim for '${payload.workId}' is unknown; the work was not run"
@@ -2470,11 +2504,6 @@ class DurableJvmBackend(
         /** How long the observation of a work item follows it at most. */
         private const val OBSERVATION_TIMEOUT_MILLIS: Long = 10_000L
 
-        /**
-         * How often the metadata of a registration is written again when the registration
-         * changed while the metadata was written.
-         */
-        private const val METADATA_WRITE_ATTEMPTS: Int = 3
         private const val TAG = "KmpWorkManagerDurable"
     }
 }

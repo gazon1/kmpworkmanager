@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger as JavaLogger
 import javax.sql.DataSource
+import kotlinx.coroutines.CancellationException
 
 /**
  * The test support of the durable backend.
@@ -139,6 +140,8 @@ internal class FailingDataSource(
     @Volatile
     var enabled: Boolean = true
 
+    var cancelOnStatementFailure: Boolean = false
+
     override fun getConnection(): Connection {
         val raw = delegate.getConnection()
         return java.lang.reflect.Proxy.newProxyInstance(
@@ -150,6 +153,9 @@ internal class FailingDataSource(
                     "createStatement", "prepareStatement" -> {
                         val index = counter.getAndIncrement()
                         if (index >= failAfter && shouldFail(method.name, args)) {
+                            if (cancelOnStatementFailure) {
+                                throw CancellationException("injected cancellation at statement $index")
+                            }
                             throw SQLException("injected failure at statement ${index}")
                         }
                     }
@@ -171,6 +177,15 @@ internal class FailingDataSource(
         "create" -> statement == "createStatement"
         "meta-read" -> statement == "prepareStatement" &&
             args?.getOrNull(0) == "select * from ${DurableSchema.META_TABLE} where work_id = ?"
+        "registration-meta-read" -> (args?.getOrNull(0) as? String)?.startsWith("select m.*, t.tag") == true
+        "scheduler-row-read" -> (args?.getOrNull(0) as? String)
+            ?.endsWith("where task_name = ? and task_instance = ?") == true
+        "scheduler-rows-read" -> (args?.getOrNull(0) as? String)
+            ?.startsWith("select ${SchedulerReadGate.SCHEDULER_ROWS_READ} from ") == true
+        "tag-index-read" -> args?.getOrNull(0) ==
+            "select work_id from ${DurableSchema.TAG_TABLE} where tag = ? order by work_id"
+        "worker-index-read" -> args?.getOrNull(0) ==
+            "select work_id from ${DurableSchema.META_TABLE} where worker_key = ? order by work_id"
         else -> false
     }
 
@@ -217,10 +232,10 @@ internal class MetaBlockingDataSource(
         ) { proxy, method, args ->
             if (enabled && method.name == "prepareStatement") {
                 val sql = args?.getOrNull(0) as? String ?: ""
-                if (sql.contains(DurableSchema.META_TABLE)) {
+                if (sql.startsWith("insert into ${DurableSchema.META_TABLE}")) {
                     marker.writeText("blocked")
                     // The process waits here until it is killed: the metadata is not written.
-                    while (true) Thread.sleep(50)
+                    CountDownLatch(1).await()
                 }
             }
             method.invoke(raw, *(args ?: emptyArray()))
@@ -374,6 +389,12 @@ internal class MetadataWriteGate(
     @Volatile
     var failTheWrite: Boolean = false
 
+    /** Throws after delegating the metadata commit to the real connection. */
+    var failAfterCommit: Boolean = false
+
+    /** Fails the tag insert after the metadata upsert and before commit. */
+    var failTagWrite: Boolean = false
+
     /** Holds the caller only after the first metadata commit has succeeded. */
     var holdAfterCommit: Boolean = false
 
@@ -403,6 +424,9 @@ internal class MetadataWriteGate(
                 when (method.name) {
                     "prepareStatement" -> {
                         val sql = args?.getOrNull(0) as? String ?: ""
+                        if (holdsMetadata && failTagWrite && sql.startsWith("insert into ${DurableSchema.TAG_TABLE}")) {
+                            throw SQLException("injected failure while replacing registration tags")
+                        }
                         // The write of the metadata is the insert of the metadata table: the
                         // reads of the metadata and the writes of the state are not held.
                         if (sql.contains(DurableSchema.META_TABLE) && sql.contains("insert into")) {
@@ -416,9 +440,10 @@ internal class MetadataWriteGate(
                         if (holdsMetadata && failTheWrite) {
                             throw SQLException("injected failure at the commit of the metadata")
                         }
-                        if (holdsMetadata && holdAfterCommit) {
+                        if (holdsMetadata && (holdAfterCommit || failAfterCommit)) {
                             val result = method.invoke(raw, *(args ?: emptyArray()))
-                            waitForRelease()
+                            if (holdAfterCommit) waitForRelease()
+                            if (failAfterCommit) throw SQLException("injected failure after the commit of the metadata")
                             return@newProxyInstance result
                         }
                     }

@@ -359,7 +359,9 @@ abstract class BackendConformanceTest {
             val fixture = newFixture(backgroundScope)
             try {
                 requireCapability(fixture, BackendCapability.ONE_TIME)
-                val first = fixture.runtime.operations.enqueue(request("duplicate"))
+                val first = fixture.runtime.operations.enqueue(
+                    request("duplicate", trigger = TaskTrigger.OneTime(options().futureDelayMs))
+                )
                 val second = fixture.runtime.operations.enqueue(request("duplicate"))
                 assertIs<BackendResult.Success<ScheduleReceipt>>(first)
                 assertIs<BackendResult.Success<ScheduleReceipt>>(second)

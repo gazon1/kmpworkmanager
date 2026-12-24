@@ -2,6 +2,7 @@
 package dev.brewkits.kmpworkmanager.jvm.durable
 
 import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.PlatformBackend
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
@@ -19,6 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
@@ -68,6 +70,195 @@ class DurableStorageFailureTest {
     /** A backend whose storage can fail on the write of the state of a work item. */
     private fun backendWithStateGate(config: DurableBackendConfig = testConfig()): DurableJvmBackend =
         DurableJvmBackend(stateGate, config).also { backends += it }
+
+    @Test
+    fun `a fresh registration whose metadata commit reports an error is accepted`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig()).also { backends += it }
+        backend.start(RecordingHost())
+        gate.failAfterCommit = true
+        gate.enabled = true
+        gate.release()
+
+        val result = backend.enqueue(oneTime("work-1", delayMillis = 60_000, tags = setOf("new")))
+
+        assertEquals(DurableWorkState.ENQUEUED, store.metaOf("work-1")?.state)
+        assertEquals(listOf("work-1"), store.workIdsByTag("new"))
+        assertNotNull(rowOf("work-1"), "the committed metadata lost its scheduler row")
+        assertIs<BackendResult.Success<ScheduleReceipt>>(result)
+        Unit
+    }
+
+    @Test
+    fun `a replacement whose metadata commit reports an error keeps the new scheduler payload`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val config = testConfig().copy(clock = Clock.fixed(Instant.now(), ZoneOffset.UTC))
+        val backend = DurableJvmBackend(gate, config).also { backends += it }
+        backend.start(RecordingHost())
+        backend.enqueue(
+            oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":1}", tags = setOf("old"))
+        ).value()
+        gate.failAfterCommit = true
+        gate.enabled = true
+        gate.release()
+
+        val result = backend.enqueue(
+            oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":2}", tags = setOf("new"))
+        )
+
+        assertEquals(listOf("work-1"), store.workIdsByTag("new"), "the real metadata commit did not execute")
+        assertTrue(store.workIdsByTag("old").isEmpty())
+        assertEquals("{\"v\":2}", payloadOf(assertNotNull(rowOf("work-1"))).inputJson)
+        assertIs<BackendResult.Success<ScheduleReceipt>>(result)
+        Unit
+    }
+
+    @Test
+    fun `a fresh registration rolls back an upsert when the tag write fails`() = runBlocking {
+        assertTagWriteRollback(replace = false)
+    }
+
+    @Test
+    fun `a replacement with a rolled back upsert restores the previous schedule and payload`() = runBlocking {
+        assertTagWriteRollback(replace = true)
+    }
+
+    private suspend fun assertTagWriteRollback(replace: Boolean) {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig()).also { backends += it }
+        backend.start(RecordingHost())
+        if (replace) {
+            backend.enqueue(
+                oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":1}", tags = setOf("old"))
+            ).value()
+        }
+        val before = rowOf("work-1")
+        val beforeMetadata = store.metaOf("work-1")
+        gate.failTagWrite = true
+        gate.enabled = true
+        gate.release()
+
+        val result = backend.enqueue(
+            oneTime("work-1", delayMillis = 120_000, inputJson = "{\"v\":2}", tags = setOf("new"))
+        )
+
+        val failure = assertIs<BackendResult.Failure>(result)
+        assertEquals("injected failure while replacing registration tags", failure.cause.message)
+        assertEquals(beforeMetadata, store.metaOf("work-1"))
+        assertTrue(store.workIdsByTag("new").isEmpty())
+        val restored = rowOf("work-1")
+        if (replace) {
+            assertNotNull(before)
+            assertNotNull(restored)
+            assertEquals(payloadOf(before), payloadOf(restored))
+            assertEquals(before.executionTimeMillis, restored.executionTimeMillis)
+            assertEquals(listOf("work-1"), store.workIdsByTag("old"))
+        } else {
+            assertNull(restored)
+        }
+    }
+
+    @Test
+    fun `a claimed replacement runs after read-back confirms the ambiguous commit`() = runBlocking {
+        val claim = SchedulerClaimGate(dataSource)
+        val gate = MetadataWriteGate(claim)
+        val backend = DurableJvmBackend(gate, testConfig(heartbeat = Duration.ofMinutes(1))).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":1}")).value()
+        gate.holdAfterCommit = true
+        gate.failAfterCommit = true
+        gate.enabled = true
+        val replacement = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", inputJson = "{\"v\":2}", tags = setOf("new")))
+        }
+
+        try {
+            assertTrue(gate.awaitReached(), "the real metadata commit did not execute")
+            assertTrue(claim.awaitClaim(), "the scheduler did not claim the replacement")
+            assertEquals(listOf("work-1"), store.workIdsByTag("new"))
+            claim.release()
+            awaitCondition(description = "the callback to wait for the commit outcome") {
+                backend.waitingExecutions() == 1
+            }
+            assertEquals(0, host.countOf("work-1"))
+        } finally {
+            claim.release()
+            gate.release()
+        }
+
+        assertIs<BackendResult.Success<ScheduleReceipt>>(replacement.await())
+        awaitCondition(description = "the confirmed replacement to finish") {
+            store.metaOf("work-1")?.state == DurableWorkState.SUCCEEDED && rowOf("work-1") == null
+        }
+        assertEquals("{\"v\":2}", host.requests.single().inputJson)
+    }
+
+    @Test
+    fun `a claimed replacement stays closed when the metadata read-back fails`() = runBlocking {
+        assertUnconfirmedReplacement("registration-meta-read")
+    }
+
+    @Test
+    fun `a claimed replacement stays closed when the scheduler read-back fails`() = runBlocking {
+        assertUnconfirmedReplacement("scheduler-row-read")
+    }
+
+    @Test
+    fun `a claimed replacement stays closed when both metadata snapshots are identical`() = runBlocking {
+        assertUnconfirmedReplacement(null)
+    }
+
+    private suspend fun assertUnconfirmedReplacement(failOn: String?) = coroutineScope {
+        val reader = FailingDataSource(dataSource).also { it.enabled = false }
+        val claim = SchedulerClaimGate(reader)
+        val gate = MetadataWriteGate(claim)
+        val config = testConfig(heartbeat = Duration.ofMinutes(1))
+            .copy(clock = Clock.fixed(Instant.now(), ZoneOffset.UTC))
+        val backend = DurableJvmBackend(gate, config).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        val oldTags = setOf("old")
+        val newTags = if (failOn == null) oldTags else setOf("new")
+        backend.enqueue(
+            oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":1}", tags = oldTags)
+        ).value()
+        gate.holdAfterCommit = true
+        gate.failAfterCommit = true
+        gate.enabled = true
+        val replacement = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", inputJson = "{\"v\":2}", tags = newTags))
+        }
+
+        try {
+            assertTrue(gate.awaitReached(), "the real metadata commit did not execute")
+            assertTrue(claim.awaitClaim(), "the scheduler did not claim the replacement")
+            assertEquals(listOf("work-1"), store.workIdsByTag(newTags.single()))
+            if (failOn != null) {
+                reader.failOn = failOn
+                reader.enabled = true
+            }
+            gate.release()
+            val failure = assertIs<BackendResult.Failure>(replacement.await())
+            assertEquals("injected failure after the commit of the metadata", failure.cause.message)
+            if (failOn != null) {
+                assertTrue(failure.cause.suppressed.isNotEmpty(), "the read-back did not fail")
+            }
+            assertEquals("{\"v\":2}", payloadOf(assertNotNull(rowOf("work-1"))).inputJson)
+        } finally {
+            reader.enabled = false
+            gate.release()
+            claim.release()
+        }
+
+        awaitCondition(description = "the unconfirmed claim to be quarantined") {
+            rowOf("work-1") == null && store.quarantined().any { it.workId == "work-1" }
+        }
+        val diagnostic = store.quarantined().single()
+        assertTrue(diagnostic.reason.contains("could not be confirmed"))
+        assertEquals("{\"v\":2}", DurablePayloadCodec.decode(diagnostic.payloadBytes.toString(Charsets.UTF_8)).inputJson)
+        assertEquals(0, host.countOf("work-1"))
+    }
 
     @Test
     fun `a storage failure during the enqueue is not reported as a success`() = runBlocking {
@@ -1706,6 +1897,75 @@ class DurableStorageFailureTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test
+    fun `cancelAll reports a failure while reading its initial scheduler rows`() = runBlocking {
+        assertBulkLookupFailure("scheduler-rows-read") { it.cancelAll() }
+    }
+
+    @Test
+    fun `cancelByTag reports a failure while reading its initial tag index`() = runBlocking {
+        assertBulkLookupFailure("tag-index-read") { it.cancelByTag("tag") }
+    }
+
+    @Test
+    fun `cancelByWorkerKey reports a failure while reading its initial worker index`() = runBlocking {
+        assertBulkLookupFailure("worker-index-read") { it.cancelByWorkerKey("worker") }
+    }
+
+    private suspend fun assertBulkLookupFailure(
+        failOn: String,
+        cancel: (PlatformBackend) -> BackendResult<Unit>
+    ) {
+        val backend = backend()
+        failing.enabled = false
+        backend.start(RecordingHost())
+        val ids = listOf("work-1", "work-2")
+        ids.forEach { backend.enqueue(oneTime(it, delayMillis = 60_000, tags = setOf("tag"))).value() }
+
+        failing.failOn = failOn
+        failing.enabled = true
+        val failure = assertIs<BackendResult.Failure>(cancel(backend))
+
+        assertIs<SQLException>(failure.cause)
+        assertEquals(ids, store.schedulerRows().map { it.taskInstance })
+        assertEquals(ids.map { DurableWorkState.ENQUEUED }, ids.map { store.metaOf(it)?.state })
+    }
+
+    @Test
+    fun `bulk cancellation propagates cancellation during lookup and during an individual cancellation`() = runBlocking {
+        val backend = backend()
+        failing.enabled = false
+        backend.start(RecordingHost())
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000, tags = setOf("tag"))).value()
+
+        failing.cancelOnStatementFailure = true
+        failing.failOn = "tag-index-read"
+        failing.enabled = true
+        assertFailsWith<CancellationException> { backend.cancelByTag("tag") }
+
+        failing.failOn = "scheduler-rows-read"
+        assertFailsWith<CancellationException> { backend.cancelByTag("tag") }
+        assertNotNull(rowOf("work-1"))
+        assertEquals(DurableWorkState.ENQUEUED, store.metaOf("work-1")?.state)
+    }
+
+    @Test
+    fun `bulk cancellation propagates cancellation during state read-back`() = runBlocking {
+        val reader = FailingDataSource(stateGate).also { it.enabled = false }
+        val backend = DurableJvmBackend(reader, testConfig()).also { backends += it }
+        backend.start(RecordingHost())
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+        stateGate.enabled = true
+        stateGate.failure = MetadataStateGate.Failure.AFTER_COMMIT
+        reader.failOn = "meta-read"
+        reader.cancelOnStatementFailure = true
+        reader.enabled = true
+
+        assertFailsWith<CancellationException> { backend.cancelAll() }
+        assertNull(rowOf("work-1"))
+        assertEquals(DurableWorkState.CANCELLED, store.metaOf("work-1")?.state)
     }
 
     /**

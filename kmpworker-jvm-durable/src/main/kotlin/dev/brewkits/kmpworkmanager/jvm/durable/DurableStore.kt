@@ -82,6 +82,14 @@ data class DurableSchedulerRow(
     val version: Long
 )
 
+/** The metadata and tag index of one registration, read from the same database snapshot. */
+internal data class DurableRegistrationMetadata(
+    val row: DurableMetaRow?,
+    val tags: Set<String>,
+    val chainOutput: String?,
+    val runningStage: Int?
+)
+
 /**
  * The JDBC access of the durable backend.
  *
@@ -90,8 +98,8 @@ data class DurableSchedulerRow(
  * the scheduler table except for the one documented compatibility case (the payload-only update
  * of a periodic registration, see [updateSchedulerPayloadIfUnchanged]).
  *
- * Every write that has to be atomic runs in [transaction]: the two writes of a registration - the
- * scheduler row and the metadata row - either both happen or neither does.
+ * The metadata row and tag index of a registration are written in one [transaction].
+ * The scheduler row is written separately by the scheduler adapter.
  */
 @Suppress("TooManyFunctions") // One operation per table of the library's own schema.
 class DurableStore(
@@ -460,6 +468,33 @@ class DurableStore(
         }
     }
 
+    internal fun registrationMetadata(workId: String): DurableRegistrationMetadata =
+        read { connection -> registrationMetadata(connection, workId) }
+
+    internal fun registrationMetadata(connection: Connection, workId: String): DurableRegistrationMetadata =
+        connection.prepareStatement(
+            """
+            select m.*, t.tag
+            from (select ? as work_id) requested
+            left join ${DurableSchema.META_TABLE} m on m.work_id = requested.work_id
+            left join ${DurableSchema.TAG_TABLE} t on t.work_id = requested.work_id
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, workId)
+            statement.executeQuery().use { rs ->
+                check(rs.next()) { "The metadata snapshot query returned no rows" }
+                val row = if (rs.getString("work_id") != null) readMetaRow(rs) else null
+                val chainOutput = rs.getString("chain_output")
+                val runningStage = rs.getInt("running_step_index").takeIf { !rs.wasNull() }
+                val tags = buildSet {
+                    do {
+                        rs.getString("tag")?.let { add(it) }
+                    } while (rs.next())
+                }
+                DurableRegistrationMetadata(row, tags, chainOutput, runningStage)
+            }
+        }
+
     /** Every metadata row, newest first. */
     fun allMeta(): List<DurableMetaRow> = read { connection ->
         connection.prepareStatement(
@@ -671,14 +706,15 @@ class DurableStore(
      * registration - its heartbeat would fail, and its execution would be reported as dead
      * although the process is alive.
      */
-    internal fun deleteSchedulerRowIfNotPicked(workId: String, taskName: String = schedulerTable): Boolean =
+    internal fun deleteSchedulerRowIfNotPicked(workId: String, expectedVersion: Long): Boolean =
         read { connection ->
             connection.prepareStatement(
-                "delete from ${taskName} where task_name = ? and task_instance = ? and picked = ?"
+                "delete from ${schedulerTable} where task_name = ? and task_instance = ? and picked = ? and version = ?"
             ).use { statement ->
                 statement.setString(1, DurableSchedulerAdapter.WORK_TASK)
                 statement.setString(2, workId)
                 statement.setBoolean(3, false)
+                statement.setLong(4, expectedVersion)
                 statement.executeUpdate() == 1
             }
         }
