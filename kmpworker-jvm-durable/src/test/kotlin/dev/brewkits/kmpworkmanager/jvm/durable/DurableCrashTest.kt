@@ -5,6 +5,9 @@ import java.io.File
 import java.sql.Timestamp
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -294,6 +297,127 @@ class DurableCrashTest {
             "the close of the backend deleted the persisted work"
         )
         assertEquals(1, store.schedulerRows().count { it.taskInstance == "work-1" })
+    }
+
+    @Test
+    fun `a confirmed chain stage is not run again after two process deaths`() = runBlocking {
+        // The first death: the first stage completed and its checkpoint was committed, and the
+        // process died when the second stage started.
+        val firstMarkers = markers("chain-restart-1")
+        val first = launch("chain-restart", firstMarkers)
+        awaitMarker(firstMarkers, "died")
+        assertTrue(first.waitFor(30, TimeUnit.SECONDS), "the child did not die")
+
+        // The second death: the chain continued at the second stage, and the process died when
+        // the third stage started - the checkpoint of the second stage was committed.
+        val secondMarkers = markers("chain-restart-2")
+        val second = launch("chain-restart", secondMarkers)
+        awaitMarker(secondMarkers, "died")
+        assertTrue(second.waitFor(30, TimeUnit.SECONDS), "the child did not die")
+
+        // The recovery: the chain continues at the third stage. The second stage is confirmed by
+        // the checkpoint of the second process, so it must not run again.
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        awaitCondition(description = "the chain to continue at its last stage") {
+            host.requests.any { it.workerKey == "step-3" }
+        }
+        assertEquals(
+            0,
+            host.requests.count { it.workerKey == "step-2" },
+            "the chain ran an already confirmed stage again"
+        )
+        assertEquals(
+            1,
+            host.requests.count { it.workerKey == "step-3" },
+            "the last stage of the chain did not run exactly once"
+        )
+    }
+
+    @Test
+    fun `the output of a completed stage survives the process death`() = runBlocking {
+        val markerDirectory = markers("chain-output")
+        val child = launch("chain-output", markerDirectory)
+        awaitMarker(markerDirectory, "died")
+        assertTrue(child.waitFor(30, TimeUnit.SECONDS), "the child did not die")
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        // The second stage merges the output of the first one: after the process death it gets
+        // the same input it would have gotten without the interruption.
+        awaitCondition(description = "the chain to continue") {
+            host.requests.any { it.workerKey == "step-2" }
+        }
+        val input = host.requests.first { it.workerKey == "step-2" }.inputJson
+        val merged = Json.parseToJsonElement(input ?: "{}").jsonObject
+        assertEquals(
+            "abc123",
+            merged["token"]?.jsonPrimitive?.content,
+            "the output of the first stage was lost by the process death"
+        )
+        assertEquals(
+            "x",
+            merged["base"]?.jsonPrimitive?.content,
+            "the input of the stage was lost by the process death"
+        )
+    }
+
+    @Test
+    fun `a non idempotent chain stage is not replayed after the process death`() = runBlocking {
+        val markerDirectory = markers("chain-nonidempotent")
+        val child = launch("chain-interrupted", markerDirectory, idempotent = false)
+        awaitMarker(markerDirectory, "died")
+        assertTrue(child.waitFor(30, TimeUnit.SECONDS), "the child did not die")
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        // The stage that was interrupted may not be repeated: its outcome is unknown, so the
+        // chain is not replayed and the work item stays visible as interrupted work.
+        awaitCondition(description = "the lease to expire") {
+            store.metaOf("work-1")?.state == DurableWorkState.INTERRUPTED
+        }
+        assertEquals(
+            0,
+            host.requests.count { it.workerKey == "step-2" },
+            "the interrupted stage of the chain was replayed"
+        )
+        assertEquals(
+            1,
+            backend.unresolvedWork().size,
+            "the interrupted chain was not reported as unresolved work"
+        )
+    }
+
+    @Test
+    fun `an idempotent chain stage is replayed after the process death`() = runBlocking {
+        val markerDirectory = markers("chain-idempotent")
+        val child = launch("chain-interrupted", markerDirectory, idempotent = true)
+        awaitMarker(markerDirectory, "died")
+        assertTrue(child.waitFor(30, TimeUnit.SECONDS), "the child did not die")
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        // At-least-once: the interrupted stage may be repeated, and the confirmed stage before
+        // it does not run again - the checkpoint of the chain survives the death.
+        awaitCondition(description = "the chain to continue") {
+            host.requests.any { it.workerKey == "step-2" }
+        }
+        assertEquals(
+            0,
+            host.requests.count { it.workerKey == "step-1" },
+            "the chain ran an already confirmed stage again"
+        )
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("work-1")?.state == DurableWorkState.SUCCEEDED
+        }
     }
 
     /** Moves the due time of a registration into the past. */

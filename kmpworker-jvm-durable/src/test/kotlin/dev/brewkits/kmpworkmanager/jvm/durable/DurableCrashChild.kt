@@ -15,6 +15,8 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.io.File
 import java.time.Duration
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
 /**
  * The child process of the crash tests (issue #45).
@@ -29,6 +31,13 @@ import kotlinx.coroutines.runBlocking
  *   that the outcome of the side effect is ambiguous;
  * - `chain` - the first step of a chain completes, the second one dies: the checkpoint of the
  *   first step was committed;
+ * - `chain-restart` - a chain of three stages: the first stage completes, and the process dies
+ *   when the second stage starts - the checkpoint of the first stage was committed;
+ * - `chain-output` - the same, and the first stage returns an output: the stage that follows it
+ *   merges that output, and the process dies before it runs;
+ * - `chain-interrupted` - the second stage starts and the process dies **inside** it: the
+ *   outcome of that stage is unknown. Whether that stage may be repeated is the `idempotent`
+ *   argument of the child;
  * - `replay` - the process dies in the middle of the replay of the missed occurrences: the
  *   occurrences that are owed are persisted, and the replay continues after the restart;
  * - `transition` - the process dies between the two writes of a transition: the scheduler row
@@ -93,6 +102,23 @@ object DurableCrashChild {
                         policy = ExistingPolicy.REPLACE
                     )
                 )
+            }
+
+            "chain-restart", "chain-output", "chain-interrupted" -> {
+                // The chain is registered only when it is not registered yet: a child that
+                // continues a chain after a process death must not replace the registration -
+                // a replacement would reset the checkpoint of the chain.
+                if (!isRegistered(database, workId)) {
+                    runBlocking {
+                        backend.enqueueChain(
+                            BackendChainRequest(
+                                id = workId,
+                                steps = chainStepsOf(mode, idempotent),
+                                policy = ExistingPolicy.REPLACE
+                            )
+                        )
+                    }
+                }
             }
 
             "replay" -> runBlocking {
@@ -207,11 +233,60 @@ private fun moveIntoThePast(database: File, workId: String, millis: Long) {
     }
 }
 
+/**
+ * Whether the work item is already registered in the database.
+ *
+ * The child that continues a chain after a process death finds the registration of the dead
+ * process: it must not register the chain again.
+ */
+private fun isRegistered(database: File, workId: String): Boolean {
+    val connection = java.sql.DriverManager.getConnection("jdbc:sqlite:${database.absolutePath}")
+    return try {
+        connection.prepareStatement(
+            "select count(*) from scheduled_tasks where task_instance = ?"
+        ).use { statement ->
+            statement.setString(1, workId)
+            statement.executeQuery().use { rs ->
+                val registered = rs.next() && rs.getInt(1) > 0
+                registered
+            }
+        }
+    } finally {
+        connection.close()
+    }
+}
+
+/** The steps of the chain modes of the child. */
+private fun chainStepsOf(mode: String, idempotent: Boolean): List<List<TaskRequest>> = when (mode) {
+    "chain-restart" -> listOf(
+        listOf(TaskRequest(workerClassName = "step-1")),
+        listOf(TaskRequest(workerClassName = "step-2")),
+        listOf(TaskRequest(workerClassName = "step-3"))
+    )
+    "chain-output" -> listOf(
+        listOf(TaskRequest(workerClassName = "step-1")),
+        listOf(
+            TaskRequest(
+                workerClassName = "step-2",
+                inputJson = """{"base":"x"}""",
+                mergeOutputFromPreviousStep = true
+            )
+        )
+    )
+    else -> listOf(
+        listOf(TaskRequest(workerClassName = "step-1")),
+        listOf(TaskRequest(workerClassName = "step-2", isIdempotent = idempotent))
+    )
+}
+
 /** The execution bridge of the child process. */
 private class CrashHost(
     private val markers: File,
     private val mode: String
 ) : BackendExecutionHost {
+
+    /** How many workers of the chain the child ran. */
+    private val invocations = java.util.concurrent.atomic.AtomicInteger()
 
     override suspend fun execute(request: BackendExecutionRequest): WorkerResult {
         File(markers, "claimed-" + request.workerKey).writeText("claimed")
@@ -246,6 +321,28 @@ private class CrashHost(
                 // that are still owed are persisted, and the replay continues after the
                 // restart.
                 File(markers, "run-1").writeText("run")
+                Runtime.getRuntime().halt(DurableCrashChild.CRASH_EXIT_CODE)
+            }
+
+            "chain-restart", "chain-output", "chain-interrupted" -> {
+                val number = invocations.incrementAndGet()
+                File(markers, "ran-" + request.workerKey + "-" + number).writeText("ran")
+                if (number == 1) {
+                    // The first stage completes: the executor commits its checkpoint before the
+                    // second stage starts.
+                    if (mode == "chain-output") {
+                        return WorkerResult.Success(
+                            "done",
+                            buildJsonObject { put("token", JsonPrimitive("abc123")) }
+                        )
+                    }
+                    return WorkerResult.Success("done")
+                }
+                // The second stage: the process dies while it runs, with the checkpoint of the
+                // first stage committed. The outcome of the second stage is unknown - and it is
+                // the stage that decides whether the chain may be replayed.
+                File(markers, "effect-" + request.workerKey).writeText("effect")
+                File(markers, "died").writeText("died")
                 Runtime.getRuntime().halt(DurableCrashChild.CRASH_EXIT_CODE)
             }
         }

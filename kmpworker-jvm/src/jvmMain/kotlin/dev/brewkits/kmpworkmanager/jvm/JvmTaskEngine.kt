@@ -33,6 +33,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
+import kotlinx.serialization.json.JsonObject
 
 /** Runs one worker attempt. The backend supplies the implementation; the engine owns the loop. */
 @InternalKmpWorkManagerApi
@@ -157,7 +158,25 @@ data class JvmChainPlan(
     val steps: List<List<JvmChainStep>>,
     override val tags: Set<String>,
     override val deadlineEpochMillis: Long?,
-    override val policy: ExistingPolicy
+    override val policy: ExistingPolicy,
+    /**
+     * The index of the first stage of [steps] in the **original** chain.
+     *
+     * A chain that is recovered after a process death does not start at its first stage: it
+     * starts at the stage its checkpoint names. The index of that stage in the original chain
+     * is what the checkpoint counts, so the plan has to carry it: an index that is relative to
+     * [steps] would restart the chain at the wrong stage after the second restart.
+     */
+    val firstStepIndex: Int = 0,
+    /**
+     * The output of the stage before [steps] - the output a checkpoint restored.
+     *
+     * The stage that follows a stage with `mergeOutputFromPreviousStep` needs the output of
+     * its predecessor. After a process death that output is not in memory any more, so it is
+     * restored from the checkpoint and handed to the plan: the stage then sees the same input
+     * it would have seen without the interruption.
+     */
+    val previousOutput: JsonObject? = null
 ) : JvmTaskPlan {
     // A chain is a one-shot: it runs its steps in order and then finishes.
     override val schedule: JvmSchedule get() = JvmSchedule.OneShot(0)

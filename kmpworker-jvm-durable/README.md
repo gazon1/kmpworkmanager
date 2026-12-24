@@ -57,6 +57,9 @@ startup and refuses to start otherwise.
 - The execution is **at-least-once, never exactly-once**. `isIdempotent = true` is the
   caller's assertion that the work may be repeated; interrupted non-idempotent work is
   reported as interrupted instead of being replayed.
+- A **chain** keeps its checkpoint across process deaths: the checkpoint counts the stages of
+  the original chain, the output of the last completed stage is restored with it, and the
+  idempotency of the **stage** that was interrupted decides whether the chain is replayed.
 - The supported deployment model is **one backend owner per database**. There is no
   multi-instance capability.
 - The **worst-case recovery delay** is the lease:
@@ -74,8 +77,8 @@ startup and refuses to start otherwise.
 
 The backend persists the work id, the worker key, the **input JSON**, the trigger, the
 constraints, the tags, the deadline, the idempotency assertion, the retry state, the state,
-the chain checkpoint and the error message of the last attempt. The input is the caller's
-data and may hold anything.
+the chain checkpoint, the output of the last completed stage of a chain and the error message
+of the last attempt. The input is the caller's data and may hold anything.
 
 - The raw input is **never logged**, and the metadata export does not contain it.
 - **Encryption at rest is the consumer's responsibility** - the SQLite JDBC driver does not

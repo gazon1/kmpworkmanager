@@ -198,8 +198,9 @@ class DurableStore(
             """
             insert into ${DurableSchema.META_TABLE} (
                 work_id, worker_key, payload_version, state, attempt, is_idempotent,
-                created_at, updated_at, completed_step_index, terminal
-            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, completed_step_index, terminal, chain_output,
+                running_step_index
+            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null)
             on conflict(work_id) do update set
                 worker_key = excluded.worker_key,
                 payload_version = excluded.payload_version,
@@ -208,7 +209,9 @@ class DurableStore(
                 is_idempotent = excluded.is_idempotent,
                 updated_at = excluded.updated_at,
                 completed_step_index = excluded.completed_step_index,
-                terminal = excluded.terminal
+                terminal = excluded.terminal,
+                chain_output = null,
+                running_step_index = null
             """.trimIndent()
         ).use { statement ->
             statement.setString(1, payload.workId)
@@ -224,6 +227,90 @@ class DurableStore(
             statement.executeUpdate()
         }
         replaceTags(connection, payload.workId, payload.tags)
+    }
+
+    /**
+     * Marks the stage of a chain that is about to run.
+     *
+     * The running stage is the **boundary of the unknown**: if the process dies while the stage
+     * runs, the outcome of that stage is unknown, and the recovery has to know which stage it
+     * was. The marker is written before the first worker of the stage starts and removed when
+     * the stage completes, so that a death *between* two stages is not mistaken for a death
+     * inside a stage.
+     */
+    internal fun markStageStarted(connection: Connection, workId: String, stageIndex: Int, now: Long) {
+        connection.prepareStatement(
+            "update ${DurableSchema.META_TABLE} set state = ?, running_step_index = ?, " +
+                "updated_at = ? where work_id = ?"
+        ).use { statement ->
+            statement.setString(1, DurableWorkState.RUNNING.name)
+            statement.setInt(2, stageIndex)
+            statement.setLong(3, now)
+            statement.setString(4, workId)
+            statement.executeUpdate()
+        }
+    }
+
+    /**
+     * Writes the checkpoint of a chain: the stages that are done and the output of the last one.
+     *
+     * The two belong together: a checkpoint without the output of its stage would feed the next
+     * stage with the wrong input after a restart, and an output without its checkpoint would
+     * describe a stage that never completed. One statement, one transaction: the row is either
+     * the old one or the new one, never a mixture of the two.
+     *
+     * The checkpoint never moves backwards: a chain that is recovered after a process death
+     * continues at the stage its checkpoint names, and a stale write cannot undo that. A stale
+     * write does not touch the output either - the output belongs to the stage the checkpoint
+     * names, so the two can never describe different stages.
+     */
+    internal fun updateChainCheckpoint(
+        connection: Connection,
+        workId: String,
+        completedStepIndex: Int,
+        chainOutput: String?,
+        now: Long
+    ) {
+        connection.prepareStatement(
+            "update ${DurableSchema.META_TABLE} set state = ?, updated_at = ?, " +
+                "completed_step_index = max(completed_step_index, ?), " +
+                "chain_output = case when completed_step_index >= ? then chain_output else ? end, " +
+                "running_step_index = case when completed_step_index >= ? then running_step_index " +
+                "else null end where work_id = ?"
+        ).use { statement ->
+            statement.setString(1, DurableWorkState.RUNNING.name)
+            statement.setLong(2, now)
+            statement.setInt(3, completedStepIndex)
+            statement.setInt(4, completedStepIndex)
+            statement.setString(5, chainOutput)
+            statement.setInt(6, completedStepIndex)
+            statement.setString(7, workId)
+            statement.executeUpdate()
+        }
+    }
+
+    /** The output of the last completed stage of a chain, or null when there is none. */
+    internal fun chainOutputOf(workId: String): String? = read { connection ->
+        connection.prepareStatement(
+            "select chain_output from ${DurableSchema.META_TABLE} where work_id = ?"
+        ).use { statement ->
+            statement.setString(1, workId)
+            statement.executeQuery().use { rs ->
+                if (rs.next()) rs.getString("chain_output") else null
+            }
+        }
+    }
+
+    /** The stage of a chain that was running when the process died, or null when there was none. */
+    internal fun runningStageOf(workId: String): Int? = read { connection ->
+        connection.prepareStatement(
+            "select running_step_index from ${DurableSchema.META_TABLE} where work_id = ?"
+        ).use { statement ->
+            statement.setString(1, workId)
+            statement.executeQuery().use { rs ->
+                if (rs.next()) rs.getInt("running_step_index").takeIf { !rs.wasNull() } else null
+            }
+        }
     }
 
     /**

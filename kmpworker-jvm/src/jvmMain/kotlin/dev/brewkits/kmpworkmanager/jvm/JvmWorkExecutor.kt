@@ -55,22 +55,28 @@ class JvmWorkExecutor(
         plan: JvmTaskPlan,
         attempt: Int,
         /**
-         * Called after every chain stage that completed successfully.
+         * Called when a chain stage starts and after every chain stage that completed
+         * successfully.
          *
-         * The callback receives the number of stages that are done - 1 after the first stage, 2
-         * after the second one and so on. The durable backend uses it to persist the chain
-         * checkpoint, so that a chain that is recovered after a process death continues instead of
-         * running from its first step again.
+         * The callback receives the **absolute** position in the original chain, not the
+         * position in the list of the remaining stages: a chain that is recovered after a
+         * process death continues at the stage its checkpoint names, and the checkpoint of the
+         * next stage has to count the stages that are really done. The durable backend uses the
+         * callback to persist the chain checkpoint and the output of the stage that completed,
+         * so that a chain that is recovered after a process death continues instead of running
+         * from its first step again - and with the same input as without the interruption.
          */
-        onStepCompleted: (Int) -> Unit = {}
+        onProgress: (JvmChainProgress) -> Unit = {}
     ): JvmExecutionOutcome = try {
         when (plan) {
             is JvmSinglePlan -> {
                 val result = runner.run(plan.id, plan.workerKey, plan.inputJson, attempt)
-                if (result is WorkerResult.Success) onStepCompleted(1)
+                if (result is WorkerResult.Success) {
+                    onProgress(JvmChainProgress.StageCompleted(completedStages = 1, output = null))
+                }
                 JvmExecutionOutcome(result)
             }
-            is JvmChainPlan -> runChain(plan, onStepCompleted)
+            is JvmChainPlan -> runChain(plan, onProgress)
         }
     } catch (cause: CancellationException) {
         throw cause
@@ -86,20 +92,37 @@ class JvmWorkExecutor(
      * retry does not make the workers that already succeeded run again. A step whose worker
      * was past its deadline is skipped, and the steps that depend on it do not run.
      */
-    private suspend fun runChain(plan: JvmChainPlan, onStepCompleted: (Int) -> Unit): JvmExecutionOutcome {
-        var previousOutput: JsonObject? = null
+    private suspend fun runChain(
+        plan: JvmChainPlan,
+        onProgress: (JvmChainProgress) -> Unit
+    ): JvmExecutionOutcome {
+        // The output of the stage before the first stage of the plan: it is null for a chain
+        // that starts at its beginning and the restored output for a chain that continues
+        // after a checkpoint.
+        var previousOutput: JsonObject? = plan.previousOutput
         var retries = 0
         plan.steps.forEachIndexed { index, stage ->
+            // The position of this stage in the **original** chain. Everything the executor
+            // reports is absolute: a chain that is recovered after a process death continues
+            // with a shortened list of stages, but its checkpoint counts the stages of the
+            // whole chain.
+            val stageIndex = plan.firstStepIndex + index
             // Which workers of this stage may still start? A worker whose deadline has passed
             // must not run at all - but the others of the same stage still may.
             val runnable = stage.filterNot { isExpired(it.deadlineMs) }
             val skipped = stage.size - runnable.size
+            if (runnable.isNotEmpty()) {
+                // The stage starts: the caller is told before the first worker of the stage
+                // runs, so that it can persist the boundary of the execution whose outcome
+                // would be unknown if the process died inside the stage.
+                onProgress(JvmChainProgress.StageStarted(stageIndex))
+            }
             val outcomes = runStage(plan, runnable, previousOutput)
             retries += outcomes.sumOf { it.retries }
             if (outcomes.any { it.deadlineExceeded }) {
                 // A worker of this stage got past its deadline while it was retrying: it is
                 // skipped, not failed, and the stages that depend on it do not run either.
-                return deadlineOutcome(index, retries)
+                return deadlineOutcome(stageIndex, retries)
             }
             val failure = outcomes.firstOrNull { it.result is WorkerResult.Failure }
             if (failure != null) {
@@ -109,25 +132,27 @@ class JvmWorkExecutor(
                 // to say so.
                 return JvmExecutionOutcome(
                     WorkerResult.Failure(failed.message),
-                    failedStep = index,
-                    completedSteps = index,
+                    failedStep = stageIndex,
+                    completedSteps = stageIndex,
                     retries = retries
                 )
             }
             if (skipped > 0) {
                 // A worker of this stage was past its deadline: the stage did not complete,
                 // and the steps that depend on it must not run either.
-                return deadlineOutcome(index, retries)
+                return deadlineOutcome(stageIndex, retries)
             }
             previousOutput = outcomes
                 .mapNotNull { (it.result as? WorkerResult.Success)?.data }
                 .firstOrNull()
-            // The stage is done: the checkpoint is persisted before the next stage starts.
-            onStepCompleted(index + 1)
+            // The stage is done: the checkpoint and the output of the stage are persisted
+            // before the next stage starts - they are one logical operation, so that a
+            // recovery never sees a checkpoint without the output that belongs to it.
+            onProgress(JvmChainProgress.StageCompleted(stageIndex + 1, previousOutput))
         }
         return JvmExecutionOutcome(
             WorkerResult.Success("Chain ${plan.id} completed"),
-            completedSteps = plan.steps.size,
+            completedSteps = plan.firstStepIndex + plan.steps.size,
             retries = retries
         )
     }
@@ -324,6 +349,43 @@ data class JvmExecutionOutcome(
     /** How many retries the run actually performed. */
     val retries: Int? = null
 )
+
+/**
+ * What the executor reports about the chain it is running.
+ *
+ * The executor owns the chain orchestration, and a backend that survives a process death has to
+ * know two things about it: **which** stage is running - that is the boundary of the execution
+ * whose outcome would be unknown if the process died - and **what** the last completed stage
+ * produced - that is the input the next stage needs.
+ *
+ * The positions are absolute: they count the stages of the **original** chain, not the stages of
+ * the shortened list a recovered chain runs. A checkpoint that counted the shortened list would
+ * name an earlier stage after the second restart, and the chain would run a stage that is
+ * already confirmed.
+ */
+@InternalKmpWorkManagerApi
+sealed interface JvmChainProgress {
+    /**
+     * The stage that is about to run.
+     *
+     * @param stageIndex the 0-based index of the stage in the original chain.
+     */
+    @InternalKmpWorkManagerApi
+    data class StageStarted(val stageIndex: Int) : JvmChainProgress
+
+    /**
+     * The stage that completed successfully.
+     *
+     * @param completedStages the number of stages of the original chain that are done - the
+     * position of the next stage.
+     * @param output the output of the stage, for the stage that merges the previous output.
+     */
+    @InternalKmpWorkManagerApi
+    data class StageCompleted(
+        val completedStages: Int,
+        val output: JsonObject? = null
+    ) : JvmChainProgress
+}
 
 /** The outcome of one chain worker: its result and the retries it needed. */
 private data class JvmWorkerOutcome(

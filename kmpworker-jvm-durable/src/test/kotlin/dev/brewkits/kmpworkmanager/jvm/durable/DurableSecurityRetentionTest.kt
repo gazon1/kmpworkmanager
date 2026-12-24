@@ -1,10 +1,14 @@
 
 package dev.brewkits.kmpworkmanager.jvm.durable
 
+import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.io.File
 import java.sql.Timestamp
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -67,6 +71,50 @@ class DurableSecurityRetentionTest {
         assertFalse(
             backend.exportMetadata().contains(secret),
             "the raw input appeared in the exported metadata"
+        )
+    }
+
+    @Test
+    fun `the output of a chain stage never appears in the log or in the export`() = runBlocking {
+        val secret = "super-secret-chain-output-9931"
+        val host = RecordingHost { request ->
+            if (request.workerKey == "step-1") {
+                WorkerResult.Success("done", buildJsonObject { put("token", JsonPrimitive(secret)) })
+            } else {
+                WorkerResult.Success("done")
+            }
+        }
+        val backend = backend()
+        backend.start(host)
+        backend.enqueueChain(
+            BackendChainRequest(
+                id = "chain-1",
+                steps = listOf(
+                    listOf(TaskRequest(workerClassName = "step-1")),
+                    listOf(
+                        TaskRequest(
+                            workerClassName = "step-2",
+                            inputJson = """{"base":"x"}""",
+                            mergeOutputFromPreviousStep = true
+                        )
+                    )
+                )
+            )
+        ).value()
+
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("chain-1")?.state == DurableWorkState.SUCCEEDED
+        }
+
+        // The output of a stage is persisted - it is the input of the next stage after a
+        // restart - but it is the worker's own data: it is neither logged nor exported.
+        assertTrue(
+            host.logs.none { it.contains(secret) },
+            "the output of the chain stage appeared in the log: ${host.logs}"
+        )
+        assertFalse(
+            backend.exportMetadata().contains(secret),
+            "the output of the chain stage appeared in the exported metadata"
         )
     }
 

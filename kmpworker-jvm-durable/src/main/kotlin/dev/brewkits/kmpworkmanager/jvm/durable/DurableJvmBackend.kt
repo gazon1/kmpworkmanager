@@ -31,6 +31,7 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.background.domain.kind
 import dev.brewkits.kmpworkmanager.jvm.JvmChainPlan
+import dev.brewkits.kmpworkmanager.jvm.JvmChainProgress
 import dev.brewkits.kmpworkmanager.jvm.JvmChainStep
 import dev.brewkits.kmpworkmanager.jvm.JvmSchedule
 import dev.brewkits.kmpworkmanager.jvm.JvmSinglePlan
@@ -46,6 +47,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /**
  * The capability table of the durable JVM backend.
@@ -857,18 +860,38 @@ class DurableJvmBackend(
             )
         }
 
-        val plan = planFor(payload, meta?.completedStepIndex ?: 0)
-        val outcome = workerExecutor.execute(plan, attempt) { completedSteps ->
-            // The chain checkpoint: the steps that completed are persisted, so that a chain
-            // that is recovered after a process death continues instead of starting over.
-            store.transaction { connection ->
-                store.updateMeta(
-                    connection = connection,
-                    workId = payload.workId,
-                    state = DurableWorkState.RUNNING,
-                    now = config.clock.millis(),
-                    completedStepIndex = completedSteps
-                )
+        val plan = planFor(payload, meta)
+        val outcome = workerExecutor.execute(plan, attempt) { progress ->
+            when (progress) {
+                is JvmChainProgress.StageStarted -> {
+                    // The stage that is about to run is persisted before its first worker
+                    // starts: it is the boundary of the execution whose outcome would be
+                    // unknown if the process died inside the stage.
+                    store.transaction { connection ->
+                        store.markStageStarted(
+                            connection = connection,
+                            workId = payload.workId,
+                            stageIndex = progress.stageIndex,
+                            now = config.clock.millis()
+                        )
+                    }
+                }
+
+                is JvmChainProgress.StageCompleted -> {
+                    // The chain checkpoint: the stages that completed and the output of the
+                    // last one are persisted together, so that a chain that is recovered
+                    // after a process death continues instead of starting over - and the next
+                    // stage gets the same input it would have gotten without the death.
+                    store.transaction { connection ->
+                        store.updateChainCheckpoint(
+                            connection = connection,
+                            workId = payload.workId,
+                            completedStepIndex = progress.completedStages,
+                            chainOutput = progress.output?.toString(),
+                            now = config.clock.millis()
+                        )
+                    }
+                }
             }
         }
         val finishedAt = config.clock.millis()
@@ -1137,6 +1160,11 @@ class DurableJvmBackend(
      *
      * The attempt counter and the retry ceiling belong to the library, so an interrupted run
      * counts as an attempt - exactly like an ordinary failure.
+     *
+     * For a **chain** the decision is not made by the flag of the whole work item: it is made by
+     * the stage that was running when the process died. The flag of the work item is the flag of
+     * a single task, and a chain does not have one - the stages carry it, and the stage that was
+     * interrupted is the one whose workers may have had a side effect.
      */
     private fun onDeadExecution(payload: DurableWorkPayload): DurableSchedulerAdapter.DeadDecision {
         val now = config.clock.millis()
@@ -1155,7 +1183,8 @@ class DurableJvmBackend(
         val constraints = constraintsOf(payload.retryPolicy)
         val executor = this.executor
         val canRetry = executor != null && executor.canRetry(constraints, attempt, null)
-        return if (payload.isIdempotent && canRetry) {
+        val replayable = mayRunAgain(payload)
+        return if (replayable && canRetry) {
             store.transaction { connection ->
                 if (meta == null) {
                     store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
@@ -1172,7 +1201,7 @@ class DurableJvmBackend(
                 )
             }
             DurableSchedulerAdapter.DeadDecision.Revive(now)
-        } else if (payload.isIdempotent) {
+        } else if (replayable) {
             // The retry ceiling is reached: the work item is terminally failed.
             store.transaction { connection ->
                 if (meta == null) {
@@ -1190,6 +1219,8 @@ class DurableJvmBackend(
             DurableSchedulerAdapter.DeadDecision.Cancel
         } else {
             // The outcome of the interrupted execution is unknown: the work is not replayed.
+            // The item stays visible with its diagnostic - the evidence of the interrupted
+            // execution is not deleted, and the application decides what to do with it.
             store.transaction { connection ->
                 if (meta == null) {
                     store.upsertMetadata(connection, payload, DurableWorkState.INTERRUPTED)
@@ -1198,8 +1229,7 @@ class DurableJvmBackend(
                     connection = connection,
                     workId = payload.workId,
                     state = DurableWorkState.INTERRUPTED,
-                    unresolvedReason = "The execution was interrupted; the outcome is unknown " +
-                        "and the work was not replayed",
+                    unresolvedReason = interruptionReason(payload),
                     finishedAt = now,
                     now = now
                 )
@@ -1207,6 +1237,50 @@ class DurableJvmBackend(
             DurableSchedulerAdapter.DeadDecision.Cancel
         }
     }
+
+    /**
+     * Whether the interrupted execution may be run again.
+     *
+     * The answer depends on **what was running** when the process died:
+     *
+     * - a **single** work item: the assertion of the caller decides, exactly as before;
+     * - a **chain** whose stage was running: the stage may only be repeated when *every* worker
+     *   of it may be repeated - one worker that is not idempotent is enough to make the outcome
+     *   of the whole stage unknown, and the workers of a stage run in parallel;
+     * - a **chain** that died *between* two stages: no worker of the chain was running, so no
+     *   outcome is unknown and the chain continues at its checkpoint.
+     *
+     * The stages that are already checkpointed do not influence the decision: their outcome is
+     * known, and the chain does not run them again anyway.
+     */
+    private fun mayRunAgain(payload: DurableWorkPayload): Boolean {
+        val stages = payload.chainSteps
+        if (stages.isEmpty()) {
+            // Not a chain: the assertion of the caller is the whole contract.
+            return payload.isIdempotent
+        }
+        val running = store.runningStageOf(payload.workId)
+        if (running == null) {
+            // The process died between two stages: nothing of the chain was running.
+            return true
+        }
+        val stage = stages.getOrNull(running) ?: return true
+        return stage.all { it.isIdempotent }
+    }
+
+    /**
+     * The diagnostic of an interrupted work item: why it was not replayed.
+     *
+     * The reason is the evidence the consumer needs: it says that the outcome of the work is
+     * unknown and that the library refused to repeat it on its own.
+     */
+    private fun interruptionReason(payload: DurableWorkPayload): String =
+        if (payload.chainSteps.isEmpty()) {
+            "The execution was interrupted; the outcome is unknown and the work was not replayed"
+        } else {
+            "The execution was interrupted in a chain stage that may not be repeated; the " +
+                "outcome of that stage is unknown and the chain was not replayed"
+        }
 
     /** The payload of a registration as it is stored right now, or null when there is none. */
     private fun currentPayloadOf(workId: String): DurableWorkPayload? {
@@ -1307,7 +1381,7 @@ class DurableJvmBackend(
     }
 
     /** The runtime plan of a persisted payload: the same model the in-process backend uses. */
-    private fun planFor(payload: DurableWorkPayload, completedStepIndex: Int): JvmTaskPlan {
+    private fun planFor(payload: DurableWorkPayload, meta: DurableMetaRow?): JvmTaskPlan {
         val constraints = constraintsOf(payload.retryPolicy)
         if (payload.chainSteps.isEmpty()) {
             return JvmSinglePlan(
@@ -1322,6 +1396,12 @@ class DurableJvmBackend(
                 isIdempotent = payload.isIdempotent
             )
         }
+        // The checkpoint counts the stages of the **original** chain. The plan continues at the
+        // stage the checkpoint names and carries its position, so that the checkpoint of the
+        // next stage counts the stages that are really done: an index relative to the
+        // remaining stages would name an earlier stage after the second restart.
+        val completedStepIndex = (meta?.completedStepIndex ?: 0)
+            .coerceIn(0, payload.chainSteps.size)
         val remaining = payload.chainSteps.drop(completedStepIndex)
         return JvmChainPlan(
             id = payload.workId,
@@ -1339,8 +1419,24 @@ class DurableJvmBackend(
             },
             tags = payload.tags.toSet(),
             deadlineEpochMillis = payload.deadlineEpochMillis,
-            policy = ExistingPolicy.REPLACE
+            policy = ExistingPolicy.REPLACE,
+            firstStepIndex = completedStepIndex,
+            // The output of the stage before the first stage of the plan: the checkpoint
+            // restored it, and the stage that merges the previous output needs it.
+            previousOutput = restoredChainOutput(payload.workId)
         )
+    }
+
+    /**
+     * The output of the last completed stage of a chain, restored from the checkpoint.
+     *
+     * The output is stored as the JSON of the object the worker returned. An output that cannot
+     * be read is treated as no output at all - the chain continues, and the stage that merges
+     * the previous output gets the input it would get without a predecessor.
+     */
+    private fun restoredChainOutput(workId: String): JsonObject? {
+        val stored = store.chainOutputOf(workId) ?: return null
+        return runCatching { Json.parseToJsonElement(stored) as? JsonObject }.getOrNull()
     }
 
     private fun retryPolicyOf(constraints: Constraints): DurableRetryPolicy = DurableRetryPolicy(

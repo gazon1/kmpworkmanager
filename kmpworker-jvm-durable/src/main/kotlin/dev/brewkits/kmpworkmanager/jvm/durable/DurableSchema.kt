@@ -40,7 +40,7 @@ import java.sql.Connection
 object DurableSchema {
 
     /** The schema version this build reads and writes. */
-    const val SCHEMA_VERSION: Int = 2
+    const val SCHEMA_VERSION: Int = 3
 
     /** The default name of the scheduler table. The engine is configured with the same name. */
     const val DEFAULT_SCHEDULER_TABLE: String = "scheduled_tasks"
@@ -143,11 +143,13 @@ object DurableSchema {
     """.trimIndent()
 
     /**
-     * The DDL of the metadata table of **schema version 2**.
+     * The DDL of the metadata table of **schema version 3** - the current shape.
      *
      * Version 2 added the retry deadline and the replay bookkeeping: without them a restart
      * could not tell how many attempts a work item had already made, and a missed-run replay
-     * could not resume where it stopped.
+     * could not resume where it stopped. Version 3 added the chain recovery columns: the output
+     * of the last completed stage - so that the next stage gets the same input after a restart -
+     * and the stage that was running - so that a recovery knows whose outcome is unknown.
      */
     fun metaDdl(): String = """
         create table if not exists ${META_TABLE} (
@@ -167,7 +169,9 @@ object DurableSchema {
             terminal integer not null default 0,
             next_attempt_at integer,
             replay_remaining integer not null default 0,
-            replay_occurrence integer not null default 0
+            replay_occurrence integer not null default 0,
+            chain_output text,
+            running_step_index integer
         )
     """.trimIndent()
 
@@ -233,6 +237,13 @@ object DurableSchema {
             addColumnIfMissing(connection, META_TABLE, "next_attempt_at", "integer")
             addColumnIfMissing(connection, META_TABLE, "replay_remaining", "integer not null default 0")
             addColumnIfMissing(connection, META_TABLE, "replay_occurrence", "integer not null default 0")
+        },
+        3 to { connection ->
+            // Version 3 adds the chain recovery columns: the output of the last completed
+            // stage and the stage that was running when the process died. Both are nullable:
+            // a row of an older version keeps its data and simply has no chain recovery yet.
+            addColumnIfMissing(connection, META_TABLE, "chain_output", "text")
+            addColumnIfMissing(connection, META_TABLE, "running_step_index", "integer")
         }
     )
 

@@ -162,6 +162,7 @@ The reconciliation does one of three things per registration:
 | A row that is **newer** than its metadata (a crash between the two writes of a transition) | The metadata is refreshed from the row: the worker key, the payload version and the idempotency assertion of the registration that was really written. The state, the attempt counter and the chain checkpoint are kept - they belong to the library. |
 | Metadata in a terminal state (the process died before the row was removed) | The row is removed. A finished one-time item never runs again. |
 | Metadata says `RUNNING` but the row is gone | The item becomes `INTERRUPTED` with a reason. The outcome is unknown, and the item stays visible. |
+| Metadata of a chain whose stage was running | The chain continues at its checkpoint. The interrupted stage is only repeated when every worker of it may be repeated - otherwise the chain becomes `INTERRUPTED` with a reason. |
 
 A registration whose payload cannot be decoded, or whose worker key the host does not support,
 is **quarantined**: the payload bytes and the reason are kept, the work item is not executed,
@@ -188,6 +189,8 @@ leaves an ambiguous state, and the work **may run again**.
   retried according to the policy above.
 - Interrupted **non-idempotent** work with an ambiguous completion is **not** replayed. It is
   reported as `INTERRUPTED` with a reason.
+- A **chain** is decided by the stage that was interrupted: the assertion of the stage decides,
+  not the assertion of the whole work item - see [Chains](#chains).
 
 ### Retry
 
@@ -199,14 +202,31 @@ resetting it.
 
 ### Chains
 
-The steps of a chain run in order and the workers of one step run in parallel. The **checkpoint**
-- the index of the last step that completed - is persisted, so a restart continues with the next
-step instead of running the whole chain again. A chain step whose worker asks for a retry is
-retried on its own.
+The steps of a chain run in order and the workers of one step run in parallel. A chain step whose
+worker asks for a retry is retried on its own.
 
-The crash window between the side effect of a step and the commit of its checkpoint cannot be
-made atomic. A chain step that repeats there is exactly the at-least-once case above: the
-caller's idempotency assertion has to cover it.
+The **checkpoint** - the number of stages of the **original** chain that completed - is persisted,
+so a restart continues with the next stage instead of running the whole chain again. The index is
+absolute: it counts the stages of the whole chain, not the stages of the shortened list a
+recovered chain runs. A checkpoint that counted the shortened list would name an earlier stage
+after the second restart, and the chain would run a stage that is already confirmed. The
+checkpoint never moves backwards.
+
+The **output of the last completed stage** is persisted with it, in the same write: a stage that
+merges the output of its predecessor gets the same input after a restart that it would have
+gotten without the interruption. The output is not written to the log and not part of the
+metadata export - it may hold the caller's data.
+
+The idempotency of a chain is decided **per stage**, not per work item: a chain has no flag of
+its own. The stage that was running when the process died is the boundary of the unknown, and it
+may only be repeated when **every** worker of that stage may be repeated - the workers of one
+stage run in parallel, so one non-idempotent worker makes the outcome of the whole stage unknown.
+A stage that was not running - the process died *between* two stages - has no unknown outcome, and
+the chain continues at its checkpoint.
+
+The crash window between the side effect of a stage and the commit of its checkpoint cannot be
+made atomic. A chain stage that repeats there is exactly the at-least-once case above: the
+caller's idempotency assertion of that stage has to cover it.
 
 ## The missed-run policy
 
@@ -264,7 +284,9 @@ What the backend persists, and where:
 | The idempotency assertion | `kmp_work_meta.is_idempotent` and in the payload | The caller's assertion, never inferred. |
 | The attempt counter and the next attempt deadline | `kmp_work_meta.attempt`, `kmp_work_meta.next_attempt_at` | The retry state. |
 | The state and the timestamps | `kmp_work_meta.state`, `created_at`, `updated_at`, `last_started_at`, `last_finished_at` | The library-visible state. |
-| The chain checkpoint | `kmp_work_meta.completed_step_index` | The last step that completed. |
+| The chain checkpoint | `kmp_work_meta.completed_step_index` | The number of stages of the chain that completed. |
+| The output of the last completed stage | `kmp_work_meta.chain_output` | The input of the next stage after a restart. It may hold the worker's own data. |
+| The stage that was running | `kmp_work_meta.running_step_index` | The boundary of the unknown: the stage whose outcome is unknown if the process died inside it. |
 | The **error message** | `kmp_work_meta.last_error` | The failure message of the last attempt - it may quote the caller's data. |
 | The chain steps and their inputs | in the payload | The per-step input JSON. |
 | The replay bookkeeping | `kmp_work_meta.replay_remaining`, `replay_occurrence` | The missed-run replay state. |
