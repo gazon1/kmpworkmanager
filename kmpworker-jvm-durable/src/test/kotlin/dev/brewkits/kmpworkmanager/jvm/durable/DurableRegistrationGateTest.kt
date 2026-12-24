@@ -1,14 +1,17 @@
 package dev.brewkits.kmpworkmanager.jvm.durable
 
-import kotlinx.coroutines.CompletableDeferred
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The coordination between the registration of a work item and the execution it may trigger.
@@ -18,6 +21,9 @@ import kotlin.test.assertNull
  *
  * - the outcome of a registration belongs to the **payload** that registration wrote - the
  *   failure of one registration of a work id may not decide the fate of another one;
+ * - an operation that changed nothing publishes **no** outcome: it may not overwrite the
+ *   outcome of the registration that wrote the row, and it may not lose the information about
+ *   the registration that has to be given back;
  * - the outcome is published before the registration becomes invisible to a waiter, so that a
  *   waiter can never mistake "no registration" for "a registration that committed";
  * - the registrations of one work id are serialized, the registrations of different work ids
@@ -46,7 +52,7 @@ class DurableRegistrationGateTest {
         val registered = payload("worker-a")
         val registration = gate.begin("work-1")
 
-        gate.complete(registration, registered, DurableRegistrationOutcome.INCONSISTENT)
+        gate.complete(registration, registered, DurableRegistrationEffect.FAILED)
 
         val state = gate.await("work-1", registered)
         assertNotNull(state, "the settled registration was not found")
@@ -58,31 +64,102 @@ class DurableRegistrationGateTest {
     }
 
     /**
+     * An operation that changed nothing publishes no outcome.
+     *
+     * A refused operation of the same work id reads the payload of the registration that is in
+     * the database - the one of the operation that failed - and it may not overwrite its
+     * outcome, and it may not lose the information about the registration that has to be given
+     * back.
+     */
+    @Test
+    fun `a rejected operation does not overwrite the outcome of the previous registration`():
+        Unit = runBlocking {
+            val gate = DurableRegistrationGate()
+            val failed = payload("worker-b")
+            val previous = payload("worker-a")
+
+            val first = gate.begin("work-1")
+            gate.complete(
+                first,
+                failed,
+                DurableRegistrationEffect.FAILED,
+                DurablePreviousRegistration(previous, 1_234L)
+            )
+            // The second operation is refused: it changes nothing, so it has nothing to say
+            // about the registration that is in the database.
+            val second = gate.begin("work-1")
+            gate.complete(second, failed, DurableRegistrationEffect.REJECTED)
+
+            val state = gate.await("work-1", failed)
+            assertNotNull(state, "the outcome of the failed registration was lost")
+            assertEquals(
+                DurableRegistrationOutcome.INCONSISTENT,
+                state.outcome,
+                "a refused operation overwrote the outcome of the failed registration"
+            )
+            assertEquals(
+                previous,
+                state.previous?.payload,
+                "a refused operation lost the registration that had to be given back"
+            )
+            assertEquals(
+                1_234L,
+                state.previous?.executionTimeMillis,
+                "a refused operation lost the next run of the registration that had to be given back"
+            )
+        }
+
+    /**
+     * An operation that left the registration as it was publishes no outcome either.
+     *
+     * The registration that is in the database is the one that failed: it is not consistent,
+     * and the operation that kept it says nothing about it.
+     */
+    @Test
+    fun `an unchanged operation does not overwrite the outcome of a failed registration`():
+        Unit = runBlocking {
+            val gate = DurableRegistrationGate()
+            val failed = payload("worker-b")
+
+            val first = gate.begin("work-1")
+            gate.complete(first, failed, DurableRegistrationEffect.FAILED)
+            val second = gate.begin("work-1")
+            gate.complete(second, failed, DurableRegistrationEffect.UNCHANGED)
+
+            assertEquals(
+                DurableRegistrationOutcome.INCONSISTENT,
+                gate.await("work-1", failed)?.outcome,
+                "an unchanged operation overwrote the outcome of the failed registration"
+            )
+        }
+
+    /**
      * Two registrations of one work id are two registrations: the failure of one of them may
      * not decide the fate of the other.
      */
     @Test
-    fun `the outcomes of two registrations of one work id are not mixed`(): Unit = runBlocking {
-        val gate = DurableRegistrationGate()
-        val first = payload("worker-a")
-        val second = payload("worker-b")
+    fun `the outcome of one registration does not decide the callback of another`(): Unit =
+        runBlocking {
+            val gate = DurableRegistrationGate()
+            val first = payload("worker-a")
+            val second = payload("worker-b")
 
-        val firstRegistration = gate.begin("work-1")
-        gate.complete(firstRegistration, first, DurableRegistrationOutcome.INCONSISTENT)
-        val secondRegistration = gate.begin("work-1")
-        gate.complete(secondRegistration, second, DurableRegistrationOutcome.CONSISTENT)
+            val firstRegistration = gate.begin("work-1")
+            gate.complete(firstRegistration, first, DurableRegistrationEffect.FAILED)
+            val secondRegistration = gate.begin("work-1")
+            gate.complete(secondRegistration, second, DurableRegistrationEffect.COMMITTED)
 
-        assertEquals(
-            DurableRegistrationOutcome.CONSISTENT,
-            gate.await("work-1", second)?.outcome,
-            "the failure of another registration decided the fate of this one"
-        )
-        assertEquals(
-            DurableRegistrationOutcome.INCONSISTENT,
-            gate.await("work-1", first)?.outcome,
-            "the outcome of the failed registration was lost"
-        )
-    }
+            assertEquals(
+                DurableRegistrationOutcome.CONSISTENT,
+                gate.await("work-1", second)?.outcome,
+                "the failure of another registration decided the fate of this one"
+            )
+            assertEquals(
+                DurableRegistrationOutcome.INCONSISTENT,
+                gate.await("work-1", first)?.outcome,
+                "the outcome of the failed registration was overwritten by another one"
+            )
+        }
 
     /**
      * A registration that replaced another one and failed gives the previous registration
@@ -98,7 +175,7 @@ class DurableRegistrationGateTest {
         gate.complete(
             registration,
             replacement,
-            DurableRegistrationOutcome.INCONSISTENT,
+            DurableRegistrationEffect.FAILED,
             DurablePreviousRegistration(previous, 1_234L)
         )
 
@@ -106,17 +183,16 @@ class DurableRegistrationGateTest {
         assertEquals(DurableRegistrationOutcome.INCONSISTENT, failed?.outcome)
         assertEquals(previous, failed?.previous?.payload, "the previous registration was lost")
         assertEquals(1_234L, failed?.previous?.executionTimeMillis, "the previous next run was lost")
-        assertEquals(
-            DurableRegistrationOutcome.CONSISTENT,
-            gate.await("work-1", previous)?.outcome,
-            "the registration that was given back may not run"
-        )
     }
 
     /**
      * One work id has one registration at a time: a registration waits for the previous one of
      * the same work id, so that the compensation of a failed registration cannot touch the row
      * of the registration that follows it.
+     *
+     * The second registration is started **undispatched**: it runs until its first suspension,
+     * which is the wait for the first registration. The test therefore knows that the second
+     * registration tried to begin - without a timer and without a sleep.
      */
     @Test
     fun `the registrations of one work id are serialized`(): Unit = runBlocking {
@@ -124,25 +200,24 @@ class DurableRegistrationGateTest {
         val registered = payload("worker-a")
         val first = gate.begin("work-1")
 
-        val started = CompletableDeferred<Unit>()
-        val second = async(Dispatchers.Default) {
-            started.complete(Unit)
+        var secondBegan = false
+        val second = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
             gate.begin("work-1")
+            secondBegan = true
         }
-        started.await()
 
-        val begun: Any? = withTimeoutOrNull(200) { second.await() }
-        assertNull(
-            begun,
+        assertFalse(
+            secondBegan,
             "the second registration began while the first one was in flight"
         )
 
-        gate.complete(first, registered, DurableRegistrationOutcome.CONSISTENT)
+        gate.complete(first, registered, DurableRegistrationEffect.COMMITTED)
         val afterSettle: Any? = withTimeoutOrNull(2_000) { second.await() }
         assertNotNull(
             afterSettle,
             "the second registration did not begin after the first one settled"
         )
+        assertTrue(secondBegan, "the second registration did not begin")
     }
 
     /** The registration of one work item never holds the registration of another one. */
@@ -156,6 +231,22 @@ class DurableRegistrationGateTest {
             other,
             "the registration of another work id was blocked"
         )
+    }
+
+    /** The wait of an execution is released on every outcome of the registration. */
+    @Test
+    fun `the wait is released on every outcome`(): Unit = runBlocking {
+        val gate = DurableRegistrationGate()
+        val registered = payload("worker-a")
+        val registration = gate.begin("work-1")
+        val waiter = async(Dispatchers.Default) { gate.await("work-1", registered) }
+
+        gate.complete(registration, registered, DurableRegistrationEffect.COMMITTED)
+
+        val state = withTimeoutOrNull(2_000) { waiter.await() }
+        assertNotNull(state, "the waiter was not released")
+        assertEquals(DurableRegistrationOutcome.CONSISTENT, state.outcome)
+        awaitCondition(description = "the waiter to leave the gate") { gate.waitingCount() == 0 }
     }
 
     /**
@@ -174,7 +265,7 @@ class DurableRegistrationGateTest {
             val registration = gate.begin("work-1")
             val waiter = async(Dispatchers.Default) { gate.await("work-1", registered) }
 
-            gate.complete(registration, registered, DurableRegistrationOutcome.INCONSISTENT)
+            gate.complete(registration, registered, DurableRegistrationEffect.FAILED)
 
             val state = waiter.await()
             assertEquals(
@@ -185,19 +276,31 @@ class DurableRegistrationGateTest {
         }
     }
 
-    /** The wait of an execution is released on every outcome of the registration. */
+    /**
+     * The mutation lock of one work id does not hold the operations of another one.
+     *
+     * The lock keeps the two writes of a work item together against the cancellation of the
+     * same work item. It is per work id: the operations of other work items never wait for it.
+     */
     @Test
-    fun `the wait is released on every outcome`(): Unit = runBlocking {
+    fun `the mutation lock of one work id does not hold the other`(): Unit = runBlocking {
         val gate = DurableRegistrationGate()
-        val registered = payload("worker-a")
-        val registration = gate.begin("work-1")
-        val waiter = async(Dispatchers.Default) { gate.await("work-1", registered) }
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holder = async(Dispatchers.Default) {
+            gate.withMutationLock("work-1") {
+                held.countDown()
+                release.await()
+            }
+        }
+        assertTrue(held.await(2, TimeUnit.SECONDS), "the mutation lock was not taken")
 
-        gate.complete(registration, registered, DurableRegistrationOutcome.CONSISTENT)
+        val other: Any? = withTimeoutOrNull(2_000) {
+            gate.withMutationLock("work-2") { "other" }
+        }
+        assertNotNull(other, "the mutation lock of another work id was blocked")
 
-        val state = withTimeoutOrNull(2_000) { waiter.await() }
-        assertNotNull(state, "the waiter was not released")
-        assertEquals(DurableRegistrationOutcome.CONSISTENT, state.outcome)
-        awaitCondition(description = "the waiter to leave the gate") { gate.waitingCount() == 0 }
+        release.countDown()
+        holder.await()
     }
 }

@@ -109,6 +109,14 @@ A receipt is never a promise about work that was only queued in memory. A storag
 reported as `BackendResult.Failure` or `BackendResult.Rejected(STORAGE_UNAVAILABLE)` - never as
 a false success.
 
+**A cancelled call is not a storage failure.** When the coroutine that called `enqueue()` is
+cancelled, the call ends with a `CancellationException` - the cancellation is not swallowed and
+not reported as a `BackendResult.Failure`. The database keeps the state that was really reached:
+a cancellation that arrives before the first write starts no registration at all, and a
+cancellation that arrives after the first write lets the critical sequence finish - the
+registration is committed and compensated as the write needs it - before the cancellation is
+passed on to the caller.
+
 - A registration that was committed and whose **metadata** write failed is **compensated**: the
   row is removed again, so a failed enqueue leaves nothing behind. A row that the scheduler
   claimed in the meantime is not removed by the compensation - it belongs to the execution that
@@ -163,6 +171,17 @@ that did not happen.
 **Cooperative cancellation** - asking a running worker to stop - is not implemented in this
 release. A cancelled registration is never picked up again; a running one runs to its end.
 
+**A cancellation and a registration of the same work item do not interleave.** Both write the
+same two things - the row of the scheduler and the metadata of the work item - and the backend
+holds them together with a lock that belongs to the work item: a cancellation that ran between
+the two writes of a registration would leave a registration without a row and a metadata that
+claims that the work item is queued - a phantom registration that no execution will ever run.
+The lock is **per work item**: a cancellation of one work item never holds the registration of
+another one, and it is released before a worker runs. The order of the two operations is the
+order of the lock: a cancellation that comes after a registration removes the registration it
+registered, and a cancellation that comes before it is followed by a registration that behaves
+as a new one according to its existing-work policy.
+
 ### Recovery
 
 `PlatformBackend.start(context)` is synchronous, and the startup runs on the caller's thread:
@@ -205,7 +224,15 @@ The window between them is real, and the consequences are bounded like this:
   as unresolved. The registrations of one work id are **serialized**, and the outcome of a
   registration belongs to the **payload** it wrote: a registration that failed never decides the
   fate of another registration of the same work id, and the registrations of different work ids
-  never wait for each other. The window that is left is the death of the process between the two writes: the
+  never wait for each other.
+- The outcome that the coordination publishes describes what an operation **did**, not what its
+  call returned. An operation that changed nothing - a refused replacement of a running work
+  item, an update of a registration that does not exist, a registration that kept the existing
+  one - publishes **no** outcome at all: the registration that is in the database is not its
+  own, and it may not overwrite the outcome of the operation that wrote it. The information about
+  a registration that has to be given back therefore survives the operations that follow it,
+  until the execution that owns it gave it back.
+- The window that is left is the death of the process between the two writes: the
   row survives without its metadata, and the bookkeeping of a run that was never started - the
   state, the attempt counter and the chain checkpoint - is lost. The registration is not lost:
   the payload of the row is the whole truth about what was registered.

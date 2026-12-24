@@ -437,6 +437,79 @@ internal class MetadataWriteGate(
     override fun isWrapperFor(iface: Class<*>?): Boolean = false
 }
 
+/**
+ * A `DataSource` that holds the read of the scheduler rows.
+ *
+ * A registration starts with a read: it looks up the row of the work id before it writes it.
+ * This wrapper holds that read, so that a test can stop a registration **before** its first
+ * write - the window between the decision of the caller and the mutation of the database.
+ *
+ * The gate holds **one** read: the first one that reaches it. The reads after it pass, so that
+ * the same gate can serve the registration that follows the blocked one.
+ */
+internal class SchedulerReadGate(
+    private val delegate: DataSource
+) : DataSource {
+
+    /** Whether the gate is armed. The tests switch it on after the startup. */
+    @Volatile
+    var enabled: Boolean = false
+
+    private val reached = CountDownLatch(1)
+    private val release = CountDownLatch(1)
+    private val blocked = AtomicInteger(0)
+
+    /** Waits until a read of the scheduler rows reached the gate. */
+    fun awaitReached(timeoutMillis: Long = 10_000): Boolean =
+        reached.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    /** Lets the blocked read continue. */
+    fun release() {
+        release.countDown()
+    }
+
+    override fun getConnection(): Connection {
+        val raw = delegate.getConnection()
+        return java.lang.reflect.Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java)
+        ) { proxy, method, args ->
+            if (enabled && method.name == "prepareStatement") {
+                val sql = args?.getOrNull(0) as? String ?: ""
+                if (sql.contains(SCHEDULER_ROWS_READ) && blocked.getAndIncrement() == 0) {
+                    reached.countDown()
+                    // The read waits here: the registration did not write anything yet.
+                    release.await()
+                }
+            }
+            method.invoke(raw, *(args ?: emptyArray()))
+        } as Connection
+    }
+
+    override fun getConnection(username: String?, password: String?): Connection = getConnection()
+
+    override fun getLogWriter(): java.io.PrintWriter? = null
+
+    override fun setLogWriter(out: java.io.PrintWriter?) = Unit
+
+    override fun setLoginTimeout(seconds: Int) = Unit
+
+    override fun getLoginTimeout(): Int = 0
+
+    override fun getParentLogger(): java.util.logging.Logger =
+        java.util.logging.Logger.getLogger("gate")
+
+    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw SQLException("not a wrapper")
+
+    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+
+    companion object {
+        /** The fragment of the statement that reads the rows of the scheduler table. */
+        const val SCHEDULER_ROWS_READ: String =
+            "task_name, task_instance, task_data, execution_time, picked, version"
+    }
+}
+
 /** The configuration of the tests: a fast engine, so that the tests do not have to wait long. */
 internal fun testConfig(
     heartbeat: Duration = Duration.ofMillis(200),

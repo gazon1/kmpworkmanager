@@ -2,11 +2,16 @@
 package dev.brewkits.kmpworkmanager.jvm.durable
 
 import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.io.File
 import java.sql.SQLException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -17,6 +22,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -646,6 +652,543 @@ class DurableStorageFailureTest {
                 ran,
                 "the worker of the failed replacement ran although its registration did not commit"
             )
+            assertEquals(
+                "worker-a",
+                store.metaOf("work-1")?.workerKey,
+                "the metadata describes another registration than the one in the database"
+            )
+        }
+
+    // ── The registration and the cancellation ──────────────────────────────────────
+
+    /**
+     * A cancellation is not a storage failure.
+     *
+     * The registration writes the row of the scheduler first and the metadata of the work item
+     * in its own transaction afterwards. A cancellation that runs in that window does not stop
+     * the write that is already running - it may not be reported as a failure of the
+     * registration either: the caller is told that its call was cancelled, and the state of the
+     * database is the state that was really reached.
+     */
+    @Test
+    fun `a cancelled registration is not reported as a failure`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+
+        val observed = AtomicReference<String>()
+        val enqueue = async(Dispatchers.IO) {
+            try {
+                val result = backend.enqueue(oneTime("work-1", delayMillis = 0))
+                observed.set("returned")
+                result
+            } catch (cancelled: CancellationException) {
+                observed.set("cancelled")
+                throw cancelled
+            }
+        }
+        assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+        // The caller gives up on the registration while its metadata is written.
+        enqueue.cancel()
+        // The write continues: the critical sequence is finished before the cancellation is
+        // passed on to the caller.
+        gate.release()
+
+        assertFailsWith<CancellationException> { enqueue.await() }
+        assertEquals(
+            "cancelled",
+            observed.get(),
+            "the cancellation was swallowed and reported as a result: \${observed.get()}"
+        )
+
+        // The registration committed: the row and the metadata describe it, and the worker may
+        // run - the gate did not mark a registration that committed as one that failed.
+        awaitCondition(description = "the worker to run") { host.countOf("work-1") == 1 }
+        awaitCondition(description = "the work item to succeed") {
+            store.metaOf("work-1")?.state == DurableWorkState.SUCCEEDED
+        }
+
+        // The coordination is released: the next registration of another work id runs.
+        val next = backend.enqueue(oneTime("work-2", delayMillis = 60_000))
+        assertIs<BackendResult.Success<ScheduleReceipt>>(
+            next,
+            "the registration after the cancelled one failed: \$next"
+        )
+        Unit
+    }
+
+    /**
+     * A cancellation that arrives before the first write of a registration does not start the
+     * registration: nothing is written at all.
+     */
+    @Test
+    fun `a registration that is cancelled before its first write writes nothing`() = runBlocking {
+        val gate = SchedulerReadGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+
+        val observed = AtomicReference<String>()
+        val enqueue = async(Dispatchers.IO) {
+            try {
+                val result = backend.enqueue(oneTime("work-1", delayMillis = 60_000))
+                observed.set("returned")
+                result
+            } catch (cancelled: CancellationException) {
+                observed.set("cancelled")
+                throw cancelled
+            }
+        }
+        assertTrue(
+            gate.awaitReached(),
+            "the registration did not reach the read that precedes its first write"
+        )
+        // The caller gives up on the registration before it wrote anything.
+        enqueue.cancel()
+        gate.release()
+
+        assertFailsWith<CancellationException> { enqueue.await() }
+        assertEquals(
+            "cancelled",
+            observed.get(),
+            "the cancellation was swallowed and reported as a result: \${observed.get()}"
+        )
+        assertEquals(
+            0,
+            store.schedulerRows().count { it.taskInstance == "work-1" },
+            "the cancelled registration wrote a row"
+        )
+        assertNull(store.metaOf("work-1"), "the cancelled registration wrote metadata")
+        assertEquals(0, host.countOf("work-1"), "a worker ran although the registration was cancelled")
+    }
+
+    /**
+     * A cancellation and a registration of the same work item write the same two things: the
+     * row of the scheduler and the metadata of the work item. A cancellation between the two
+     * writes of a registration leaves a registration without a row and a metadata that claims
+     * the work item is queued - a phantom registration that no execution will ever run.
+     */
+    @Test
+    fun `a cancellation during the metadata write does not leave a phantom registration`() =
+        runBlocking {
+            val gate = MetadataWriteGate(dataSource)
+            val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+            val host = RecordingHost()
+            backend.start(host)
+            gate.enabled = true
+
+            val enqueue = async(Dispatchers.IO) {
+                backend.enqueue(oneTime("work-1", delayMillis = 60_000))
+            }
+            assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+
+            // The cancellation runs while the registration is in flight.
+            val cancellation = async(Dispatchers.IO) { backend.cancel("work-1") }
+            // The cancellation may not overtake the registration: it waits for the registration
+            // that is in flight. The wait is bounded - it gives the cancellation its chance and
+            // reports what it did.
+            val overtook = awaitConditionOrFalse(
+                timeoutMillis = 2_000,
+                description = "the cancellation to overtake the registration"
+            ) {
+                cancellation.isCompleted
+            }
+            gate.release()
+
+            val result = enqueue.await()
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                result,
+                "the registration was not a success: \$result"
+            )
+            val cancelled = cancellation.await()
+            assertIs<BackendResult.Success<Unit>>(cancelled, "the cancellation failed: \$cancelled")
+            assertFalse(
+                overtook,
+                "the cancellation overtook the registration that was in flight"
+            )
+
+            // The state is the one of a sequential order: the registration committed, the
+            // cancellation removed it again. There is no registration without a row.
+            assertEquals(
+                0,
+                store.schedulerRows().count { it.taskInstance == "work-1" },
+                "the cancelled registration left a row behind"
+            )
+            assertEquals(
+                DurableWorkState.CANCELLED,
+                store.metaOf("work-1")?.state,
+                "the cancelled registration left a metadata that claims that it is queued"
+            )
+            assertEquals(
+                0,
+                host.countOf("work-1"),
+                "a worker ran although the work item was cancelled"
+            )
+        }
+
+    /**
+     * The cancellation of a replacement races with the replacement itself: the row of the
+     * scheduler and the metadata of the work item may not disagree about the work item.
+     */
+    @Test
+    fun `a cancellation of a replacement does not leave a phantom registration`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+
+        backend.enqueue(
+            oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000)
+        ).value()
+        rowOf("work-1")
+
+        gate.enabled = true
+        gate.failTheWrite = true
+        val replacement = async(Dispatchers.IO) {
+            backend.enqueue(
+                oneTime(
+                    "work-1",
+                    workerKey = "worker-b",
+                    delayMillis = 60_000,
+                    policy = ExistingPolicy.REPLACE
+                )
+            )
+        }
+        assertTrue(
+            gate.awaitReached(),
+            "the metadata write of the replacement did not reach the gate"
+        )
+
+        val cancellation = async(Dispatchers.IO) { backend.cancel("work-1") }
+        val overtook = awaitConditionOrFalse(
+            timeoutMillis = 2_000,
+            description = "the cancellation to overtake the replacement"
+        ) {
+            cancellation.isCompleted
+        }
+        gate.release()
+
+        val result = replacement.await()
+        assertIs<BackendResult.Failure>(result, "the failed replacement was a success: \$result")
+        val cancelled = cancellation.await()
+        assertIs<BackendResult.Success<Unit>>(cancelled, "the cancellation failed: \$cancelled")
+        assertFalse(overtook, "the cancellation overtook the replacement that was in flight")
+
+        // The replacement did not commit and the cancellation removed the registration: there
+        // is no row and no metadata that claims that the work item is queued.
+        assertEquals(
+            0,
+            store.schedulerRows().count { it.taskInstance == "work-1" },
+            "the cancelled replacement left a row behind"
+        )
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-1")?.state,
+            "the cancelled replacement left a metadata that claims that it is queued"
+        )
+        assertEquals(
+            0,
+            host.countOf("work-1"),
+            "a worker ran although the work item was cancelled"
+        )
+    }
+
+    /**
+     * The cancellation by a tag uses the same path as the cancellation of one work item: it
+     * waits for the registration that is in flight.
+     */
+    @Test
+    fun `the cancellation by a tag waits for the registration that is in flight`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+
+        backend.enqueue(
+            oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000, tags = setOf("tag"))
+        ).value()
+        backend.enqueue(oneTime("work-2", workerKey = "worker-b", delayMillis = 60_000)).value()
+
+        gate.enabled = true
+        val replacement = async(Dispatchers.IO) {
+            backend.enqueue(
+                oneTime(
+                    "work-1",
+                    workerKey = "worker-c",
+                    delayMillis = 60_000,
+                    policy = ExistingPolicy.REPLACE
+                )
+            )
+        }
+        assertTrue(
+            gate.awaitReached(),
+            "the metadata write of the replacement did not reach the gate"
+        )
+
+        val cancellation = async(Dispatchers.IO) { backend.cancelByTag("tag") }
+        val overtook = awaitConditionOrFalse(
+            timeoutMillis = 2_000,
+            description = "the cancellation to overtake the replacement"
+        ) {
+            cancellation.isCompleted
+        }
+        gate.release()
+
+        val result = replacement.await()
+        assertIs<BackendResult.Success<ScheduleReceipt>>(
+            result,
+            "the replacement was not a success: \$result"
+        )
+        val cancelled = cancellation.await()
+        assertIs<BackendResult.Success<Unit>>(cancelled, "the cancellation failed: \$cancelled")
+        assertFalse(overtook, "the cancellation overtook the replacement that was in flight")
+
+        // The cancelled work item is gone, the other one is untouched.
+        assertEquals(
+            0,
+            store.schedulerRows().count { it.taskInstance == "work-1" },
+            "the cancelled work item left a row behind"
+        )
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-1")?.state,
+            "the cancelled work item left a metadata that claims that it is queued"
+        )
+        assertEquals(
+            1,
+            store.schedulerRows().count { it.taskInstance == "work-2" },
+            "the cancellation of a tag removed another work item"
+        )
+        assertEquals(
+            DurableWorkState.ENQUEUED,
+            store.metaOf("work-2")?.state,
+            "the cancellation of a tag changed another work item"
+        )
+    }
+
+    /**
+     * The cancellation of all work items uses the same path as the cancellation of one work
+     * item: it waits for the registration that is in flight.
+     */
+    @Test
+    fun `the cancellation of all work items waits for the registration that is in flight`() =
+        runBlocking {
+            val gate = MetadataWriteGate(dataSource)
+            val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+            val host = RecordingHost()
+            backend.start(host)
+
+            backend.enqueue(oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000)).value()
+
+            gate.enabled = true
+            val replacement = async(Dispatchers.IO) {
+                backend.enqueue(
+                    oneTime(
+                        "work-1",
+                        workerKey = "worker-b",
+                        delayMillis = 60_000,
+                        policy = ExistingPolicy.REPLACE
+                    )
+                )
+            }
+            assertTrue(
+                gate.awaitReached(),
+                "the metadata write of the replacement did not reach the gate"
+            )
+
+            val cancellation = async(Dispatchers.IO) { backend.cancelAll() }
+            val overtook = awaitConditionOrFalse(
+                timeoutMillis = 2_000,
+                description = "the cancellation to overtake the replacement"
+            ) {
+                cancellation.isCompleted
+            }
+            gate.release()
+
+            val result = replacement.await()
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                result,
+                "the replacement was not a success: \$result"
+            )
+            val cancelled = cancellation.await()
+            assertIs<BackendResult.Success<Unit>>(cancelled, "the cancellation failed: \$cancelled")
+            assertFalse(overtook, "the cancellation overtook the replacement that was in flight")
+
+            assertEquals(
+                0,
+                store.schedulerRows().count { it.taskInstance == "work-1" },
+                "the cancelled work item left a row behind"
+            )
+            assertEquals(
+                DurableWorkState.CANCELLED,
+                store.metaOf("work-1")?.state,
+                "the cancelled work item left a metadata that claims that it is queued"
+            )
+        }
+
+    /**
+     * The coordination is per work item: the cancellation of one work item does not hold the
+     * registration of another one.
+     */
+    @Test
+    fun `a cancellation of one work id does not block another work id`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+
+        val enqueue = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", delayMillis = 60_000))
+        }
+        assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+
+        // The cancellation of the first work item waits for its registration.
+        val cancellation = async(Dispatchers.IO) { backend.cancel("work-1") }
+
+        // The other work item is not blocked by it.
+        val other = backend.enqueue(oneTime("work-2", delayMillis = 60_000))
+        assertIs<BackendResult.Success<ScheduleReceipt>>(
+            other,
+            "the other work item was blocked: \$other"
+        )
+        assertEquals(
+            1,
+            store.schedulerRows().count { it.taskInstance == "work-2" },
+            "the other work item was not registered"
+        )
+
+        gate.release()
+        enqueue.await()
+        cancellation.await()
+        assertEquals(
+            0,
+            store.schedulerRows().count { it.taskInstance == "work-1" },
+            "the cancelled work item left a row behind"
+        )
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-1")?.state,
+            "the cancelled work item left a metadata that claims that it is queued"
+        )
+    }
+
+    // ── The outcome of an operation and the outcome of another one ──────────────────
+
+    /**
+     * A registration that was refused may not destroy the compensation of a failed one.
+     *
+     * The scheduler claimed the replaced row before the metadata of the replacement was
+     * committed, so the compensation of the failed replacement could not give the previous
+     * registration back right away: the row belongs to the execution that claimed it, and that
+     * execution gives it back when it is done.
+     *
+     * A registration that is refused in the meantime - the row is still claimed - changed
+     * nothing: it may not publish an outcome for the registration that is in the database, and
+     * it may not take the information about the compensation with it.
+     *
+     * The order of the events is arranged, not waited for:
+     *
+     * - the worker of the blocker holds the only thread of the engine, so the scheduler can
+     *   not claim the replaced row before the test lets it;
+     * - the registration that follows announces itself before the claim, so the execution of
+     *   the claim finds it waiting;
+     * - the metadata write is released last, so the claim and the registration that follows
+     *   are both in flight when the registration fails.
+     */
+    @Test
+    fun `a refused registration does not destroy the compensation of a failed replacement`() =
+        runBlocking {
+            val writeGate = MetadataWriteGate(dataSource)
+            val backend = DurableJvmBackend(writeGate, testConfig(threads = 1)).also { backends += it }
+            val blockerStarted = CountDownLatch(1)
+            val blockerRelease = CountDownLatch(1)
+            val host = RecordingHost(
+                onExecute = { request ->
+                    if (request.taskId == "blocker") {
+                        blockerStarted.countDown()
+                        // The worker of the blocker holds the thread of the engine: the
+                        // scheduler can not claim the replaced row before it is released.
+                        blockerRelease.await()
+                    }
+                    WorkerResult.Success("done")
+                }
+            )
+            backend.start(host)
+
+            backend.enqueue(oneTime("blocker", workerKey = "blocker", delayMillis = 0)).value()
+            assertTrue(
+                blockerStarted.await(30, TimeUnit.SECONDS),
+                "the blocker did not take the thread of the engine"
+            )
+            backend.enqueue(
+                oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000)
+            ).value()
+            val before = rowOf("work-1")!!
+
+            writeGate.enabled = true
+            writeGate.failTheWrite = true
+            // The replacement is due at once: the scheduler claims it while its metadata is
+            // still being written.
+            val replacement = async(Dispatchers.IO) {
+                backend.enqueue(
+                    oneTime(
+                        "work-1",
+                        workerKey = "worker-b",
+                        delayMillis = 0,
+                        policy = ExistingPolicy.REPLACE
+                    )
+                )
+            }
+            assertTrue(
+                writeGate.awaitReached(),
+                "the metadata write of the replacement did not reach the gate"
+            )
+            // The registration that follows waits for the registration that is in flight. It
+            // announces itself before the scheduler claims the row, so that the execution of
+            // the claim finds it waiting for the registration that fails.
+            val refused = async(Dispatchers.Unconfined) {
+                backend.enqueue(
+                    oneTime(
+                        "work-1",
+                        workerKey = "worker-c",
+                        delayMillis = 0,
+                        policy = ExistingPolicy.REPLACE
+                    )
+                )
+            }
+            // The scheduler claims the replaced row: the execution of the claim waits for the
+            // registration that is in flight.
+            blockerRelease.countDown()
+            awaitCondition(description = "the scheduler to claim the replaced registration") {
+                rowOf("work-1")?.picked == true
+            }
+            writeGate.release()
+            val result = replacement.await()
+            assertIs<BackendResult.Failure>(result, "the failed replacement was a success: \$result")
+
+            // The row is still claimed: the registration that follows is refused, and it did
+            // not change the registration that is in the database.
+            val refusal = refused.await()
+            assertIs<BackendResult.Rejected>(refusal, "the registration was not refused: \$refusal")
+            assertEquals(
+                RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
+                (refusal as BackendResult.Rejected).reason,
+                "the registration was refused for another reason"
+            )
+
+            // The execution of the failed replacement gives the previous registration back:
+            // the refused registration did not take that information with it.
+            awaitCondition(description = "the previous registration to be given back") {
+                val row = rowOf("work-1")
+                row != null &&
+                    payloadOf(row).workerKey == "worker-a" &&
+                    row.executionTimeMillis == before.executionTimeMillis
+            }
+            assertEquals(0, host.countOf("work-1"), "the worker of the failed replacement ran")
             assertEquals(
                 "worker-a",
                 store.metaOf("work-1")?.workerKey,
