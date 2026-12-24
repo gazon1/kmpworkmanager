@@ -9,6 +9,7 @@ import kotlinx.coroutines.CompletableDeferred
  * The waiters of one execution share one deferred: several callers that await the same
  * execution get the same answer, and one of them leaving changes nothing for the others.
  */
+@Suppress("TooManyFunctions") // Publication and waiter notification have separate lock boundaries.
 internal class NativeOutcomeRegistry(private val lock: Any) {
     private val outcomes = LinkedHashMap<String, ExecutionOutcome>()
     private val waiters = LinkedHashMap<String, CompletableDeferred<ExecutionOutcome>>()
@@ -42,14 +43,18 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
      * outcome may be replaced by a reported one: the report of the worker knows more than
      * the state of the WorkManager work does.
      *
-     * Returns the outcome the execution stands for.
+     * Delivers the report outside the runtime lock, where a resumed caller can take the store's transition lock.
      */
-    fun publish(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome = synchronized(lock) {
+    fun publish(executionId: String, outcome: ExecutionOutcome) {
+        prepareOutcome(executionId, outcome)?.invoke()
+    }
+
+    /** Records a report atomically with slot changes and leaves notification to the caller. */
+    fun prepareOutcome(executionId: String, outcome: ExecutionOutcome): (() -> Unit)? = synchronized(lock) {
         val known = outcomes[executionId]
         val published = if (known == null || derived.remove(executionId)) outcome else known
         outcomes[executionId] = published
         trim()
-        waiters.remove(executionId)?.complete(published)
         // The outcome is terminal: the identity of the execution does not have to be
         // tracked any more, and the report that reaches it now is the authoritative one.
         derived.remove(executionId)
@@ -58,7 +63,7 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         // of every execution it ever ran - the retention of the outcomes would bound one
         // collection and leave the others growing.
         forgetTracking(executionId)
-        published
+        waiters.remove(executionId)?.let { waiter -> { waiter.complete(published) } }
     }
 
     /**
@@ -69,19 +74,20 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
      * worker did not report (because the process died, for example). A fallback therefore
      * never overwrites a report - it only fills a gap.
      */
-    fun publishDerived(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome =
-        synchronized(lock) {
-            outcomes[executionId]?.let { return@synchronized it }
-            if (closed || executionId in ownedExecutions) return@synchronized ExecutionOutcome.Unknown
+    fun publishDerived(executionId: String, outcome: ExecutionOutcome, unlessKnown: Boolean = false) {
+        val waiter = synchronized(lock) {
+            if (closed || executionId in outcomes || executionId in ownedExecutions) return
+            if (unlessKnown && executionId in knownExecutions) return
             if (outcome != ExecutionOutcome.Unknown) {
                 outcomes[executionId] = outcome
                 derived += executionId
                 trim()
             }
             forgetTracking(executionId)
-            waiters.remove(executionId)?.complete(outcome)
-            outcome
+            waiters.remove(executionId)
         }
+        waiter?.complete(outcome)
+    }
 
     private fun forgetTracking(executionId: String) {
         knownExecutions.remove(executionId)
@@ -104,6 +110,8 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
 
     /** The shared deferred of the waiters of an execution. */
     fun waiterFor(executionId: String): CompletableDeferred<ExecutionOutcome> = synchronized(lock) {
+        outcomes[executionId]?.let { return@synchronized CompletableDeferred(it) }
+        if (closed) return@synchronized CompletableDeferred(ExecutionOutcome.Unknown)
         waiters.getOrPut(executionId) { CompletableDeferred() }
     }
 
@@ -120,7 +128,7 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     fun isOwned(executionId: String): Boolean = synchronized(lock) { executionId in ownedExecutions }
 
     /** Marks the identity as watched; returns false when it was watched already. */
-    fun markWatched(executionId: String): Boolean = synchronized(lock) { watched.add(executionId) }
+    fun markWatched(executionId: String): Boolean = synchronized(lock) { !closed && watched.add(executionId) }
 
     /**
      * The size of the records of this registry.
@@ -138,17 +146,23 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     }
 
     /** Closes observation and releases waiters whose execution can still be recovered with Unknown. */
-    fun completeAll(outcome: ExecutionOutcome, recoverable: Set<String>) = synchronized(lock) {
-        closed = true
-        knownExecutions.filter { it !in recoverable && it !in outcomes }.forEach { publish(it, outcome) }
-        val pending = waiters.toMap()
-        waiters.clear()
-        knownExecutions.clear()
-        ownedExecutions.clear()
-        watched.clear()
-        pending.forEach { (id, waiter) ->
-            waiter.complete(if (id in recoverable) ExecutionOutcome.Unknown else outcome)
+    fun completeAll(outcome: ExecutionOutcome, recoverable: Set<String>) {
+        val deliveries = synchronized(lock) {
+            closed = true
+            val terminal = knownExecutions.filter { it !in recoverable && it !in outcomes }
+                .mapNotNull { prepareOutcome(it, outcome) }
+            val pending = waiters.map { (id, waiter) ->
+                val answer = if (id in recoverable) ExecutionOutcome.Unknown else outcome
+                val deliver: () -> Unit = { waiter.complete(answer) }
+                deliver
+            }
+            waiters.clear()
+            knownExecutions.clear()
+            ownedExecutions.clear()
+            watched.clear()
+            terminal + pending
         }
+        deliveries.forEach { it() }
     }
 
     companion object {

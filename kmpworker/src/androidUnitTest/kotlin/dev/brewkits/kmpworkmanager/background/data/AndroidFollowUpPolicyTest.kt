@@ -57,7 +57,7 @@ class AndroidFollowUpPolicyTest {
 
     @Test
     fun `a dropped follow-up is not restored by a concurrent write`() {
-        val store = NativeExecutionStore(context, Any())
+        val store = NativeExecutionStore(context)
         // The reservation and the drop are two writes of the same state. They are ordered
         // by the lock that every change of the state holds, and they are written by the
         // one writer of the store - so a write that carries an older snapshot of the state
@@ -75,7 +75,7 @@ class AndroidFollowUpPolicyTest {
 
         // The reservation is on disk: it is the durable half of the hand-over.
         val reserved = assertNotNull(
-            NativeExecutionStore(context, Any()).followUp("task"),
+            NativeExecutionStore(context).followUp("task"),
             "the reservation of the follow-up was not persisted"
         )
 
@@ -85,7 +85,7 @@ class AndroidFollowUpPolicyTest {
         // The persisted state must not hold the dropped follow-up: a write that carries an
         // older snapshot of the state must never overwrite a newer one.
         assertNull(
-            NativeExecutionStore(context, Any()).followUp("task"),
+            NativeExecutionStore(context).followUp("task"),
             "a stale write restored the dropped follow-up"
         )
     }

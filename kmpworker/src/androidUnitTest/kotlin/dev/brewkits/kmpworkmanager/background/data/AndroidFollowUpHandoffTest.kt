@@ -24,6 +24,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -128,7 +130,7 @@ class AndroidFollowUpHandoffTest {
         )
 
         // A new process reads the persisted state: the reservation is there.
-        val reloaded = NativeExecutionStore(context, Any())
+        val reloaded = NativeExecutionStore(context)
         val found = assertNotNull(reloaded.followUp(TASK_ID), "the reservation was not persisted")
         assertEquals(FOLLOW_UP_ID, found.executionId)
         coordinator.close()
@@ -411,6 +413,100 @@ class AndroidFollowUpHandoffTest {
     }
 
     @Test
+    fun `a pending reservation commit leaves independent worker callbacks available`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.recovery.await()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+
+        val preferences = context.getSharedPreferences("kmp_execution_slots", Context.MODE_PRIVATE)
+        val writeStarted = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        coordinator.store.durableWrite = { encoded ->
+            writeStarted.countDown()
+            check(releaseWrite.await(15, TimeUnit.SECONDS))
+            preferences.edit().putString("state", encoded).commit()
+        }
+        val request = async(Dispatchers.Default) { coordinator.runNow(TASK_ID) }
+        try {
+            assertTrue(writeStarted.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+            val independentStart = FutureTask {
+                coordinator.onExecutionStarted("independent-task", GONE_ID, immediate = false)
+            }
+            Thread(independentStart, "independent-worker").apply { isDaemon = true; start() }
+            assertTrue(independentStart.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+            coordinator.onExecutionFinished("independent-task", GONE_ID, ExecutionOutcome.Succeeded("done"))
+            assertEquals(ExecutionOutcome.Succeeded("done"), coordinator.awaitExecution(ExecutionId(GONE_ID)))
+            assertNull(coordinator.store.followUp(TASK_ID))
+
+            val predecessor = coordinator.outcomes.waiterFor(RUNNING_ID)
+            val completion = async(Dispatchers.Default) {
+                coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("finished during commit"))
+            }
+            assertEquals(ExecutionOutcome.Succeeded("finished during commit"), predecessor.await())
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+            // A scheduled worker can acquire the slot while the reservation is still committing.
+            assertTrue(coordinator.onExecutionStarted(TASK_ID, "88888888-8888-8888-8888-888888888888", immediate = false))
+            releaseWrite.countDown()
+            val reservation = assertNotNull(assertIs<RunNowOutcome.Queued>(request.await()).executionId)
+            completion.await()
+            assertEquals(reservation.value, executionWorks(TASK_ID).single().id.toString())
+            assertFalse(coordinator.onExecutionStarted(TASK_ID, reservation.value, immediate = true))
+        } finally {
+            releaseWrite.countDown()
+            request.join()
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `coordinator close waits for reservation before committing its removal`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.recovery.await()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val preferences = context.getSharedPreferences("kmp_execution_slots", Context.MODE_PRIVATE)
+        val writeStarted = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val committed = mutableListOf<String?>()
+        coordinator.store.durableWrite = { encoded ->
+            writeStarted.countDown()
+            check(releaseWrite.await(15, TimeUnit.SECONDS))
+            preferences.edit().putString("state", encoded).commit().also {
+                committed += NativeExecutionStore(context).followUp(TASK_ID)?.executionId
+            }
+        }
+        val request = async(Dispatchers.Default) { coordinator.runNow(TASK_ID) }
+        try {
+            assertTrue(writeStarted.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+            val closeStarted = CountDownLatch(1)
+            val close = FutureTask {
+                closeStarted.countDown()
+                coordinator.close()
+            }
+            Thread(close, "close-coordinator").apply { isDaemon = true; start() }
+            assertTrue(closeStarted.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+            assertFalse(close.isDone)
+            val independent = FutureTask {
+                coordinator.onExecutionStarted("independent-task", GONE_ID, immediate = false)
+            }
+            Thread(independent, "independent-during-close").apply { isDaemon = true; start() }
+            assertTrue(independent.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+
+            releaseWrite.countDown()
+            val reservation = assertNotNull(assertIs<RunNowOutcome.Queued>(request.await()).executionId)
+            close.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            assertEquals(listOf(reservation.value, null), committed)
+            assertEquals(ExecutionOutcome.Cancelled, coordinator.awaitExecution(reservation))
+            assertNull(NativeExecutionStore(context).followUp(TASK_ID))
+        } finally {
+            releaseWrite.countDown()
+            request.join()
+            coordinator.close()
+        }
+    }
+
+    @Test
     fun `a claim that could not be written does not hand the follow-up to WorkManager`() = runTest {
         val coordinator = newCoordinator()
         coordinator.recovery.await()
@@ -431,7 +527,7 @@ class AndroidFollowUpHandoffTest {
 
             coordinator.store.durableWrite = null
             coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
-            assertNull(NativeExecutionStore(context, Any()).followUp(TASK_ID))
+            assertNull(NativeExecutionStore(context).followUp(TASK_ID))
             assertEquals(ExecutionOutcome.Cancelled, waiter.await())
         } finally {
             coordinator.close()
@@ -492,7 +588,7 @@ class AndroidFollowUpHandoffTest {
         var committed: NativeExecutionStore? = null
         first.store.awaitDurableWrite = { write, _ ->
             write.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS).also {
-                committed = NativeExecutionStore(context, Any())
+                committed = NativeExecutionStore(context)
             }
         }
 
@@ -561,7 +657,7 @@ class AndroidFollowUpHandoffTest {
         assertEquals(ExecutionOutcome.Unknown, waiter.await())
         assertEquals(ExecutionOutcome.Unknown, coordinator.awaitExecution(queued))
         assertNull(coordinator.outcomes.outcomeOf(queued.value), "Unknown was retained as a terminal outcome")
-        val restored = NativeExecutionStore(context, Any())
+        val restored = NativeExecutionStore(context)
         assertEquals(queued.value, restored.followUp(TASK_ID)?.executionId)
         restored.close()
     }
@@ -579,7 +675,7 @@ class AndroidFollowUpHandoffTest {
         try {
             coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
 
-            assertNull(NativeExecutionStore(context, Any()).followUp(TASK_ID))
+            assertNull(NativeExecutionStore(context).followUp(TASK_ID))
             assertEquals(
                 ExecutionOutcome.Skipped("The deadline of the follow-up passed"),
                 coordinator.awaitExecution(ExecutionId(FOLLOW_UP_ID))

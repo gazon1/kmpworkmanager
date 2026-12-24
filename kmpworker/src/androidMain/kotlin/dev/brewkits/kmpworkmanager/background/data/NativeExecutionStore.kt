@@ -12,6 +12,8 @@ import java.util.concurrent.Future
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** The preferences the reservations of the executions are stored in. */
 private const val PREFERENCES = "kmp_execution_slots"
@@ -47,9 +49,9 @@ private fun readState(preferences: SharedPreferences): PersistedState {
  * is coalesced and happens shortly after the last change. The follow-ups - which are rare
  * and which a process death would lose - are written at once.
  *
- * **Only the caller publishes a durable change.** It holds the lock while it waits for
- * the writer. The writer serializes disk operations and reads the latest published snapshot
- * for coalesced writes.
+ * State changes enter the transition lock before reading their base snapshot. The owner
+ * waits for the writer outside the state lock and publishes the result before releasing
+ * the transition lock. Readers can inspect the last published state during that wait.
  *
  * **The follow-ups are written durably.** A follow-up is rare, and a process death loses
  * it: the write that reserves it, the write that hands it over to WorkManager and the
@@ -59,28 +61,23 @@ private fun readState(preferences: SharedPreferences): PersistedState {
  * that is enqueued in a loop must not pay for a disk write every time.
  *
  * **The result comes from the completed write.** A diagnostic timeout warns about a slow
- * commit. The caller keeps the lock and waits for its result, even if interrupted, because
+ * commit. The caller retains the transition and waits for its result, even if interrupted, because
  * the writer can still commit the transition. A false result or exception leaves the
  * published snapshot intact.
  */
-@Suppress("TooManyFunctions") // Keep the state transitions and their writer under one lock.
-internal class NativeExecutionStore(
-    context: Context,
-    private val lock: Any
-) {
+@Suppress("TooManyFunctions") // Keep the persisted transitions and their writer in one store.
+internal class NativeExecutionStore(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val transitionLock = ReentrantLock(true)
+    private val stateLock = Any()
 
     private var state: PersistedState = readState(preferences)
 
-    /**
-     * The encoded state of the moment.
-     *
-     * The writer writes this string instead of taking the lock: a durable write waits for
-     * the writer while the lock is held, and a writer that needs the lock would deadlock
-     * with it. Only callers holding the lock can publish a new string.
-     */
-    @Volatile
+    /** The writer takes a snapshot of this value under the state lock before calling apply(). */
     private var encodedState: String = encodeState(state)
+
+    /** The sole commit in flight, from submission through publication of its result. */
+    private var pendingCommit: Future<Boolean>? = null
 
     /** The write of the registrations that is waiting for the last change to settle. */
     private var pendingWrite: ScheduledFuture<*>? = null
@@ -110,22 +107,33 @@ internal class NativeExecutionStore(
         if (timeoutMs == null) write.get() else write.get(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
+    /** Acquire outside the coordinator and state locks. Callers can group a decision and its writes. */
+    internal inline fun <T> inTransition(block: () -> T): T = transitionLock.withLock(block)
+
+    private fun snapshot(): PersistedState = synchronized(stateLock) { state }
+
     /** Registers a task, returning the follow-up removed by replacement or null on failure. */
-    fun register(taskId: String, task: RegisteredTask): List<PersistedFollowUp>? = synchronized(lock) {
+    fun register(taskId: String, task: RegisteredTask): List<PersistedFollowUp>? = inTransition {
+        if (writer.isShutdown) return@inTransition null
+        val current = snapshot()
         val previous = generation(taskId)
         val issued = maxOf(previous, task.generation)
         val replaces = issued > previous
-        if (!replaces && taskId in blockedTasks) return@synchronized null
-        val newState = state.copy(
-            registrations = state.registrations + (taskId to task.toPersisted()),
-            generations = state.generations + (taskId to issued)
+        val blocked = isBlocked(taskId)
+        if (!replaces && blocked) return@inTransition null
+        val newState = current.copy(
+            registrations = current.registrations + (taskId to task.toPersisted()),
+            generations = current.generations + (taskId to issued)
         )
-        if (replaces && (taskId in state.followUps || taskId in blockedTasks)) {
-            return@synchronized persistRemoval(newState.copy(followUps = state.followUps - taskId), setOf(taskId))
+        if (replaces && (taskId in current.followUps || blocked)) {
+            return@inTransition persistRemoval(newState.copy(followUps = current.followUps - taskId), setOf(taskId))
         }
-        state = newState
-        encodedState = encodeState(newState)
-        scheduleRegistrationWrite()
+        val encoded = encodeState(newState)
+        synchronized(stateLock) {
+            state = newState
+            encodedState = encoded
+            scheduleRegistrationWrite()
+        }
         emptyList()
     }
 
@@ -135,25 +143,24 @@ internal class NativeExecutionStore(
     }
 
     private fun writePublishedState() {
-        preferences.edit().putString(STATE_KEY, encodedState).apply()
+        val encoded = synchronized(stateLock) { encodedState }
+        preferences.edit().putString(STATE_KEY, encoded).apply()
     }
 
     /** Confirms the published snapshot before a handoff that otherwise needs no new commit. */
-    fun confirmSnapshot(): Boolean = synchronized(lock) {
-        !snapshotNeedsConfirmation || persist(state)
+    fun confirmSnapshot(): Boolean = inTransition {
+        val unconfirmed = synchronized(stateLock) { state.takeIf { snapshotNeedsConfirmation } }
+        unconfirmed == null || persist(unconfirmed)
     }
 
-    fun isBlocked(taskId: String): Boolean = synchronized(lock) { taskId in blockedTasks }
+    fun isBlocked(taskId: String): Boolean = synchronized(stateLock) { taskId in blockedTasks }
 
     /** Every registration this process knows. */
-    fun registrations(): Map<String, RegisteredTask> = synchronized(lock) {
-        state.registrations.mapValues { it.value.toRegisteredTask() }
-    }
+    fun registrations(): Map<String, RegisteredTask> =
+        snapshot().registrations.mapValues { it.value.toRegisteredTask() }
 
     /** The registration of a task, if this process knows it. */
-    fun registration(taskId: String): RegisteredTask? = synchronized(lock) {
-        state.registrations[taskId]?.toRegisteredTask()
-    }
+    fun registration(taskId: String): RegisteredTask? = snapshot().registrations[taskId]?.toRegisteredTask()
 
     /**
      * The generation that was issued last for a task.
@@ -163,8 +170,9 @@ internal class NativeExecutionStore(
      * as well, and it never moves back - a worker of an old lifecycle can therefore never
      * be mistaken for a worker of a new one. Zero means that the task was never registered.
      */
-    fun generation(taskId: String): Long = synchronized(lock) {
-        state.generations[taskId] ?: state.registrations[taskId]?.generation ?: 0L
+    fun generation(taskId: String): Long {
+        val current = snapshot()
+        return current.generations[taskId] ?: current.registrations[taskId]?.generation ?: 0L
     }
 
     /**
@@ -176,21 +184,22 @@ internal class NativeExecutionStore(
      * registration that comes after it. The generation never moves back, not even when the
      * task is registered again.
      */
-    fun cancelRegistrations(taskIds: Collection<String>): List<PersistedFollowUp>? = synchronized(lock) {
+    fun cancelRegistrations(taskIds: Collection<String>): List<PersistedFollowUp>? = inTransition {
         val ids = taskIds.toSet()
-        if (ids.isEmpty()) return@synchronized emptyList()
-        val registrations = state.registrations.mapValues { (taskId, task) ->
+        if (ids.isEmpty()) return@inTransition emptyList()
+        val current = snapshot()
+        val registrations = current.registrations.mapValues { (taskId, task) ->
             if (taskId in ids) task.copy(cancelled = true) else task
         }
-        val generations = state.generations.toMutableMap()
+        val generations = current.generations.toMutableMap()
         ids.forEach { taskId ->
-            val registration = state.registrations[taskId] ?: return@forEach
+            val registration = current.registrations[taskId] ?: return@forEach
             if (!registration.cancelled) {
                 generations[taskId] = (generations[taskId] ?: registration.generation) + 1L
             }
         }
         persistRemoval(
-            state.copy(registrations = registrations, generations = generations, followUps = state.followUps - ids),
+            current.copy(registrations = registrations, generations = generations, followUps = current.followUps - ids),
             ids
         )
     }
@@ -203,8 +212,9 @@ internal class NativeExecutionStore(
      * lost. The caller learns whether the reservation is durable - a follow-up that is not
      * durable was not accepted.
      */
-    fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp): Boolean = synchronized(lock) {
-        taskId !in blockedTasks && persist(state.copy(followUps = state.followUps + (taskId to followUp)))
+    fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp): Boolean = inTransition {
+        val current = snapshot()
+        !isBlocked(taskId) && persist(current.copy(followUps = current.followUps + (taskId to followUp)))
     }
 
     /**
@@ -213,7 +223,7 @@ internal class NativeExecutionStore(
      * The reservation stays in the store until WorkManager has taken its work: it is the
      * durable half of the handoff, and a process that dies in between finds it again.
      */
-    fun followUp(taskId: String): PersistedFollowUp? = synchronized(lock) { state.followUps[taskId] }
+    fun followUp(taskId: String): PersistedFollowUp? = snapshot().followUps[taskId]
 
     /**
      * Every follow-up the store knows, by the task it belongs to.
@@ -221,7 +231,7 @@ internal class NativeExecutionStore(
      * A reservation stays in the store until WorkManager has taken its work: it is the
      * durable half of the handoff, and a process that dies in between finds it again.
      */
-    fun followUps(): Map<String, PersistedFollowUp> = synchronized(lock) { state.followUps.toMap() }
+    fun followUps(): Map<String, PersistedFollowUp> = snapshot().followUps.toMap()
 
     /**
      * Claims the reservation of a task for its transfer to WorkManager.
@@ -235,15 +245,16 @@ internal class NativeExecutionStore(
      * taken over.
      */
     fun claimTransfer(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean = false): TransferClaim =
-        synchronized(lock) {
-            if (taskId in blockedTasks) return@synchronized TransferClaim.REFUSED
-            val current = state.followUps[taskId] ?: return@synchronized TransferClaim.REFUSED
-            if (current.executionId != followUp.executionId) return@synchronized TransferClaim.REFUSED
+        inTransition {
+            if (isBlocked(taskId)) return@inTransition TransferClaim.REFUSED
+            val base = snapshot()
+            val current = base.followUps[taskId] ?: return@inTransition TransferClaim.REFUSED
+            if (current.executionId != followUp.executionId) return@inTransition TransferClaim.REFUSED
             when {
                 current.state == FollowUpState.RESERVED -> {
                     val claimed = persist(
-                        state.copy(
-                            followUps = state.followUps + (taskId to current.copy(state = FollowUpState.TRANSFERRING))
+                        base.copy(
+                            followUps = base.followUps + (taskId to current.copy(state = FollowUpState.TRANSFERRING))
                         ),
                     )
                     if (claimed) TransferClaim.CLAIMED else TransferClaim.FAILED
@@ -262,10 +273,11 @@ internal class NativeExecutionStore(
      * The removal is the last step of the handoff, and it is durable: a process that dies
      * after it finds no reservation and no work to recover.
      */
-    fun completeTransfer(taskId: String, executionId: String): Boolean = synchronized(lock) {
-        val current = state.followUps[taskId] ?: return@synchronized true
-        if (current.executionId != executionId) return@synchronized true
-        taskId !in blockedTasks && persist(state.copy(followUps = state.followUps - taskId))
+    fun completeTransfer(taskId: String, executionId: String): Boolean = inTransition {
+        val base = snapshot()
+        val current = base.followUps[taskId] ?: return@inTransition true
+        if (current.executionId != executionId) return@inTransition true
+        !isBlocked(taskId) && persist(base.copy(followUps = base.followUps - taskId))
     }
 
     /**
@@ -281,22 +293,18 @@ internal class NativeExecutionStore(
     fun dropFollowUps(
         taskIds: Collection<String>? = null,
         executionId: String? = null
-    ): List<PersistedFollowUp>? = synchronized(lock) {
-        val ids = state.followUps.filter { (taskId, followUp) ->
+    ): List<PersistedFollowUp>? = inTransition {
+        val current = snapshot()
+        val ids = current.followUps.filter { (taskId, followUp) ->
             (taskIds == null || taskId in taskIds) && (executionId == null || followUp.executionId == executionId)
         }.keys
-        if (ids.isEmpty()) return@synchronized emptyList()
-        persistRemoval(state.copy(followUps = state.followUps - ids), ids)
+        if (ids.isEmpty()) return@inTransition emptyList()
+        persistRemoval(current.copy(followUps = current.followUps - ids), ids)
     }
 
     private fun persistRemoval(newState: PersistedState, taskIds: Set<String>): List<PersistedFollowUp>? {
-        val removed = taskIds.mapNotNull(state.followUps::get)
-        if (!persist(newState)) {
-            blockedTasks += taskIds
-            return null
-        }
-        blockedTasks -= taskIds
-        return removed
+        val removed = taskIds.mapNotNull(snapshot().followUps::get)
+        return if (persist(newState, taskIds)) removed else null
     }
 
     /**
@@ -307,41 +315,35 @@ internal class NativeExecutionStore(
      * this way is written soon - the write that follows the last change carries it.
      */
     fun close() {
-        synchronized(lock) {
-            if (writer.isShutdown) return
-            pendingWrite?.cancel(false)
-            pendingWrite = null
-            val flush = writer.submit(::writePublishedState)
-            writer.shutdown()
-            runCatching { flush.get(DURABLE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.onFailure { cause ->
-                if (cause is InterruptedException) Thread.currentThread().interrupt()
-                Logger.w(LogTags.SCHEDULER, "The registrations could not be flushed: " + cause.message)
+        val flush = inTransition {
+            synchronized(stateLock) {
+                if (writer.isShutdown) return
+                pendingWrite?.cancel(false)
+                pendingWrite = null
+                writer.submit(::writePublishedState).also { writer.shutdown() }
             }
+        }
+        runCatching { flush.get(DURABLE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.onFailure { cause ->
+            if (cause is InterruptedException) Thread.currentThread().interrupt()
+            Logger.w(LogTags.SCHEDULER, "The registrations could not be flushed: " + cause.message)
         }
     }
 
     /**
-     * Writes the state durably and publishes it when the platform confirms it. The lock is
-     * held.
-     *
-     * A durable change waits until the state is on disk: the write runs on the writer
-     * thread - the caller does no disk I/O - and the caller waits for its result. A
-     * follow-up that is handed to WorkManager has to be durable before WorkManager knows
-     * about it, or a crash in between loses it.
-     *
-     * The writer thread does not take the lock: it writes the encoded state of the moment,
-     * which every change keeps up to date. A writer that needed the lock would deadlock
-     * with the durable write, which waits for the writer while the lock is held.
+     * Called by the transition owner. The writer shares the state lock for reading the
+     * coalesced snapshot, so I/O and waiting for its result both happen outside that lock.
      */
-    private fun persist(newState: PersistedState): Boolean {
-        if (writer.isShutdown) return false
-        // A queued coalesced write could otherwise run between commit and publication.
-        // A coalesced write already in progress finishes before the durable write starts.
-        pendingWrite?.cancel(false)
-        pendingWrite = null
+    private fun persist(newState: PersistedState, removedTasks: Set<String> = emptySet()): Boolean {
         val encoded = encodeState(newState)
-        val write = writer.submit<Boolean> {
-            durableWrite?.invoke(encoded) ?: preferences.edit().putString(STATE_KEY, encoded).commit()
+        val write = synchronized(stateLock) {
+            if (writer.isShutdown) return false
+            check(pendingCommit == null)
+            // Any coalesced write already running finishes ahead of this commit on the writer.
+            pendingWrite?.cancel(false)
+            pendingWrite = null
+            writer.submit<Boolean> {
+                durableWrite?.invoke(encoded) ?: preferences.edit().putString(STATE_KEY, encoded).commit()
+            }.also { pendingCommit = it }
         }
         val written = try {
             waitForCommit(write)
@@ -349,17 +351,22 @@ internal class NativeExecutionStore(
             Logger.w(LogTags.SCHEDULER, "The reservations could not be written: " + cause.cause?.message)
             false
         }
-        if (!written) {
-            snapshotNeedsConfirmation = true
-            // The published registrations may still need their coalesced write.
-            scheduleRegistrationWrite()
-            Logger.w(LogTags.SCHEDULER, "The reservations could not be written to disk")
-            return false
+        synchronized(stateLock) {
+            check(pendingCommit === write)
+            if (written) {
+                state = newState
+                encodedState = encoded
+                snapshotNeedsConfirmation = false
+                blockedTasks -= removedTasks
+            } else {
+                snapshotNeedsConfirmation = true
+                blockedTasks += removedTasks
+                scheduleRegistrationWrite()
+            }
+            pendingCommit = null
         }
-        state = newState
-        encodedState = encoded
-        snapshotNeedsConfirmation = false
-        return true
+        if (!written) Logger.w(LogTags.SCHEDULER, "The reservations could not be written to disk")
+        return written
     }
 
     private fun waitForCommit(write: Future<Boolean>): Boolean {
