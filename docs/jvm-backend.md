@@ -9,6 +9,12 @@ dependencies {
 }
 ```
 
+> **A durable variant exists.** `kmpworker-jvm-durable` is a **separate, opt-in** artifact that
+> persists its registrations in a database the caller owns and reconciles them when the
+> application starts again. It implements the same SPI, it does not change this backend, and
+> its guarantees are its own - see [the durable JVM backend](jvm-durable-backend.md) and
+> [ADR-003](decisions/2026-12-24-durable-jvm-backend.md).
+
 ## In-process semantics
 
 **Everything this backend schedules dies with the JVM process.** There is no schedule file, no
@@ -227,6 +233,8 @@ can never run. The backend never cancels the caller's scope itself.
 
 ## See also
 
+- [The durable JVM backend](jvm-durable-backend.md) - the opt-in backend that persists its
+  registrations in a caller-owned database.
 - [Module README](../kmpworker-jvm/README.md) - coordinates, usage, samples.
 - [Core SPI and runtime](../kmpworker-core/README.md) - the contract this backend implements.
 - [SPI ADR](decisions/2026-12-23-platform-backend-spi.md) - why the capability contract exists.

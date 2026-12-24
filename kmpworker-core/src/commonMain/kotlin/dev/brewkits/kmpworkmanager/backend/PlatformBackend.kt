@@ -10,6 +10,18 @@ import kotlinx.coroutines.flow.Flow
 fun interface BackendExecutionHost {
     /** Resolves, executes and closes a runtime-registered worker. Cancellation propagates. */
     suspend fun execute(request: BackendExecutionRequest): WorkerResult
+
+    /**
+     * Whether the host can resolve [workerKey].
+     *
+     * A backend that recovers persisted work after a process death needs to know whether the
+     * worker of a registration still exists: a work item whose worker key was renamed is
+     * **unresolved work**, not work to run blindly and not work to drop.
+     *
+     * The default is `true`: a host that cannot answer the question says nothing, and the
+     * backend then discovers a missing worker when the first execution fails.
+     */
+    fun supports(workerKey: String): Boolean = true
 }
 
 fun interface BackendLogger {

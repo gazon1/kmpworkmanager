@@ -1,11 +1,13 @@
+@file:OptIn(InternalKmpWorkManagerApi::class)
+
 package dev.brewkits.kmpworkmanager.jvm
 
 import dev.brewkits.kmpworkmanager.backend.BackendLogger
-import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
 import dev.brewkits.kmpworkmanager.background.domain.RecurrenceCalculator
 import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
@@ -15,7 +17,6 @@ import dev.brewkits.kmpworkmanager.background.domain.kind
 import dev.brewkits.kmpworkmanager.utils.Logger
 import java.time.Clock
 import java.util.UUID
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -23,8 +24,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,20 +31,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
 /** Runs one worker attempt. The backend supplies the implementation; the engine owns the loop. */
-internal fun interface JvmTaskRunner {
+@InternalKmpWorkManagerApi
+fun interface JvmTaskRunner {
     suspend fun run(taskId: String, workerKey: String, inputJson: String?, attempt: Int): WorkerResult
 }
 
 /** The internal schedule model of the engine: one shape for every trigger the SPI offers. */
-internal sealed interface JvmSchedule {
+@InternalKmpWorkManagerApi
+sealed interface JvmSchedule {
     /** Runs once, [delayMs] after the schedule was armed. */
+    @InternalKmpWorkManagerApi
     data class OneShot(val delayMs: Long) : JvmSchedule
 
     /**
@@ -57,6 +57,7 @@ internal sealed interface JvmSchedule {
      * delay before the very first run, and [runImmediately] says whether that first run may
      * happen at once or has to wait for the first period.
      */
+    @InternalKmpWorkManagerApi
     data class Periodic(
         val intervalMs: Long,
         val flexMs: Long? = null,
@@ -93,6 +94,7 @@ internal sealed interface JvmSchedule {
      * was asleep for a day runs the task once at the next boundary - the missed occurrences
      * are not replayed.
      */
+    @InternalKmpWorkManagerApi
     data class Recurrence(val rule: RecurrenceRule, val zone: TimeZone) : JvmSchedule
 }
 
@@ -102,16 +104,25 @@ internal sealed interface JvmSchedule {
  * The constraints and the deadline belong to *this* worker: a chain is not a bag of
  * settings, and the step that carries the constraint is the one that has to honour it.
  */
-internal data class JvmChainStep(
+@InternalKmpWorkManagerApi
+data class JvmChainStep(
     val workerKey: String,
     val inputJson: String? = null,
     val constraints: Constraints = Constraints(),
     val deadlineMs: Long? = null,
-    val mergeOutputFromPreviousStep: Boolean = false
+    val mergeOutputFromPreviousStep: Boolean = false,
+    /**
+     * Whether this step may be started again from the beginning after an interrupted execution.
+     *
+     * The flag travels with the step: a chain that is recovered after a process death replays
+     * only the steps that may be repeated, and reports the others as interrupted.
+     */
+    val isIdempotent: Boolean = true
 )
 
 /** Everything the engine needs to run one task. */
-internal sealed interface JvmTaskPlan {
+@InternalKmpWorkManagerApi
+sealed interface JvmTaskPlan {
     val id: String
     val schedule: JvmSchedule
     val tags: Set<String>
@@ -121,7 +132,8 @@ internal sealed interface JvmTaskPlan {
     val workerKeys: List<String>
 }
 
-internal data class JvmSinglePlan(
+@InternalKmpWorkManagerApi
+data class JvmSinglePlan(
     override val id: String,
     val workerKey: String,
     val inputJson: String?,
@@ -129,17 +141,42 @@ internal data class JvmSinglePlan(
     val constraints: Constraints,
     override val tags: Set<String>,
     override val deadlineEpochMillis: Long?,
-    override val policy: ExistingPolicy
+    override val policy: ExistingPolicy,
+    /**
+     * Whether this work may be started again from the beginning after an interrupted execution.
+     *
+     * Non-idempotent work is never replayed blindly after a process death.
+     */
+    val isIdempotent: Boolean = true
 ) : JvmTaskPlan {
     override val workerKeys: List<String> get() = listOf(workerKey)
 }
 
-internal data class JvmChainPlan(
+@InternalKmpWorkManagerApi
+data class JvmChainPlan(
     override val id: String,
     val steps: List<List<JvmChainStep>>,
     override val tags: Set<String>,
     override val deadlineEpochMillis: Long?,
-    override val policy: ExistingPolicy
+    override val policy: ExistingPolicy,
+    /**
+     * The index of the first stage of [steps] in the **original** chain.
+     *
+     * A chain that is recovered after a process death does not start at its first stage: it
+     * starts at the stage its checkpoint names. The index of that stage in the original chain
+     * is what the checkpoint counts, so the plan has to carry it: an index that is relative to
+     * [steps] would restart the chain at the wrong stage after the second restart.
+     */
+    val firstStepIndex: Int = 0,
+    /**
+     * The output of the stage before [steps] - the output a checkpoint restored.
+     *
+     * The stage that follows a stage with `mergeOutputFromPreviousStep` needs the output of
+     * its predecessor. After a process death that output is not in memory any more, so it is
+     * restored from the checkpoint and handed to the plan: the stage then sees the same input
+     * it would have seen without the interruption.
+     */
+    val previousOutput: JsonObject? = null
 ) : JvmTaskPlan {
     // A chain is a one-shot: it runs its steps in order and then finishes.
     override val schedule: JvmSchedule get() = JvmSchedule.OneShot(0)
@@ -183,10 +220,18 @@ internal class JvmTaskEngine(
     private val runner: JvmTaskRunner,
     private val defaultMaxRetries: Int = DEFAULT_MAX_RETRIES,
     private val historyLimit: Int = HISTORY_LIMIT
-) {
+) : JvmSchedulingDriver {
     private val lock = Any()
     private val entries = LinkedHashMap<String, Entry>()
     private val records = ArrayDeque<ExecutionRecord>()
+
+    /**
+     * The shared worker execution and chain orchestration policy.
+     *
+     * The engine owns *when* a task runs; the executor owns *how* it runs. The durable driver
+     * runs the very same executor, so a chain behaves identically in both drivers.
+     */
+    private val executor = JvmWorkExecutor(runner, clock, logger, defaultMaxRetries)
 
     /** Set by [close]; a closed engine accepts no new task. */
     @Volatile
@@ -332,6 +377,15 @@ internal class JvmTaskEngine(
     }
 
     /**
+     * The driver seam: arms [plan] under its id.
+     *
+     * The in-process driver keeps the existing behaviour of [schedule] unchanged - the seam
+     * exists so that the durable driver can offer the same operations, not so that this one
+     * could change.
+     */
+    override fun register(plan: JvmTaskPlan): Boolean = schedule(plan)
+
+    /**
      * Arms [plan] under its id. The lock is held.
      *
      * Returns the job that runs the plan, or null when the registration was refused - which
@@ -399,7 +453,7 @@ internal class JvmTaskEngine(
     // ── Cancellation ──────────────────────────────────────────────────────────────
 
     /** Cancels the loop of [id] and any immediate run in flight. Returns false if unknown. */
-    fun cancel(id: String): Boolean {
+    override fun cancel(id: String): Boolean {
         var found = false
         val jobs = synchronized(lock) {
             val entry = entries[id]
@@ -414,10 +468,15 @@ internal class JvmTaskEngine(
         return found
     }
 
-    /** Cancels every registered task. */
-    fun cancelAll() {
-        val jobs = synchronized(lock) { entries.values.flatMap { cancelLocked(it) } }
+    /** Cancels every registered task. Returns how many were cancelled. */
+    override fun cancelAll(): Int {
+        var count = 0
+        val jobs = synchronized(lock) {
+            count = entries.size
+            entries.values.flatMap { cancelLocked(it) }
+        }
         jobs.forEach { it.cancel() }
+        return count
     }
 
     /**
@@ -428,7 +487,7 @@ internal class JvmTaskEngine(
      * carried the tag at the moment of the transition - and not the registration that
      * replaced it afterwards.
      */
-    fun cancelByTag(tag: String): Int {
+    override fun cancelByTag(tag: String): Int {
         var count = 0
         val jobs = synchronized(lock) {
             val matching = entries.values.filter { tag in it.plan.tags }
@@ -445,7 +504,7 @@ internal class JvmTaskEngine(
      * The selection and the transition happen in one critical section, exactly like
      * [cancelByTag].
      */
-    fun cancelByWorkerKey(workerKey: String): Int {
+    override fun cancelByWorkerKey(workerKey: String): Int {
         var count = 0
         val jobs = synchronized(lock) {
             val matching = entries.values.filter { workerKey in it.plan.workerKeys }
@@ -663,6 +722,23 @@ internal class JvmTaskEngine(
         synchronized(lock) { records.clear() }
     }
 
+    /**
+     * The work that is due right now.
+     *
+     * The in-process driver triggers itself: every task owns a coroutine that waits for its own
+     * due time, so there is no queue to poll and nothing to report here. A durable driver polls
+     * a persistent store and answers this question with the rows whose due time has passed.
+     */
+    override fun dueWork(nowEpochMillis: Long): List<JvmWorkDescription> = emptyList()
+
+    /** The state of this driver, for a diagnostic report. */
+    override fun diagnostics(): JvmDriverDiagnostics = synchronized(lock) {
+        JvmDriverDiagnostics(
+            driverName = DRIVER_NAME,
+            registeredWorkCount = entries.size
+        )
+    }
+
     // ── Lifecycle ─────────────────────────────────────────────────────────────────
 
     /**
@@ -671,7 +747,7 @@ internal class JvmTaskEngine(
      * Only backend-owned work is cancelled: the scope this engine runs in belongs to the
      * backend, and a scope handed in by the caller is never cancelled here.
      */
-    suspend fun close() {
+    override suspend fun close() {
         val jobs = synchronized(lock) {
             // The engine is closed from here on: a task registered concurrently with the close
             // must not start a loop that nobody would ever cancel.
@@ -964,188 +1040,14 @@ internal class JvmTaskEngine(
     }
 
     /**
-     * Runs the work behind the plan, converting a throw into a failure result.
+     * Runs the work behind the plan through the shared execution policy.
      *
-     * A throw here must not reach the loop: the loop would die and the task would be dead for
-     * the rest of the session with no trace anywhere.
+     * The executor owns the retry decision, the chain orchestration and the deadline handling;
+     * the engine owns the loop around it. A throw inside the worker is converted into a failure
+     * result there, so it never reaches this loop.
      */
-    private suspend fun runGuarded(plan: JvmTaskPlan, attempt: Int): RunOutcome = try {
-        when (plan) {
-            is JvmSinglePlan -> RunOutcome(runner.run(plan.id, plan.workerKey, plan.inputJson, attempt))
-            is JvmChainPlan -> runChain(plan)
-        }
-    } catch (cause: CancellationException) {
-        throw cause
-    } catch (cause: @Suppress("TooGenericExceptionCaught") Exception) {
-        log(Logger.Level.ERROR, "Task ${plan.id} failed", cause)
-        RunOutcome(WorkerResult.Failure(cause.message ?: "Task ${plan.id} failed"))
-    }
-
-    /**
-     * Runs the chain steps in order; the workers of one step run in parallel.
-     *
-     * Every worker is retried on its own - see [runChainWorker] - so a worker that asks for a
-     * retry does not make the workers that already succeeded run again. A step whose worker
-     * was past its deadline is skipped, and the steps that depend on it do not run.
-     */
-    private suspend fun runChain(plan: JvmChainPlan): RunOutcome {
-        var previousOutput: JsonObject? = null
-        var retries = 0
-        plan.steps.forEachIndexed { index, stage ->
-            // Which workers of this stage may still start? A worker whose deadline has passed
-            // must not run at all - but the others of the same stage still may.
-            val runnable = stage.filterNot { isExpired(it.deadlineMs) }
-            val skipped = stage.size - runnable.size
-            val outcomes = runStage(plan, runnable, previousOutput)
-            retries += outcomes.sumOf { it.retries }
-            if (outcomes.any { it.deadlineExceeded }) {
-                // A worker of this stage got past its deadline while it was retrying: it is
-                // skipped, not failed, and the stages that depend on it do not run either.
-                return deadlineOutcome(index, retries)
-            }
-            val failure = outcomes.firstOrNull { it.result is WorkerResult.Failure }
-            if (failure != null) {
-                val failed = failure.result as WorkerResult.Failure
-                // The step that failed is reported, not the first step of the chain: a chain
-                // that breaks in its third step has two completed steps, and the history has
-                // to say so.
-                return RunOutcome(
-                    WorkerResult.Failure(failed.message),
-                    failedStep = index,
-                    completedSteps = index,
-                    retries = retries
-                )
-            }
-            if (skipped > 0) {
-                // A worker of this stage was past its deadline: the stage did not complete,
-                // and the steps that depend on it must not run either.
-                return deadlineOutcome(index, retries)
-            }
-            previousOutput = outcomes
-                .mapNotNull { (it.result as? WorkerResult.Success)?.data }
-                .firstOrNull()
-        }
-        return RunOutcome(
-            WorkerResult.Success("Chain ${plan.id} completed"),
-            completedSteps = plan.steps.size,
-            retries = retries
-        )
-    }
-
-    /**
-     * The outcome of a chain that stops at a deadline.
-     *
-     * A worker that was past its deadline is skipped, not failed: the chain ends with
-     * [ExecutionStatus.SKIPPED], and the steps that depend on it do not run.
-     */
-    private fun deadlineOutcome(index: Int, retries: Int) = RunOutcome(
-        WorkerResult.Failure("Deadline exceeded"),
-        status = ExecutionStatus.SKIPPED,
-        completedSteps = index,
-        errorMessage = "Deadline exceeded",
-        retries = retries
-    )
-
-    /** Runs the workers of one stage in parallel and returns their outcomes. */
-    private suspend fun runStage(
-        plan: JvmChainPlan,
-        stage: List<JvmChainStep>,
-        previousOutput: JsonObject?
-    ): List<WorkerOutcome> = if (stage.isEmpty()) {
-        emptyList()
-    } else {
-        supervisorScope {
-            stage.map { step ->
-                async {
-                    val input = if (step.mergeOutputFromPreviousStep) {
-                        mergeJson(step.inputJson, previousOutput)
-                    } else {
-                        step.inputJson
-                    }
-                    runChainWorker(plan.id, step, input)
-                }
-            }.awaitAll()
-        }
-    }
-
-    /**
-     * Runs one worker of a chain step, retrying that worker alone.
-     *
-     * The retry lives here and not around the whole chain: a worker that asks for a retry
-     * must not make the workers that already succeeded - in an earlier stage or next to it in
-     * this one - run again. Their side effects are not supposed to happen twice.
-     */
-    private suspend fun runChainWorker(chainId: String, step: JvmChainStep, input: String?): WorkerOutcome {
-        var attempt = 0
-        while (true) {
-            // A cancelled chain starts no further attempt - not even when the worker
-            // swallowed the cancellation and asked for a retry.
-            currentCoroutineContext().ensureActive()
-            // The deadline belongs to this worker, and it is checked before every attempt:
-            // a backoff that ends after the deadline must not produce a stale run.
-            if (isExpired(step.deadlineMs)) {
-                return WorkerOutcome(WorkerResult.Failure("Deadline exceeded"), attempt, deadlineExceeded = true)
-            }
-            val result = try {
-                runner.run(chainId, step.workerKey, input, attempt)
-            } catch (cause: CancellationException) {
-                throw cause
-            } catch (cause: @Suppress("TooGenericExceptionCaught") Exception) {
-                // The exception belongs to this worker: the chain has to report the step it
-                // happened in, not the first step of the chain.
-                log(Logger.Level.ERROR, "Worker ${step.workerKey} of chain $chainId failed", cause)
-                WorkerResult.Failure(cause.message ?: "Worker ${step.workerKey} failed")
-            }
-            // The worker may have swallowed the cancellation and returned an ordinary result.
-            // The chain is over either way: nothing it returns is published and no further
-            // attempt starts.
-            currentCoroutineContext().ensureActive()
-            when (result) {
-                is WorkerResult.Success -> return WorkerOutcome(result, attempt)
-
-                is WorkerResult.Failure -> {
-                    // The legacy retry hint is honoured: a worker that says so is retried
-                    // with its own policy.
-                    if (!result.shouldRetry || !canRetry(step.constraints, attempt, null)) {
-                        return WorkerOutcome(result, attempt)
-                    }
-                    delay(backoffDelay(step.constraints, attempt))
-                    attempt++
-                }
-
-                is WorkerResult.Retry -> {
-                    if (!canRetry(step.constraints, attempt, result.attemptCap)) {
-                        // The worker asked for a retry the policy does not allow: the chain
-                        // reports the failure it is.
-                        return WorkerOutcome(WorkerResult.Failure(result.reason), attempt)
-                    }
-                    delay(result.delayMs ?: backoffDelay(step.constraints, attempt))
-                    attempt++
-                }
-            }
-        }
-    }
-
-    /**
-     * Merges the output of the previous step into the input of this one.
-     *
-     * The input has to be a JSON object. A malformed input - or one that is not an object at
-     * all - would silently become an empty object and the caller's data would be lost without
-     * a word. Such a request is refused at the boundary of the backend, before a single
-     * worker is armed; this is the backstop, and it fails loudly instead of quietly dropping
-     * the data.
-     */
-    private fun mergeJson(base: String?, overlay: JsonObject?): String? {
-        val baseObject = base?.let { text ->
-            val element = Json.parseToJsonElement(text)
-            require(element is JsonObject) {
-                "The input of a step that merges the previous output has to be a JSON object"
-            }
-            element
-        } ?: JsonObject(emptyMap())
-        if (overlay == null) return base
-        return JsonObject(baseObject + overlay).toString()
-    }
+    private suspend fun runGuarded(plan: JvmTaskPlan, attempt: Int): JvmExecutionOutcome =
+        executor.execute(plan, attempt)
 
     /**
      * Whether the deadline has passed.
@@ -1154,41 +1056,15 @@ internal class JvmTaskEngine(
      * start at all. `now == deadline` is already too late - the work would be stale.
      */
     private fun isExpired(deadlineEpochMillis: Long?): Boolean =
-        deadlineEpochMillis != null && clock.millis() >= deadlineEpochMillis
+        executor.isExpired(deadlineEpochMillis)
 
     /** Whether another attempt is allowed, honouring the result cap and the request ceiling. */
-    private fun canRetry(constraints: Constraints, attempt: Int, attemptCap: Int?): Boolean {
-        val maxAttempts = attemptCap ?: if (constraints.maxRetries >= 0) {
-            constraints.maxRetries + 1
-        } else {
-            defaultMaxRetries + 1
-        }
-        return attempt + 1 < maxAttempts
-    }
+    private fun canRetry(constraints: Constraints, attempt: Int, attemptCap: Int?): Boolean =
+        executor.canRetry(constraints, attempt, attemptCap)
 
     /** The retry delay for [attempt], following the request's backoff policy. */
-    private fun backoffDelay(constraints: Constraints, attempt: Int): Long {
-        val base = constraints.backoffDelayMs.coerceAtLeast(0)
-        val delay = when (constraints.backoffPolicy) {
-            BackoffPolicy.LINEAR -> saturatingMultiply(base, attempt + 1L)
-            BackoffPolicy.EXPONENTIAL ->
-                saturatingMultiply(base, 1L shl attempt.coerceAtMost(MAX_BACKOFF_SHIFT))
-        }
-        return delay.coerceAtMost(MAX_BACKOFF_DELAY_MS)
-    }
-
-    /**
-     * A multiplication that saturates instead of overflowing.
-     *
-     * `base * (attempt + 1)` with a large base overflows into a negative number, and a
-     * negative delay is not a delay at all: the retry would run immediately, again and again,
-     * and the task would burn a core instead of backing off.
-     */
-    private fun saturatingMultiply(a: Long, b: Long): Long = when {
-        a <= 0L || b <= 0L -> 0L
-        a > Long.MAX_VALUE / b -> Long.MAX_VALUE
-        else -> a * b
-    }
+    private fun backoffDelay(constraints: Constraints, attempt: Int): Long =
+        executor.backoffDelay(constraints, attempt)
 
     private fun record(
         entry: Entry,
@@ -1242,6 +1118,9 @@ internal class JvmTaskEngine(
         const val PLATFORM: String = "jvm"
         private const val TAG = "KmpWorkManagerJvm"
 
+        /** The name of this driver, used in a diagnostic report. */
+        const val DRIVER_NAME: String = "in-process"
+
         /**
          * The states in which a registration is over.
          *
@@ -1255,40 +1134,6 @@ internal class JvmTaskEngine(
         )
     }
 }
-
-/** What one attempt produced: the result plus the chain bookkeeping behind it. */
-private data class RunOutcome(
-    val result: WorkerResult,
-    /** The 0-based index of the step that failed, if the run was a chain. */
-    val failedStep: Int? = null,
-    /**
-     * The number of steps that completed successfully before the run ended.
-     *
-     * A null means "this was not a chain": the step count of a single task follows from its
-     * outcome - a task that succeeded completed its one step, a task that failed completed
-     * none.
-     */
-    val completedSteps: Int? = null,
-    /** The status the record must carry, when the result alone does not express it. */
-    val status: ExecutionStatus? = null,
-    /** The message that belongs to [status]. */
-    val errorMessage: String? = null,
-    /** How many retries the run actually performed. */
-    val retries: Int? = null
-)
-
-/** The outcome of one chain worker: its result and the retries it needed. */
-private data class WorkerOutcome(
-    val result: WorkerResult,
-    val retries: Int,
-    /**
-     * Whether the worker was skipped because its own deadline had passed.
-     *
-     * A skip is not a failure: the chain reports it as [ExecutionStatus.SKIPPED], and the
-     * stages that depend on it do not run.
-     */
-    val deadlineExceeded: Boolean = false
-)
 
 /** The outcome of an immediate run request. */
 internal enum class JvmImmediateResult {

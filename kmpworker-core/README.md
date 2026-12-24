@@ -23,6 +23,13 @@ The [external JVM backend sample](../samples/external-backend) implements a back
 and runs against the published Maven coordinates. Run it with
 `scripts/test-core-consumer.sh` from the repository root.
 
+The [Backend Developer Guide](../docs/backend-developer-guide.md) is the canonical guide for
+backend authors: it walks through the artifacts, the SPI, the capability and result semantics,
+the lifecycle, the conformance suite and the troubleshooting of a third-party backend. The
+reusable conformance suite is published as `dev.brewkits:kmpworkmanager-testing`; see the
+[external backend sample](../samples/external-backend/README.md) for a standalone project that
+runs it against its own backend.
+
 Core also owns the platform-neutral calendar contract: `RecurrenceRule` names a wall-clock
 recurrence (`Daily`, `Weekly`) and `RecurrenceCalculator` calculates the next boundary from an
 explicit current time and time zone - pure arithmetic, no system clock, no system zone. A

@@ -191,7 +191,7 @@ internal class RuntimeImpl(
         synchronized(lock) { accepting = true }
         try {
             backend.start(BackendContext(
-                executionHost = BackendExecutionHost { request -> execute(request) },
+                executionHost = executionHost(),
                 logger = backendLogger,
                 configuration = configuration
             ))
@@ -221,6 +221,27 @@ internal class RuntimeImpl(
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 source.drop(source.replayCache.size).collect { progress.emit(it) }
             }
+        }
+    }
+
+    /**
+     * The execution host the backend talks to.
+     *
+     * It answers two questions: how a worker is run, and whether a worker key can be resolved at
+     * all. The second one is what lets a backend that recovers persisted work tell a renamed
+     * worker from a missing one - see [BackendExecutionHost.supports].
+     */
+    private fun executionHost(): BackendExecutionHost = object : BackendExecutionHost {
+        override suspend fun execute(request: BackendExecutionRequest): WorkerResult =
+            this@RuntimeImpl.execute(request)
+
+        override fun supports(workerKey: String): Boolean {
+            // A factory that does not publish its worker keys cannot answer the question: the
+            // backend then discovers a missing worker when the first execution fails. A factory
+            // that publishes them gets an exact answer, and a renamed worker is unresolved work
+            // instead of a failed run.
+            val keys = workerFactory.supportedWorkerKeys()
+            return if (keys.isEmpty()) true else workerKey in keys
         }
     }
 

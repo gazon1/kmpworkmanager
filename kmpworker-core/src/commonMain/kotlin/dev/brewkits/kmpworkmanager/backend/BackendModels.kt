@@ -73,7 +73,17 @@ sealed interface BackendResult<out T> {
 }
 
 enum class RejectionReason {
-    INVALID_REQUEST, OS_POLICY, QUOTA, STORAGE_UNAVAILABLE, BACKEND_NOT_READY, DEADLINE_ALREADY_PASSED
+    INVALID_REQUEST, OS_POLICY, QUOTA, STORAGE_UNAVAILABLE, BACKEND_NOT_READY, DEADLINE_ALREADY_PASSED,
+
+    /**
+     * The work item is running right now, so the request could not be applied to it.
+     *
+     * A cancellation or a replacement of a work item that is already claimed is **not** a
+     * success and **not** a failure of the storage: the work is executing, and the backend
+     * refuses to pretend that it stopped. A backend that can cancel a running worker reports
+     * the cooperative cancellation separately.
+     */
+    WORK_ITEM_CURRENTLY_EXECUTING
 }
 
 /** The receipt acknowledges registration (including KEEP). It does not promise execution. */
@@ -87,7 +97,15 @@ data class BackendTaskRequest(
     val constraints: Constraints = Constraints(),
     val tags: Set<String> = emptySet(),
     val deadlineEpochMillis: Long? = null,
-    val policy: ExistingPolicy = ExistingPolicy.REPLACE
+    val policy: ExistingPolicy = ExistingPolicy.REPLACE,
+    /**
+     * Whether this work may be started again from the beginning after an interrupted execution.
+     *
+     * The default matches [TaskRequest.isIdempotent]: work that cannot be repeated safely - a
+     * payment, a sent message - declares `false`, and a backend that recovers work after a
+     * process death reports it as interrupted instead of replaying it blindly.
+     */
+    val isIdempotent: Boolean = true
 )
 
 /** Sequential steps, each containing one or more workers that can run in parallel. */

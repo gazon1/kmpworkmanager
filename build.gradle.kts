@@ -133,6 +133,7 @@ val expectedMavenArtifacts = listOf(
     "kmpworkmanager-core-jvm",
     "kmpworkmanager-jvm",
     "kmpworkmanager-jvm-jvm",
+    "kmpworkmanager-jvm-durable",
     "kmpworkmanager",
     "kmpworkmanager-android",
     "kmpworkmanager-http",
@@ -145,6 +146,7 @@ val expectedMavenArtifacts = listOf(
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-testing-jvm",
+    "kmpworkmanager-testing",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -635,6 +637,180 @@ val verifyJvmBackendPublication by tasks.registering {
     }
 }
 
+// ── The durable JVM backend publication ─────────────────────────────────────────────────────
+//
+// The durable backend is a plain JVM artifact: one publication, one POM, one module metadata
+// file. Two things have to be true about it, and both of them are checked against the staged
+// publication - not against the build script, because the build script is exactly the thing
+// that could drift:
+//
+//   - the scheduler engine is a **runtime** dependency and never a compile dependency: a
+//     consumer that compiles against the artifact must not see a type of the engine;
+//   - the artifact does not contain a single class of the engine: the engine is used, not
+//     shaded.
+private fun verifyDurableBackendArtifacts(staging: File, versionName: String) {
+    val artifact = "kmpworkmanager-jvm-durable"
+    val directory = File(staging, artifact + "/" + versionName)
+    check(directory.isDirectory) { "Missing staged publication for " + artifact }
+    val base = artifact + "-" + versionName
+
+    val pom = File(directory, base + ".pom")
+    check(pom.isFile) { "Missing POM for " + artifact }
+    val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        .newDocumentBuilder().parse(pom)
+    val root = xml.documentElement
+    check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
+        "Wrong groupId in the POM of " + artifact
+    }
+    check(root.getElementsByTagName("artifactId").item(0).textContent == artifact) {
+        "Wrong artifactId in the POM of " + artifact
+    }
+    check(root.getElementsByTagName("version").item(0).textContent == versionName) {
+        "Wrong version in the POM of " + artifact
+    }
+    val deps = root.getElementsByTagName("dependency")
+    val declared = (0 until deps.length).map { index ->
+        val dep = deps.item(index) as org.w3c.dom.Element
+        Triple(
+            dep.getElementsByTagName("groupId").item(0).textContent,
+            dep.getElementsByTagName("artifactId").item(0).textContent,
+            dep.getElementsByTagName("scope").item(0)?.textContent ?: "compile"
+        )
+    }
+    // The JVM backend is published twice - the root publication and the JVM variant - and the
+    // dependency of a project resolves to the variant a JVM consumer gets: either name is fine,
+    // as long as it is the JVM backend and not the Android facade.
+    check(declared.any { it.first == "dev.brewkits" && it.second.startsWith("kmpworkmanager-jvm") }) {
+        artifact + " must depend on the JVM backend, found " + declared
+    }
+    check(declared.none { it.first == "dev.brewkits" && it.second == "kmpworkmanager" }) {
+        artifact + " must not depend on the Android facade, found " + declared
+    }
+    val engine = declared.filter { it.first == "com.github.kagkarlsson" }
+    check(engine.isNotEmpty()) {
+        artifact + " must declare the scheduler engine as a dependency, found " + declared
+    }
+    check(engine.all { it.third == "runtime" }) {
+        "The scheduler engine must be a runtime dependency of " + artifact +
+            " - a consumer must not compile against a type of the engine, found " + engine
+    }
+    check(File(directory, base + "-sources.jar").isFile) {
+        "Missing sources JAR for " + artifact
+    }
+    check(File(directory, base + "-javadoc.jar").isFile) {
+        "Missing javadoc JAR for " + artifact
+    }
+
+    // The artifact must not contain a class of the engine: the engine is used, not shaded.
+    val jar = File(directory, base + ".jar")
+    check(jar.isFile) { "Missing JAR for " + artifact }
+    java.util.zip.ZipFile(jar).use { zip ->
+        val engineClasses = zip.entries().asSequence()
+            .map { it.name }
+            .filter { it.startsWith("com/github/kagkarlsson/") }
+            .toList()
+        check(engineClasses.isEmpty()) {
+            "The published artifact of " + artifact + " contains " + engineClasses.size +
+                " class(es) of the scheduler engine"
+        }
+    }
+}
+
+val verifyDurableBackendPublicationSelfTest by tasks.registering {
+    group = "verification"
+    description = "Prove that the durable backend publication check rejects a broken publication."
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    val scratch = layout.buildDirectory.dir("maven-central-staging-selftest-durable")
+
+    doLast {
+        val pristine = staging.get().asFile
+        // The healthy publication must pass.
+        verifyDurableBackendArtifacts(pristine, versionName)
+
+        fun copyDirectory(source: File, target: File) {
+            source.walkTopDown().forEach { file ->
+                val destination = File(target, file.relativeTo(source).path)
+                if (file.isDirectory) {
+                    destination.mkdirs()
+                } else {
+                    destination.parentFile.mkdirs()
+                    file.copyTo(destination, overwrite = true)
+                }
+            }
+        }
+
+        data class Scenario(
+            val name: String,
+            val corrupt: (File) -> Unit,
+            val expectedMessage: String
+        )
+
+        val pomName = "kmpworkmanager-jvm-durable/" + versionName +
+            "/kmpworkmanager-jvm-durable-" + versionName + ".pom"
+
+        val scenarios = listOf(
+            Scenario(
+                name = "the durable artifact publishes under a wrong artifactId",
+                corrupt = { root ->
+                    val pom = File(root, pomName)
+                    pom.writeText(
+                        pom.readText().replace(
+                            "<artifactId>kmpworkmanager-jvm-durable</artifactId>",
+                            "<artifactId>kmpworkmanager-jvm-durable-typo</artifactId>"
+                        )
+                    )
+                },
+                expectedMessage = "Wrong artifactId in the POM of kmpworkmanager-jvm-durable"
+            ),
+            Scenario(
+                name = "the scheduler engine is a compile dependency",
+                corrupt = { root ->
+                    val pom = File(root, pomName)
+                    pom.writeText(pom.readText().replace("<scope>runtime</scope>", "<scope>compile</scope>"))
+                },
+                expectedMessage = "The scheduler engine must be a runtime dependency"
+            )
+        )
+
+        scenarios.forEach { scenario ->
+            val corrupted = File(scratch.get().asFile, scenario.name.replace(" ", "-"))
+            corrupted.deleteRecursively()
+            copyDirectory(pristine, corrupted)
+            scenario.corrupt(corrupted)
+            val failure = try {
+                verifyDurableBackendArtifacts(corrupted, versionName)
+                null
+            } catch (failure: IllegalStateException) {
+                failure
+            }
+            check(failure != null) {
+                "The publication check accepted a broken publication: " + scenario.name
+            }
+            check(failure!!.message!!.contains(scenario.expectedMessage)) {
+                "The publication check rejected " + scenario.name +
+                    " for the wrong reason: " + failure.message
+            }
+            logger.lifecycle("Rejected as expected: " + scenario.name)
+        }
+    }
+}
+
+val verifyDurableBackendPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify the staged durable JVM backend publication coordinates and dependencies."
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(verifyDurableBackendPublicationSelfTest)
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    doLast {
+        verifyDurableBackendArtifacts(staging.get().asFile, versionName)
+    }
+}
+
 // Proves that the publication check rejects a broken publication. Without it the
 // check is only ever exercised against a healthy staging directory, which is exactly
 // the situation in which a check that looks right but checks nothing stays green.
@@ -651,13 +827,16 @@ val verifyMavenStaging by tasks.registering {
 
     dependsOn(verifyCorePublication)
     dependsOn(verifyJvmBackendPublication)
+    dependsOn(verifyDurableBackendPublication)
     dependsOn("testAndroidFacadePublicationVerification")
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
 
     outputs.upToDateWhen { false }
 
@@ -695,12 +874,15 @@ tasks.register<Zip>("generateFullMavenZip") {
     dependsOn(cleanMavenStaging)
     dependsOn(verifyCorePublication)
     dependsOn(verifyJvmBackendPublication)
+    dependsOn(verifyDurableBackendPublication)
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(verifyMavenStaging)
     
     // Checksums are handled by each module or a global step
