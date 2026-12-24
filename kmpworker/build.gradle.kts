@@ -132,6 +132,9 @@ kotlin {
                 implementation(libs.androidx.test.core)
                 implementation(libs.robolectric)
                 implementation(libs.androidx.work.testing)
+                // The shared backend contract suite: the Android backend runs the very same
+                // checks as the JVM backend, so the two cannot drift apart.
+                implementation(project(":kmpworker-testing"))
             }
         }
     }

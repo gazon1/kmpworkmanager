@@ -35,9 +35,24 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
 
     private val workManager = WorkManager.getInstance(context)
 
+    /**
+     * The library-owned execution slot of this scheduler.
+     *
+     * WorkManager serializes the work of one unique name; a run-now execution and the
+     * scheduled execution of the same task live under different names, so the exclusion of
+     * two executions of one task is state the library has to keep itself.
+     */
+    private val coordinator = NativeExecutionCoordinator(context, workManager)
+
+    /** Builds the WorkManager payload of the tasks: data, constraints and backoff. */
+    private val workData = NativeWorkDataBuilder(context)
+
     init {
         // Clean up any leaked overflow JSON files from previous crashed sessions
         cleanupZombieInputFiles(context)
+        // The workers are created by WorkManager, outside any scheduler instance: they need
+        // a way to reach the coordinator that owns the slot of their task.
+        NativeExecutionCoordinatorHolder.install(coordinator)
     }
 
     companion object {
@@ -59,6 +74,19 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         const val KEY_DEADLINE_MS = "kmp_deadline_ms"
         // InputMerger: flag indicating the previous step's output should be merged into inputJson.
         const val KEY_MERGE_PREVIOUS_OUTPUT = "kmp_merge_previous_output"
+
+        // The caller-facing id of the task this work belongs to. It is what the execution
+        // slot of the task is keyed by, so that a run-now execution and the scheduled
+        // execution of the same task know they belong together.
+        const val KEY_TASK_ID = "kmp_task_id"
+
+        // The identity of the execution this work runs. It is the id of the WorkManager
+        // request, so a caller can reattach to the execution after a process recreation.
+        const val KEY_EXECUTION_ID = "kmp_execution_id"
+
+        // True for the execution of a run-now request (and for its follow-up). A scheduled
+        // execution is not one: it does not occupy the immediate slot of the task.
+        const val KEY_RUN_NOW = "kmp_run_now"
         /**
          * InputMerger transport key. [BaseKmpWorker] writes the worker's
          * `WorkerResult.Success.data` here as a JSON string on success; WorkManager's default
@@ -257,6 +285,26 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             return ScheduleResult.ACCEPTED
         }
 
+        // The task is remembered so that a run-now request knows what to execute. An exact
+        // alarm runs on the AlarmManager path, which has no immediate execution.
+        val registered = RegisteredTask(
+            workerClassName = workerClassName,
+            inputJson = inputJson,
+            constraints = constraints,
+            deadlineMs = deadlineMs,
+            tags = tags,
+            immediateSupported = trigger !is TaskTrigger.Exact
+        )
+
+        // The one-follow-up policy is decided before any work is built: a request that
+        // collides with a running execution is retained as the one pending follow-up of the
+        // task, and a request that collides with a pending execution is coalesced into it.
+        // The payload of the request that reserved the follow-up wins; a request that arrives
+        // while that follow-up is pending is coalesced into it and changes nothing.
+        if (policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP && trigger !is TaskTrigger.Exact) {
+            if (coordinator.handleEnqueueFollowUp(id, registered)) return ScheduleResult.ACCEPTED
+        }
+
         val result = when (trigger) {
             is TaskTrigger.Exact -> scheduleExactAlarm(id, trigger, workerClassName, constraints, inputJson, policy)
             is TaskTrigger.Periodic -> schedulePeriodicWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)
@@ -284,6 +332,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         }
 
         if (result == ScheduleResult.ACCEPTED) {
+            coordinator.register(id, registered)
             val delayMs = when (trigger) {
                 is TaskTrigger.OneTime -> trigger.initialDelayMs
                 is TaskTrigger.Periodic -> trigger.initialDelayMs
@@ -320,9 +369,13 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             ExistingPolicy.KEEP -> ExistingWorkPolicy.KEEP
             ExistingPolicy.REPLACE,
             ExistingPolicy.UPDATE -> ExistingWorkPolicy.REPLACE  // UPDATE has no meaning for one-time tasks
+            // The one-follow-up policy is decided in enqueue(), before any work is built:
+            // by the time a request reaches this point, nothing of that identity is active,
+            // so the request is enqueued normally.
+            ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> ExistingWorkPolicy.KEEP
         }
 
-        val wmConstraints = buildWorkManagerConstraints(constraints)
+        val wmConstraints = workData.buildConstraints(constraints)
         val workRequest = try {
             Logger.d(LogTags.SCHEDULER, "Building request for $workerClassName")
             buildOneTimeWorkRequest(
@@ -355,7 +408,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // WorkManager requires flexMs >= 5 min. Default to half the interval when not specified.
         // Clamp between the OS minimum and the interval (flex > interval is nonsensical).
         // If runImmediately is true, we use the full interval as flexMs to allow immediate execution.
-        val effectiveFlexMs = resolveFlexMs(id, trigger, intervalMs)
+        val effectiveFlexMs = workData.resolveFlexMs(id, trigger, intervalMs)
 
         // When runImmediately = false and no explicit delay is set, defer first run by one
         // full interval. This eliminates the workaround of setting initialDelayMs = intervalMs.
@@ -375,12 +428,21 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             // Requires WorkManager 2.8+. Safe to use: minSdk for this lib is API 26 (WM 2.7 era)
             // but WM 2.8 is pulled transitively via androidx.work:work-runtime:2.8+.
             ExistingPolicy.UPDATE -> androidx.work.ExistingPeriodicWorkPolicy.UPDATE
+            // The one-follow-up policy is decided in enqueue(), before any work is built:
+            // by the time a request reaches this point, nothing of that identity is active,
+            // so the request is enqueued normally.
+            ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> androidx.work.ExistingPeriodicWorkPolicy.KEEP
         }
 
-        val wmConstraints = buildWorkManagerConstraints(constraints)
+        val wmConstraints = workData.buildConstraints(constraints)
 
-        val workData = try {
-            buildPeriodicWorkData(workerClassName, inputJson)
+        // The id of the request is the id of the execution of a periodic task. A
+        // periodic work has one id for all of its periods, so the periods of a periodic task
+        // share one execution identity - the run-now executions, the ones a caller waits for,
+        // always have an id of their own.
+        val executionId = java.util.UUID.randomUUID().toString()
+        val payload = try {
+            workData.buildPeriodic(id, workerClassName, inputJson, executionId)
         } catch (e: IllegalArgumentException) {
             Logger.e(LogTags.SCHEDULER, "Rejecting periodic task '$id': ${e.message}")
             return ScheduleResult.REJECTED_OS_POLICY
@@ -394,12 +456,13 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 intervalMs, TimeUnit.MILLISECONDS,
                 effectiveFlexMs, TimeUnit.MILLISECONDS
             )
+                .setId(java.util.UUID.fromString(executionId))
                 .setInitialDelay(effectiveInitialDelayMs, TimeUnit.MILLISECONDS)
                 .setConstraints(wmConstraints)
-                .setInputData(workData)
+                .setInputData(payload)
                 .setBackoffCriteria(
-                    constraints.toWorkManagerBackoffPolicy(),
-                    jitteredBackoffDelayMs(constraints),
+                    workData.backoffPolicy(constraints),
+                    workData.backoffDelayMs(constraints),
                     TimeUnit.MILLISECONDS
                 )
                 .addTag(TAG_KMP_TASK)
@@ -447,9 +510,13 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             ExistingPolicy.KEEP -> ExistingWorkPolicy.KEEP
             ExistingPolicy.REPLACE,
             ExistingPolicy.UPDATE -> ExistingWorkPolicy.REPLACE
+            // The one-follow-up policy is decided in enqueue(), before any work is built:
+            // by the time a request reaches this point, nothing of that identity is active,
+            // so the request is enqueued normally.
+            ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> ExistingWorkPolicy.KEEP
         }
 
-        val wmConstraints = buildWorkManagerConstraints(constraints) { builder ->
+        val wmConstraints = workData.buildConstraints(constraints) { builder ->
             builder.addContentUriTrigger(
                 android.net.Uri.parse(trigger.uriString),
                 trigger.triggerForDescendants
@@ -597,11 +664,16 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         totalSteps: Int? = null,
         task: TaskRequest? = null
     ): OneTimeWorkRequest {
-        val workData = buildWorkData(
+        // The work carries the identity of the execution it runs: the id of the request
+        // is the id of the execution, so a caller can reattach to it after a process
+        // recreation and the worker can report the outcome under it.
+        val executionId = java.util.UUID.randomUUID().toString()
+        val payload = workData.build(
             id, workerClassName, inputJson, constraints.maxRetries,
             chainId, stepIndex, totalSteps,
             deadlineMs = task?.deadlineMs,
-            mergeOutputFromPreviousStep = task?.mergeOutputFromPreviousStep ?: false
+            mergeOutputFromPreviousStep = task?.mergeOutputFromPreviousStep ?: false,
+            executionId = executionId
         )
         val builder = if (constraints.isHeavyTask) {
             OneTimeWorkRequestBuilder<KmpHeavyWorker>()
@@ -609,12 +681,13 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             OneTimeWorkRequestBuilder<KmpWorker>()
         }
 
-        builder.setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
+        builder.setId(java.util.UUID.fromString(executionId))
+            .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
             .setConstraints(wmConstraints)
-            .setInputData(workData)
+            .setInputData(payload)
             .setBackoffCriteria(
-                constraints.toWorkManagerBackoffPolicy(),
-                jitteredBackoffDelayMs(constraints),
+                workData.backoffPolicy(constraints),
+                workData.backoffDelayMs(constraints),
                 TimeUnit.MILLISECONDS
             )
             .addTag(TAG_KMP_TASK)
@@ -670,170 +743,48 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         return !constraints.requiresCharging && !constraints.requiresUnmeteredNetwork
     }
 
-    private fun buildWorkData(
-        taskId: String,
-        workerClassName: String,
-        inputJson: String?,
-        maxRetries: Int,
-        chainId: String? = null,
-        stepIndex: Int? = null,
-        totalSteps: Int? = null,
-        deadlineMs: Long? = null,
-        mergeOutputFromPreviousStep: Boolean = false
-    ): Data {
-        val builder = Data.Builder().putString("workerClassName", workerClassName)
-        // Stamp the retry ceiling before any early return so null-input tasks are capped too.
-        if (maxRetries >= 0) builder.putInt(KEY_MAX_RETRIES, maxRetries)
-        if (chainId != null) builder.putString(KEY_CHAIN_ID, chainId)
-        if (stepIndex != null) builder.putInt(KEY_STEP_INDEX, stepIndex)
-        if (totalSteps != null) builder.putInt(KEY_TOTAL_STEPS, totalSteps)
-        // Stamp deadline so BaseKmpWorker can skip the task if it runs too late.
-        if (deadlineMs != null) builder.putLong(KEY_DEADLINE_MS, deadlineMs)
-        // Stamp InputMerger flag so BaseKmpWorker merges the previous step's output.
-        if (mergeOutputFromPreviousStep) builder.putBoolean(KEY_MERGE_PREVIOUS_OUTPUT, true)
-        if (inputJson == null) return builder.build()
-
-        val bytes = inputJson.encodeToByteArray()
-        // A chain step shares its Data budget with the predecessor's forwarded output, which
-        // WorkManager merges in before the worker runs — see CHAIN_STEP_INPUT_BUDGET_BYTES.
-        // Standalone tasks have no prerequisite and keep the full 8 KB.
-        val spillThreshold =
-            if (chainId != null) CHAIN_STEP_INPUT_BUDGET_BYTES else OVERFLOW_THRESHOLD_BYTES
-        return if (bytes.size <= spillThreshold) {
-            builder.putString("inputJson", inputJson).build()
-        } else {
-            val tempFile = java.io.File(context.cacheDir, "kmp_input_${java.util.UUID.randomUUID()}.json")
-            try {
-                tempFile.bufferedWriter().use { it.write(inputJson) }
-                // Register so cancel(taskId) can find and delete this file. v2.5 QA fix —
-                // previously the file leaked until the 24 h sweep ran.
-                OverflowFileRegistry.register(context, taskId, tempFile.absolutePath)
-                builder.putString(KEY_INPUT_JSON_FILE, tempFile.absolutePath).build()
-            } catch (e: Exception) {
-                Logger.e(LogTags.SCHEDULER, "Failed to spill overflow JSON to cacheDir", e)
-                throw IllegalArgumentException("JSON too large and failed to spill to disk", e)
-            }
-        }
-    }
-
-    /**
-     * Resolves the flex window WorkManager will actually use, and says so when that differs
-     * from what the caller asked for.
-     *
-     * The clamp itself is not optional — WorkManager enforces [MIN_FLEX_MS], and a flex window
-     * wider than the interval is meaningless — but it used to happen in complete silence
-     * (I-23, open since v2.4.2). A caller who asked for a 60 s window got 5 minutes and could
-     * only discover it by observing when the task ran.
-     *
-     * The warning fires only for an **explicit** `flexMs`. When the caller sets none the
-     * library derives one (`interval / 2`, or the full interval under `runImmediately`) and
-     * that derived value is clamped by the same code — warning about it would fire on every
-     * periodic schedule in every app and teach people to filter the message out.
-     */
-    private fun resolveFlexMs(id: String, trigger: TaskTrigger.Periodic, intervalMs: Long): Long {
-        val requested = trigger.flexMs ?: if (trigger.runImmediately) intervalMs else (intervalMs / 2)
-        val effective = requested.coerceAtLeast(MIN_FLEX_MS).coerceAtMost(intervalMs)
-        if (trigger.flexMs != null && effective != requested) {
-            Logger.w(
-                LogTags.SCHEDULER,
-                "Periodic task '$id': requested flexMs=${requested}ms was clamped to ${effective}ms. " +
-                    "WorkManager enforces a ${MIN_FLEX_MS}ms minimum, and a flex window larger than the " +
-                    "interval (${intervalMs}ms) is meaningless. The task will run with the clamped window."
-            )
-        }
-        return effective
-    }
-
-    private fun buildPeriodicWorkData(workerClassName: String, inputJson: String?): Data {
-        // maxRetries is intentionally NOT stamped for periodic work. A periodic task runs
-        // indefinitely by design, so "N+1 total runs" is meaningless; and WorkManager's
-        // runAttemptCount for periodic work is version-dependent (may accumulate across periods),
-        // which would silently disable retries forever once the cap is hit. maxRetries applies to
-        // one-time and chained tasks only — see Constraints.maxRetries.
-        val builder = Data.Builder().putString("workerClassName", workerClassName)
-        if (inputJson == null) return builder.build()
-
-        val bytes = inputJson.encodeToByteArray()
-        if (bytes.size > OVERFLOW_THRESHOLD_BYTES) {
-            throw IllegalArgumentException("Periodic task input too large (> 8KB). WorkManager reuses Data, so disk spill is unsafe.")
-        }
-        return builder.putString("inputJson", inputJson).build()
-    }
-
-    @OptIn(AndroidOnly::class)
-    private fun buildWorkManagerConstraints(
-        constraints: Constraints,
-        block: ((androidx.work.Constraints.Builder) -> Unit)? = null
-    ): androidx.work.Constraints {
-        val builder = androidx.work.Constraints.Builder()
-            .setRequiredNetworkType(if (constraints.requiresUnmeteredNetwork) androidx.work.NetworkType.UNMETERED 
-                                   else if (constraints.requiresNetwork) androidx.work.NetworkType.CONNECTED 
-                                   else androidx.work.NetworkType.NOT_REQUIRED)
-            .setRequiresCharging(constraints.requiresCharging)
-        
-        // REQUIRE_BATTERY_NOT_LOW and ALLOW_LOW_BATTERY are direct opposites and nothing stops
-        // a caller putting both in the same Set. The old `forEach` + `when` applied whichever
-        // came last in iteration order, so the effective constraint depended on the Set
-        // implementation the caller happened to build — and flipped silently if they reordered
-        // the arguments. Resolve it explicitly instead, and say so in the log: the restrictive
-        // side wins, because deferring a task until the battery recovers is recoverable while
-        // draining a nearly-flat battery is not.
-        val systemConstraints = constraints.systemConstraints
-        val requireBatteryNotLow = SystemConstraint.REQUIRE_BATTERY_NOT_LOW in systemConstraints
-        val allowLowBattery = SystemConstraint.ALLOW_LOW_BATTERY in systemConstraints
-        if (requireBatteryNotLow && allowLowBattery) {
-            Logger.w(
-                LogTags.SCHEDULER,
-                "Constraints list both REQUIRE_BATTERY_NOT_LOW and ALLOW_LOW_BATTERY — " +
-                    "honouring REQUIRE_BATTERY_NOT_LOW (the restrictive one). Drop one of them " +
-                    "to make the intent explicit."
-            )
-        }
-        if (requireBatteryNotLow) {
-            builder.setRequiresBatteryNotLow(true)
-        } else if (allowLowBattery) {
-            builder.setRequiresBatteryNotLow(false)
-        }
-        if (SystemConstraint.DEVICE_IDLE in systemConstraints) builder.setRequiresDeviceIdle(true)
-        if (SystemConstraint.ALLOW_LOW_STORAGE in systemConstraints) builder.setRequiresStorageNotLow(false)
-        
-        block?.invoke(builder)
-        return builder.build()
-    }
-
-    /**
-     * The configured backoff base, spread by [BackoffJitter] so installs that failed together
-     * do not retry together. See that class for why a deterministic schedule turns one backend
-     * outage into a synchronised retry storm across every device running the app.
-     *
-     * **Jitter lands on the base, not on each attempt.** WorkManager derives every attempt's
-     * delay from the single value stored on the WorkSpec, and there is no supported way to
-     * re-randomise it between attempts without rewriting the request. Randomising the base
-     * still breaks the herd — devices get different bases, so their retries fan out at every
-     * attempt — it just does not re-fan them independently per attempt.
-     *
-     * Floored at `WorkRequest.MIN_BACKOFF_MILLIS`: WorkManager clamps anything below it
-     * anyway, silently, and clamping every jittered value back to the same floor is exactly
-     * the synchronisation this is meant to remove. Doing it here keeps the value we log and
-     * the value WorkManager stores the same.
-     *
-     * [BackoffJitter] only ever shortens the delay, so WorkManager's own upper bound
-     * (`MAX_BACKOFF_MILLIS`) needs no second check.
-     */
-    private fun jitteredBackoffDelayMs(constraints: Constraints): Long =
-        BackoffJitter.apply(constraints.backoffDelayMs)
-            .coerceAtLeast(androidx.work.WorkRequest.MIN_BACKOFF_MILLIS)
-
-    private fun Constraints.toWorkManagerBackoffPolicy(): androidx.work.BackoffPolicy =
-        when (this.backoffPolicy) {
-            BackoffPolicy.LINEAR -> androidx.work.BackoffPolicy.LINEAR
-            BackoffPolicy.EXPONENTIAL -> androidx.work.BackoffPolicy.EXPONENTIAL
-        }
-
     protected open fun getAlarmReceiverClass(): Class<out AlarmReceiver>? = DefaultAlarmReceiver::class.java
+
+    // -- Run now and execution observation ---------------------------------------
+
+    /**
+     * Starts a registered task right now, without touching its schedule.
+     *
+     * The contract is the portable one: an idle task starts an execution, an immediate
+     * execution that is already in flight satisfies the request, and a scheduled execution
+     * that is in flight gets the one pending follow-up of the task.
+     */
+    override suspend fun runNow(id: String): RunNowOutcome = coordinator.runNow(id)
+
+    /**
+     * Awaits the terminal outcome of one execution.
+     *
+     * An execution of this process is awaited through the coordinator; an execution of an
+     * earlier process is reattached through WorkManager, which still knows the work. An id
+     * that was never issued comes back as [ExecutionOutcome.Unknown].
+     */
+    override suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome =
+        coordinator.awaitExecution(executionId)
+
+    /**
+     * Releases the execution reservations of this scheduler.
+     *
+     * A closed scheduler starts no new work: the pending follow-ups of its tasks are dropped
+     * and the waiters of its executions are completed, so that nobody waits forever.
+     */
+    internal fun closeCoordinator() {
+        coordinator.close()
+        NativeExecutionCoordinatorHolder.uninstall(coordinator)
+    }
+
 
     override fun cancel(id: String) {
         workManager.cancelUniqueWork(id)
+        // The run-now executions of the task live under their own unique work name: they are
+        // part of the task and a cancel has to reach them too. The pending follow-up is
+        // dropped with them - a cancelled task must not run once more.
+        workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(id))
+        coordinator.dropFollowUp(id)
         AlarmStore.remove(context, id)
         // Also cancel the actual PendingIntent from AlarmManager.
         // AlarmStore.remove() only removes the SharedPreferences metadata — the alarm
@@ -919,6 +870,8 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             ExistingPolicy.REPLACE,
             ExistingPolicy.UPDATE -> ExistingWorkPolicy.REPLACE
             ExistingPolicy.KEEP -> ExistingWorkPolicy.KEEP
+            // A chain is never run as a whole, so there is no follow-up to retain.
+            ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> ExistingWorkPolicy.REPLACE
         }
 
         // Same KEEP pre-check as enqueue() — and it matters more here, because a chain builds
@@ -949,6 +902,20 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             )
         }
         continuation.enqueue()
+
+        // A chain is not run as a whole: a run-now request for its id is refused explicitly
+        // instead of looking like an unknown task.
+        coordinator.register(
+            chainId,
+            RegisteredTask(
+                workerClassName = steps.first().firstOrNull()?.workerClassName ?: "",
+                inputJson = null,
+                constraints = Constraints(),
+                deadlineMs = null,
+                tags = emptySet(),
+                isChain = true
+            )
+        )
     }
 
     @OptIn(AndroidOnly::class)
@@ -959,7 +926,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         totalSteps: Int? = null,
         taskIndex: Int = 0
     ): OneTimeWorkRequest {
-        val wmConstraints = buildWorkManagerConstraints(task.constraints ?: Constraints())
+        val wmConstraints = workData.buildConstraints(task.constraints ?: Constraints())
         // A stable, derivable key (chainId#stepIndex#taskIndex) instead of a random UUID —
         // needed so a large-input step's overflow file (see buildWorkData/OverflowFileRegistry)
         // can actually be found and deleted when the chain is cancelled by chainId before this

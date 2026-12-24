@@ -4,6 +4,8 @@ package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.EventSyncManager
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ProgressListener
 import dev.brewkits.kmpworkmanager.background.domain.RuntimeEventContext
 import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
@@ -642,6 +644,20 @@ internal class RuntimeImpl(
         override fun flushPendingProgress() = syncCall(setOf(BackendCapability.CHAIN_PROGRESS)) {
             backend.flushPendingProgress()
         }
+
+        override suspend fun runNow(request: BackendRunNowRequest) =
+            asyncCall(setOf(BackendCapability.IMMEDIATE_EXECUTION)) {
+                if (request.id.isBlank()) {
+                    BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "The task id must not be blank")
+                } else {
+                    backend.runNow(request)
+                }
+            }
+
+        override suspend fun awaitExecution(executionId: ExecutionId) =
+            asyncCall(setOf(BackendCapability.EXECUTION_OUTCOME_OBSERVATION)) {
+                backend.awaitExecution(executionId)
+            }
     }
 
     override suspend fun <T> dispatch(action: suspend () -> T): T =

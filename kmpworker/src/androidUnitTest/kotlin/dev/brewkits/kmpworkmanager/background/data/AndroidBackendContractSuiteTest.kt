@@ -1,0 +1,113 @@
+package dev.brewkits.kmpworkmanager.background.data
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.testing.WorkManagerTestInitHelper
+import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import dev.brewkits.kmpworkmanager.testing.BackendContractSuite
+import dev.brewkits.kmpworkmanager.testing.ContractSubject
+import kotlinx.coroutines.test.runTest
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+
+/**
+ * The Android backend against the shared contract suite.
+ *
+ * The suite lives in the published testing artifact, so the very same checks run against the
+ * JVM backend - the two backends cannot drift apart without a test failing.
+ *
+ * The worker of an execution is not run by WorkManager here: the test scheduler keeps the
+ * work pending, and the suite's `startWorker` / `finishWorker` drive the very callbacks the
+ * real worker drives ([NativeExecutionCoordinator.onExecutionStarted] and
+ * [NativeExecutionCoordinator.onExecutionFinished]). That keeps the test about the
+ * *contract* - what a run-now request does and what an execution reports - and not about
+ * WorkManager's own scheduling.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+class AndroidBackendContractSuiteTest {
+
+    private lateinit var context: Context
+
+    @BeforeTest
+    fun setup() {
+        context = ApplicationProvider.getApplicationContext()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    }
+
+    /** The Android backend, driven through the public scheduler API. */
+    private class AndroidSubject(context: Context) : ContractSubject {
+        override val scheduler: BackgroundTaskScheduler = NativeTaskScheduler(context)
+
+        /** The execution that the suite started last, per task. */
+        private val executions = mutableMapOf<String, ExecutionId>()
+
+        private val coordinator: NativeExecutionCoordinator
+            get() = requireNotNull(NativeExecutionCoordinatorHolder.current()) {
+                "The scheduler did not install its execution coordinator"
+            }
+
+        override suspend fun registerIdleTask(id: String, workerKey: String) {
+            // An armed task that waits: it is registered, but it does not run on its own,
+            // so a run-now request against it has to start an execution.
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000L),
+                workerClassName = workerKey
+            )
+        }
+
+        override suspend fun startWorker(id: String, executionId: ExecutionId) {
+            executions[id] = executionId
+            // The worker takes the slot of the task before it runs - exactly what the real
+            // worker does when it starts.
+            check(coordinator.onExecutionStarted(id, executionId.value, immediate = true)) {
+                "The execution could not take the slot of the task"
+            }
+        }
+
+        override suspend fun finishWorker(id: String) {
+            val executionId = requireNotNull(executions[id]) { "No execution was started for $id" }
+            // The worker reports the terminal outcome when it is over.
+            coordinator.onExecutionFinished(id, executionId.value, ExecutionOutcome.Succeeded("done"))
+        }
+    }
+
+    private fun suite() = BackendContractSuite(AndroidSubject(context))
+
+    @Test
+    fun `a request for an unknown task is refused`() = runTest {
+        suite().checkUnknownTaskIsRefused()
+    }
+
+    @Test
+    fun `a request without an id is rejected`() = runTest {
+        suite().checkBlankIdIsRejected()
+    }
+
+    @Test
+    fun `a request against an idle task starts an execution`() = runTest {
+        suite().checkRunNowStartsAnIdleTask()
+    }
+
+    @Test
+    fun `a repeated request is coalesced into the running execution`() = runTest {
+        suite().checkRepeatedRequestIsCoalesced()
+    }
+
+    @Test
+    fun `two waiters share the outcome of one execution`() = runTest {
+        suite().checkConcurrentWaitersShareTheOutcome()
+    }
+
+    @Test
+    fun `an unknown execution id has a defined answer`() = runTest {
+        suite().checkUnknownExecutionIsUnknown()
+    }
+}

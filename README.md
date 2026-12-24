@@ -33,6 +33,17 @@ dependencies {
 }
 ```
 
+> **Optional: Koin.** Koin is *not* a dependency of this library. It lives in its own
+> artifact, which is only pulled in when an application asks for it:
+>
+> ```kotlin
+> dependencies {
+>     implementation("dev.brewkits:kmpworkmanager-koin:4.0.0") // Optional Koin integration
+> }
+> ```
+>
+> See [the Koin integration guide](docs/koin-integration.md).
+
 ```kotlin
 // build.gradle.kts
 androidMain.dependencies {
@@ -324,6 +335,18 @@ JVM backend, next to the existing Android app target.
 Ktor engine; the common worker semantics (streaming, checksums, cancellation, partial-file
 policy) are unchanged.
 
+**Run-now requests and execution observation.** `runNow()` starts a registered task
+right now - without touching its schedule - and `awaitExecution()` waits for the outcome of
+one particular run of it. The contract is the same on Android and on the JVM backend: a
+repeated request is coalesced into the running execution, a request that arrives while a
+*scheduled* execution is running is queued behind it as the one pending follow-up of the
+task, and the follow-up never runs next to the execution it waits for. See the
+[API reference](docs/api-reference.md#run-now-requests-and-execution-observation-v400).
+
+**An optional Koin integration.** `kmpworkmanager-koin` resolves workers from a Koin
+instance you pass in - no global container, no DI framework in Core. See the
+[Koin integration guide](docs/koin-integration.md).
+
 **A platform boundary guard.** `./gradlew verifySupportedPlatforms` fails the build when an
 Apple or Kotlin/Native dependency leaks into the supported artifacts. It inspects the
 resolved runtime classpath of every published artifact of the matrix - Core, the Android
@@ -451,6 +474,7 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Platform Setup](docs/platform-setup.md) | Android & JVM Desktop configuration |
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
+| [Koin Integration](docs/koin-integration.md) | Optional Koin adapter - Koin stays out of every other artifact |
 | [KSP Consumer Sample](samples/ksp-consumer/README.md) | Published KSP processor against a standalone consumer (JVM + Android) |
 | [Future iOS Backend Guide](docs/future-backends/ios-backend-guide.md) | How an independent iOS backend would integrate with the Core SPI (not a supported platform) |
 | [API Reference](docs/api-reference.md) | Full public API |

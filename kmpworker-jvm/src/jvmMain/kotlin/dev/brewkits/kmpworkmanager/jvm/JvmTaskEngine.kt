@@ -3,6 +3,8 @@ package dev.brewkits.kmpworkmanager.jvm
 import dev.brewkits.kmpworkmanager.backend.BackendLogger
 import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
@@ -185,8 +187,23 @@ internal class JvmTaskEngine(
     private val historyLimit: Int = HISTORY_LIMIT
 ) {
     private val lock = Any()
+    private val policy = JvmExecutionPolicy(clock, defaultMaxRetries)
+    private val chainExecutor = JvmChainExecutor(runner, logger, policy)
     private val entries = LinkedHashMap<String, Entry>()
     private val records = ArrayDeque<ExecutionRecord>()
+
+    /**
+     * The outcomes of the executions this engine ran, keyed by their identity.
+     *
+     * The registry is what makes an execution observable: a caller that asked for an
+     * immediate run gets the identity of the execution back and awaits *that* execution,
+     * not "the next state of the task". Several waiters may await the same execution.
+     *
+     * The window is bounded: the oldest completed outcomes are dropped, and a caller that
+     * asks for a dropped execution gets [ExecutionOutcome.Unknown] instead of a promise
+     * that will never be kept.
+     */
+    private val executions = LinkedHashMap<ExecutionId, ExecutionOutcomeSlot>()
 
     /** Set by [close]; a closed engine accepts no new task. */
     @Volatile
@@ -224,12 +241,25 @@ internal class JvmTaskEngine(
         var immediateInFlight: Boolean = false
 
         /**
-         * The one immediate run that was asked for while a recurring execution was in flight.
+         * The one pending follow-up of this task.
          *
-         * Several run-nows during one recurring execution are coalesced into it: the pending
-         * run is a flag, not a queue. A cancel, a replace and a close drop it.
+         * There is exactly one such slot per task identity, and it is shared by the two
+         * features that need it - a run-now asked for while a scheduled execution is running,
+         * and an enqueue that asked for [ExistingPolicy.QUEUE_ONE_FOLLOW_UP]. A second request
+         * that arrives while the slot is taken is coalesced into it: the pending work is a
+         * slot, not a queue, and the backlog never grows beyond one.
+         *
+         * A cancel, a replace and a close drop it.
          */
-        var pendingImmediate: Boolean = false
+        var pendingFollowUp: PendingFollowUp? = null
+
+        /**
+         * The identity of the immediate run that currently holds the execution slot.
+         *
+         * It is what a run-now asked for during that run is coalesced into: the caller gets
+         * the identity of the execution that satisfies its request.
+         */
+        var immediateExecutionId: ExecutionId? = null
 
         /**
          * Bumped on every re-arm and on every cancellation.
@@ -264,7 +294,31 @@ internal class JvmTaskEngine(
     private class ImmediateLaunch(
         val entry: Entry,
         val job: Job,
-        val token: CompletableDeferred<Unit>
+        val token: CompletableDeferred<Unit>,
+        val executionId: ExecutionId
+    )
+
+    /**
+     * The one follow-up that is waiting for the running execution of a task to be over.
+     *
+     * @property plan The work the follow-up executes. A run-now follow-up runs the plan the
+     *   task was registered with; an enqueue follow-up runs the plan of the request that
+     *   asked for it.
+     * @property executionId The identity the follow-up will carry. It is handed out with the
+     *   request that reserved it, so a caller can await the follow-up before it starts.
+     * @property origin What created the follow-up.
+     */
+    private class PendingFollowUp(
+        val plan: JvmTaskPlan,
+        val executionId: ExecutionId,
+        val origin: FollowUpOrigin
+    )
+
+    /** One execution this engine ran, and the outcome it will report. */
+    private class ExecutionOutcomeSlot(
+        val id: ExecutionId,
+        val taskId: String,
+        val outcome: CompletableDeferred<ExecutionOutcome>
     )
 
     // ── Registration ──────────────────────────────────────────────────────────────
@@ -280,46 +334,21 @@ internal class JvmTaskEngine(
      * receipt for work nobody will ever run is worse than a caller that gets a refusal.
      */
     fun schedule(plan: JvmTaskPlan): Boolean {
-        var job: Job? = null
         val staleJobs = mutableListOf<Job>()
-        val accepted = synchronized(lock) {
+        val outcome = synchronized(lock) {
             if (closed || !scopeIsActive()) {
                 // A backend that is closed - or whose scope died with the caller's scope -
                 // accepts no new work: arming a task here would start a loop nobody will
                 // ever cancel.
                 log(Logger.Level.WARN, "Task ${plan.id} was not scheduled: the backend is not running")
-                false
+                ScheduleOutcome(accepted = false, job = null)
             } else {
                 val existing = entries[plan.id]
                 // Only an *active* registration counts as an existing schedule. A terminal
                 // entry is kept for observation, but it is not waiting for anything any
                 // more - arming it again is a new registration, not a kept one.
                 val active = existing?.takeIf { it.isActiveRegistration() }
-                when (plan.policy) {
-                    ExistingPolicy.KEEP -> if (active != null) {
-                        log(Logger.Level.INFO, "Task ${plan.id} is already scheduled; keeping the existing loop")
-                        true
-                    } else {
-                        job = armLocked(plan, existing, staleJobs)
-                        job != null
-                    }
-
-                    ExistingPolicy.UPDATE -> if (active != null) {
-                        // The timer is not touched: only the payload changes.
-                        active.plan = merge(active.plan, plan)
-                        log(Logger.Level.INFO, "Task ${plan.id} updated without resetting its schedule")
-                        true
-                    } else {
-                        job = armLocked(plan, existing, staleJobs)
-                        job != null
-                    }
-
-                    ExistingPolicy.REPLACE -> {
-                        if (existing != null) staleJobs += cancelLocked(existing)
-                        job = armLocked(plan, existing, staleJobs)
-                        job != null
-                    }
-                }
+                applyPolicyLocked(plan, existing, active, staleJobs)
             }
         }
         // The jobs are cancelled outside the lock: a cancel that blocks inside the critical
@@ -327,23 +356,116 @@ internal class JvmTaskEngine(
         staleJobs.forEach { it.cancel() }
         // Started outside the lock: the job handle is registered inside it, so a cancel()
         // that arrives immediately still finds the loop to cancel.
-        job?.start()
-        return accepted
+        outcome.job?.start()
+        return outcome.accepted
+    }
+
+    /** What a scheduling decision produced: whether the task was accepted, and the job to start. */
+    private class ScheduleOutcome(val accepted: Boolean, val job: Job?)
+
+    /**
+     * Applies the policy of the plan to the registry. The lock is held.
+     *
+     * - KEEP keeps an existing armed task, including its schedule and its timer.
+     * - REPLACE cancels the existing task and arms the new one from now.
+     * - UPDATE replaces the payload of an existing task without resetting its timer.
+     * - QUEUE_ONE_FOLLOW_UP keeps the work that is already there and retains a single
+     *   successor for it.
+     */
+    private fun applyPolicyLocked(
+        plan: JvmTaskPlan,
+        existing: Entry?,
+        active: Entry?,
+        staleJobs: MutableList<Job>
+    ): ScheduleOutcome = when (plan.policy) {
+        ExistingPolicy.KEEP -> if (active != null) {
+            log(Logger.Level.INFO, "Task ${plan.id} is already scheduled; keeping the existing loop")
+            ScheduleOutcome(accepted = true, job = null)
+        } else {
+            armLocked(plan, existing, staleJobs)
+        }
+
+        ExistingPolicy.UPDATE -> if (active != null) {
+            // The timer is not touched: only the payload changes.
+            active.plan = merge(active.plan, plan)
+            log(Logger.Level.INFO, "Task ${plan.id} updated without resetting its schedule")
+            ScheduleOutcome(accepted = true, job = null)
+        } else {
+            armLocked(plan, existing, staleJobs)
+        }
+
+        ExistingPolicy.REPLACE -> {
+            if (existing != null) staleJobs += cancelLocked(existing)
+            armLocked(plan, existing, staleJobs)
+        }
+
+        ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> followUpPolicyLocked(plan, existing, active, staleJobs)
+    }
+
+    /**
+     * Applies the one-follow-up policy. The lock is held.
+     *
+     * The policy never replaces anything: it keeps the work that is already there and
+     * retains a single successor for it.
+     */
+    private fun followUpPolicyLocked(
+        plan: JvmTaskPlan,
+        existing: Entry?,
+        active: Entry?,
+        staleJobs: MutableList<Job>
+    ): ScheduleOutcome = when {
+        active == null -> {
+            // Nothing of that identity is active or pending: the request is enqueued normally.
+            armLocked(plan, existing, staleJobs)
+        }
+
+        active.inFlight != null -> {
+            // An execution of that identity is running. It cannot be interrupted, so the
+            // request is retained as the one pending follow-up - and it starts only after the
+            // running execution has physically exited.
+            if (active.pendingFollowUp == null) {
+                active.pendingFollowUp = PendingFollowUp(
+                    plan = plan.asFollowUpPlan(),
+                    executionId = newExecutionId(),
+                    origin = FollowUpOrigin.ENQUEUE
+                )
+            } else {
+                // A follow-up is already reserved: the request is coalesced into it. The
+                // backlog never grows beyond one.
+                log(
+                    Logger.Level.INFO,
+                    "Task ${plan.id} already has a pending follow-up; " +
+                        "this request is coalesced into it"
+                )
+            }
+            ScheduleOutcome(accepted = true, job = null)
+        }
+
+        else -> {
+            // The work is armed but has not started: the duplicate is coalesced into the
+            // pending execution. The payload of the first registration wins - the running
+            // task's own input is never replaced by a duplicate request.
+            log(
+                Logger.Level.INFO,
+                "Task ${plan.id} is pending; this request is coalesced into it"
+            )
+            ScheduleOutcome(accepted = true, job = null)
+        }
     }
 
     /**
      * Arms [plan] under its id. The lock is held.
      *
-     * Returns the job that runs the plan, or null when the registration was refused - which
-     * happens when the scope died between the readiness check and the launch. The state and
-     * the plan of the entry are restored in that case: a refused registration must not look
-     * like an armed task.
+     * Returns the outcome of the registration: the job that runs the plan, and whether
+     * the task was accepted at all. The registration is refused when the scope died between
+     * the readiness check and the launch - the state and the plan of the entry are restored
+     * in that case: a refused registration must not look like an armed task.
      */
     private fun armLocked(
         plan: JvmTaskPlan,
         existing: Entry?,
         staleJobs: MutableList<Job>
-    ): Job? {
+    ): ScheduleOutcome {
         val entry = existing ?: Entry(plan.id, plan).also { entries[plan.id] = it }
         val previousPlan = entry.plan
         val previousState = entry.state.value
@@ -353,7 +475,9 @@ internal class JvmTaskEngine(
         existing?.loop?.takeIf { it.isActive }?.let(staleJobs::add)
         entry.plan = plan
         entry.cancelled = false
-        entry.pendingImmediate = false
+        // A replaced registration does not inherit the follow-up of the registration it
+        // replaced: the follow-up belonged to the old generation.
+        entry.pendingFollowUp = null
         entry.state.value = TaskState.Enqueued
         val generation = ++entry.generation
         // Started lazily so the job handle is registered before the loop can run: a
@@ -369,10 +493,10 @@ internal class JvmTaskEngine(
             entry.state.value = previousState
             entry.generation = previousGeneration
             if (existing == null) entries.remove(plan.id)
-            return null
+            return ScheduleOutcome(accepted = false, job = null)
         }
         entry.loop = job
-        return job
+        return ScheduleOutcome(accepted = true, job = job)
     }
 
     /**
@@ -383,6 +507,20 @@ internal class JvmTaskEngine(
      * it. A scope without a job is alive - the engine may run in one.
      */
     private fun scopeIsActive(): Boolean = scope.coroutineContext[Job]?.isActive != false
+
+    /**
+     * The plan a follow-up executes.
+     *
+     * A follow-up is **one** extra execution of an identity, never a second registration:
+     * a recurring plan becomes a one-shot, and the delay of the request is dropped - the
+     * follow-up runs as soon as the execution it waits for is over. The deadline stays: a
+     * follow-up whose deadline passed does not start.
+     */
+    private fun JvmTaskPlan.asFollowUpPlan(): JvmTaskPlan = when (this) {
+        is JvmSinglePlan -> copy(schedule = JvmSchedule.OneShot(0))
+        // A chain is a one-shot already.
+        is JvmChainPlan -> this
+    }
 
     private fun merge(existing: JvmTaskPlan, update: JvmTaskPlan): JvmTaskPlan = when {
         existing is JvmSinglePlan && update is JvmSinglePlan -> existing.copy(
@@ -472,9 +610,9 @@ internal class JvmTaskEngine(
         val immediate = entry.immediate
         entry.loop = null
         entry.immediate = null
-        // A pending immediate run belongs to the generation that asked for it: it does not
+        // A pending follow-up belongs to the generation that asked for it: it does not
         // survive the cancellation.
-        entry.pendingImmediate = false
+        entry.pendingFollowUp = null
         // The generation moves so that a loop which is still winding down cannot write
         // the state of the task it no longer owns.
         entry.cancelled = true
@@ -516,46 +654,53 @@ internal class JvmTaskEngine(
      * The deadline of the request applies here as well: a task whose deadline has passed is
      * not started by a run-now either.
      */
-    fun runNow(id: String): JvmImmediateResult {
+    fun runNow(id: String): JvmRunNow {
         var launch: ImmediateLaunch? = null
         val result = synchronized(lock) {
             if (closed || !scopeIsActive()) {
                 // A closed engine - or one whose scope died with the caller's scope - starts
                 // no new work: the job would outlive the close.
                 log(Logger.Level.WARN, "Task $id was not run: the backend is not running")
-                JvmImmediateResult.CLOSED
+                JvmRunNow(JvmImmediateResult.CLOSED)
             } else {
                 val entry = entries[id]
                 when {
-                    entry == null -> JvmImmediateResult.UNKNOWN
+                    entry == null -> JvmRunNow(JvmImmediateResult.UNKNOWN)
 
                     entry.cancelled -> {
                         // A cancelled task must stay cancelled: running it now would undo the
                         // cancellation the caller already observed.
                         log(Logger.Level.INFO, "Task $id was cancelled; it is not run again")
-                        JvmImmediateResult.CANCELLED
+                        JvmRunNow(JvmImmediateResult.CANCELLED)
                     }
 
-                    isExpired(entry.plan.deadlineEpochMillis) -> {
+                    policy.isExpired(entry.plan.deadlineEpochMillis) -> {
                         // The deadline of the request applies to a run-now as well: work that
                         // is already stale must not start.
-                        JvmImmediateResult.DEADLINE_PASSED
+                        JvmRunNow(JvmImmediateResult.DEADLINE_PASSED)
                     }
 
                     entry.inFlight != null && entry.immediateInFlight -> {
                         // An immediate run is already in flight: the request is coalesced
-                        // into it, exactly like two run-nows next to each other.
+                        // into it, exactly like two run-nows next to each other. The running
+                        // execution satisfies the request - no second execution starts.
                         log(Logger.Level.INFO, "Task $id is already running; this run is satisfied by it")
-                        JvmImmediateResult.ALREADY_RUNNING
+                        JvmRunNow(JvmImmediateResult.ALREADY_RUNNING, entry.immediateExecutionId)
                     }
 
                     entry.inFlight != null -> {
-                        // A recurring execution is in flight. It may already have read its
-                        // data, so it cannot satisfy this request: the run is queued and
-                        // starts as soon as that execution is over.
-                        entry.pendingImmediate = true
+                        // A scheduled execution is in flight. It may already have read its
+                        // data, so it cannot satisfy this request: the run is queued behind it
+                        // in the one follow-up slot of this task. A request that arrives while
+                        // that follow-up is already reserved is coalesced into it - the
+                        // backlog never grows beyond one follow-up.
+                        val followUp = entry.pendingFollowUp ?: PendingFollowUp(
+                            plan = entry.plan,
+                            executionId = newExecutionId(),
+                            origin = FollowUpOrigin.RUN_NOW
+                        ).also { entry.pendingFollowUp = it }
                         log(Logger.Level.INFO, "Task $id is running; this run is queued behind it")
-                        JvmImmediateResult.QUEUED
+                        JvmRunNow(JvmImmediateResult.QUEUED, followUp.executionId)
                     }
 
                     else -> {
@@ -563,8 +708,14 @@ internal class JvmTaskEngine(
                         // coroutine: the job is started lazily, so a second run-now arriving
                         // before the coroutine body runs would otherwise not see the first one
                         // and would start a second execution.
-                        launch = reserveImmediateLocked(entry, entry.generation)
-                        if (launch == null) JvmImmediateResult.CLOSED else JvmImmediateResult.STARTED
+                        val followUp = PendingFollowUp(
+                            plan = entry.plan,
+                            executionId = newExecutionId(),
+                            origin = FollowUpOrigin.RUN_NOW
+                        )
+                        launch = reserveImmediateLocked(entry, entry.generation, followUp)
+                        if (launch == null) JvmRunNow(JvmImmediateResult.CLOSED)
+                        else JvmRunNow(JvmImmediateResult.STARTED, followUp.executionId)
                     }
                 }
             }
@@ -579,8 +730,8 @@ internal class JvmTaskEngine(
      * A pending run belongs to the generation that asked for it: a cancellation, a
      * replacement and a close drop it, and a backend whose scope died starts nothing.
      */
-    private fun canStartPendingImmediate(entry: Entry): Boolean {
-        if (!entry.pendingImmediate) return false
+    private fun canStartPendingFollowUp(entry: Entry): Boolean {
+        if (entry.pendingFollowUp == null) return false
         if (closed || entry.cancelled) return false
         return scopeIsActive()
     }
@@ -594,21 +745,42 @@ internal class JvmTaskEngine(
      * Returns null when the scope died between the readiness check and the launch - the run
      * would never happen, and the slot is given back.
      */
-    private fun reserveImmediateLocked(entry: Entry, generation: Int): ImmediateLaunch? {
+    private fun reserveImmediateLocked(
+        entry: Entry,
+        generation: Int,
+        followUp: PendingFollowUp
+    ): ImmediateLaunch? {
         val token = CompletableDeferred<Unit>()
         entry.inFlight = token
         entry.immediateInFlight = true
+        entry.immediateExecutionId = followUp.executionId
         val name = CoroutineName("kmpworker-jvm-now-${entry.id}")
         val job = scope.launch(start = CoroutineStart.LAZY, context = name) {
-            executeWithRetries(entry, generation)
+            executeWithRetries(
+                entry = entry,
+                generation = generation,
+                plan = followUp.plan,
+                // A follow-up that was asked for by an enqueue carries a payload of its own.
+                // It is an extra execution of the identity, not a new registration: it must
+                // not move the state of the task it runs behind.
+                publishState = followUp.origin == FollowUpOrigin.RUN_NOW,
+                // The identity was handed out with the request that reserved this run:
+                // the execution has to carry exactly that identity, or the caller that
+                // awaits it would wait for an outcome that never arrives.
+                reservedExecutionId = followUp.executionId
+            )
         }
+        // The execution is observable from the moment it is reserved: the slot exists even
+        // before the worker starts, so that a caller that awaits it right away waits.
+        beginExecution(entry.id, followUp.executionId)
         if (job.isCancelled) {
             entry.inFlight = null
             entry.immediateInFlight = false
+            entry.immediateExecutionId = null
             return null
         }
         entry.immediate = job
-        return ImmediateLaunch(entry, job, token)
+        return ImmediateLaunch(entry, job, token, followUp.executionId)
     }
 
     /**
@@ -624,8 +796,63 @@ internal class JvmTaskEngine(
             synchronized(lock) {
                 if (launch.entry.immediate === launch.job) launch.entry.immediate = null
             }
+            // A job that never ran its body - because it was cancelled before it started -
+            // would leave the outcome of the execution unanswered. A waiter must never hang.
+            completeExecution(launch.executionId, ExecutionOutcome.Cancelled)
         }
         launch.job.start()
+    }
+
+    // ── Executions ─────────────────────────────────────────────────────────────────
+
+    /** A fresh, opaque identity for one logical execution. */
+    private fun newExecutionId(): ExecutionId = ExecutionId(UUID.randomUUID().toString())
+
+    /**
+     * Registers a running execution, so that a caller can await its outcome.
+     *
+     * The slot is created before the worker starts: a caller that awaits the execution
+     * while it is still running waits for the outcome instead of being told that the
+     * execution is unknown.
+     */
+    private fun beginExecution(taskId: String, id: ExecutionId = newExecutionId()): ExecutionId {
+        synchronized(lock) {
+            // The slot of a reserved execution is created when the reservation is made, not
+            // when the worker starts: a caller that awaits the execution right away has to
+            // wait for its outcome instead of being told that it is unknown.
+            executions.getOrPut(id) { ExecutionOutcomeSlot(id, taskId, CompletableDeferred()) }
+        }
+        return id
+    }
+
+    /**
+     * Publishes the outcome of an execution and prunes the retention window.
+     *
+     * Completing the slot wakes every waiter. A waiter that was cancelled while it waited
+     * does not affect the execution and does not affect the other waiters: the slot belongs
+     * to the execution, not to a waiter.
+     */
+    private fun completeExecution(id: ExecutionId, outcome: ExecutionOutcome) {
+        val slot = synchronized(lock) { executions[id] }
+        slot?.outcome?.complete(outcome)
+        synchronized(lock) {
+            while (executions.size > EXECUTION_RETENTION) {
+                val oldest = executions.values.firstOrNull { it.outcome.isCompleted } ?: break
+                executions.remove(oldest.id)
+            }
+        }
+    }
+
+    /**
+     * Awaits the outcome of one execution.
+     *
+     * An unknown identity - never issued, or already pruned - answers with
+     * [ExecutionOutcome.Unknown] right away. The caller never waits for an outcome that
+     * cannot arrive.
+     */
+    suspend fun awaitOutcome(id: ExecutionId): ExecutionOutcome {
+        val slot = synchronized(lock) { executions[id] } ?: return ExecutionOutcome.Unknown
+        return slot.outcome.await()
     }
 
     // ── Observation ───────────────────────────────────────────────────────────────
@@ -682,7 +909,7 @@ internal class JvmTaskEngine(
                 // terminal state instead of looking like it is still waiting.
                 entry.cancelled = true
                 entry.generation++
-                entry.pendingImmediate = false
+                entry.pendingFollowUp = null
                 entry.state.value = TaskState.Cancelled
                 listOfNotNull(entry.loop, entry.immediate)
             }
@@ -692,6 +919,11 @@ internal class JvmTaskEngine(
         // backend, not a backend with work still in flight.
         jobs.forEach { it.join() }
         synchronized(lock) {
+            // Every execution that is still running is over: the waiters are told so, so
+            // that nobody waits for an outcome of a closed engine.
+            executions.values
+                .filterNot { it.outcome.isCompleted }
+                .forEach { it.outcome.complete(ExecutionOutcome.Cancelled) }
             entries.clear()
             records.clear()
         }
@@ -830,12 +1062,14 @@ internal class JvmTaskEngine(
             if (entry.inFlight === token) {
                 entry.inFlight = null
                 entry.immediateInFlight = false
-                // A run-now that arrived while a recurring execution was in flight starts
-                // now: the execution that held the slot is over, so the pending run does not
-                // overlap with it.
-                if (canStartPendingImmediate(entry)) {
-                    entry.pendingImmediate = false
-                    launch = reserveImmediateLocked(entry, entry.generation)
+                entry.immediateExecutionId = null
+                // The follow-up that arrived while the execution was in flight starts now:
+                // the execution that held the slot is physically over, so the follow-up does
+                // not overlap with it. There is at most one of them.
+                val followUp = entry.pendingFollowUp
+                if (followUp != null && canStartPendingFollowUp(entry)) {
+                    entry.pendingFollowUp = null
+                    launch = reserveImmediateLocked(entry, entry.generation, followUp)
                 }
             }
         }
@@ -850,103 +1084,129 @@ internal class JvmTaskEngine(
      * one-shot that is over.
      */
     @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // The retry loop is the whole method.
-    private suspend fun executeWithRetries(entry: Entry, generation: Int): Boolean {
-        // The plan is frozen for the whole logical execution: an update that arrives while
-        // this execution retries must not turn the retry into a different task. The next
-        // execution of a recurring task reads the updated plan.
-        val plan = entry.plan
-        var attempt = 0
-        while (true) {
-            // A cancelled execution starts no further attempt - not even when the worker
-            // swallowed the cancellation and asked for a retry.
-            currentCoroutineContext().ensureActive()
-            if (isExpired(plan.deadlineEpochMillis)) {
-                // The deadline applies to every way of starting a task, a run-now included.
-                record(
-                    entry, generation, plan, ExecutionStatus.SKIPPED, attempt,
-                    errorMessage = "Deadline exceeded"
-                )
-                setState(entry, generation, TaskState.Cancelled)
-                return false
-            }
-            // A calendar recurrence is recurring too: it stays armed after every run, exactly
-            // like a periodic task does.
-            val recurring = plan.schedule is JvmSchedule.Periodic || plan.schedule is JvmSchedule.Recurrence
-            setState(entry, generation, TaskState.Running)
-            val startedAt = clock.millis()
-            val outcome = runGuarded(plan, attempt)
-            // The worker may have swallowed the cancellation and returned an ordinary result.
-            // The execution is over either way: nothing it returns is published and no
-            // further attempt starts.
-            currentCoroutineContext().ensureActive()
-            val endedAt = clock.millis()
-            // A chain retries its own workers, so its retry count is the number of retries
-            // those workers actually performed - not the number of times the chain ran.
-            val retries = outcome.retries ?: attempt
-            val status = outcome.status
-            if (status != null) {
-                // The run ended in a state the result alone does not express - a chain whose
-                // step was skipped because its deadline had passed.
-                record(
-                    entry, generation, plan, status, retries, startedAt, endedAt,
-                    errorMessage = outcome.errorMessage, completedSteps = outcome.completedSteps
-                )
-                setState(entry, generation, TaskState.Cancelled)
-                return false
-            }
-            when (val result = outcome.result) {
-                is WorkerResult.Success -> {
+    private suspend fun executeWithRetries(
+        entry: Entry,
+        generation: Int,
+        plan: JvmTaskPlan = entry.plan,
+        publishState: Boolean = true,
+        reservedExecutionId: ExecutionId? = null
+    ): Boolean {
+        // The execution gets its identity before the worker starts: a caller that awaits it
+        // while it is still running waits for the outcome instead of being told that the
+        // execution is unknown.
+        val executionId = beginExecution(entry.id, reservedExecutionId ?: newExecutionId())
+        // The outcome of the execution. It stays [ExecutionOutcome.Cancelled] until a branch
+        // below proves better - a cancelled or replaced execution never reports a success.
+        var finalOutcome: ExecutionOutcome = ExecutionOutcome.Cancelled
+        try {
+            // The plan is frozen for the whole logical execution: an update that arrives while
+            // this execution retries must not turn the retry into a different task. The next
+            // execution of a recurring task reads the updated plan.
+            var attempt = 0
+            while (true) {
+                // A cancelled execution starts no further attempt - not even when the worker
+                // swallowed the cancellation and asked for a retry.
+                currentCoroutineContext().ensureActive()
+                if (policy.isExpired(plan.deadlineEpochMillis)) {
+                    // The deadline applies to every way of starting a task, a run-now included.
                     record(
-                        entry, generation, plan, ExecutionStatus.SUCCESS, retries, startedAt, endedAt,
-                        completedSteps = outcome.completedSteps
+                        entry, generation, plan, ExecutionStatus.SKIPPED, attempt,
+                        errorMessage = "Deadline exceeded"
                     )
-                    // A recurring task stays armed after a run, so it is enqueued again rather
-                    // than finished - the same distinction a periodic native request makes.
-                    setState(
-                        entry, generation,
-                        if (recurring) TaskState.Enqueued else TaskState.Succeeded(result.message)
-                    )
-                    return recurring
+                    setState(entry, generation, TaskState.Cancelled, publishState)
+                    finalOutcome = ExecutionOutcome.Skipped("Deadline exceeded")
+                    return false
                 }
-
-                is WorkerResult.Failure -> {
+                // A calendar recurrence is recurring too: it stays armed after every run, exactly
+                // like a periodic task does.
+                val recurring = plan.schedule is JvmSchedule.Periodic || plan.schedule is JvmSchedule.Recurrence
+                setState(entry, generation, TaskState.Running, publishState)
+                val startedAt = clock.millis()
+                val outcome = runGuarded(plan, attempt)
+                // The worker may have swallowed the cancellation and returned an ordinary result.
+                // The execution is over either way: nothing it returns is published and no
+                // further attempt starts.
+                currentCoroutineContext().ensureActive()
+                val endedAt = clock.millis()
+                // A chain retries its own workers, so its retry count is the number of retries
+                // those workers actually performed - not the number of times the chain ran.
+                val retries = outcome.retries ?: attempt
+                val status = outcome.status
+                if (status != null) {
+                    // The run ended in a state the result alone does not express - a chain whose
+                    // step was skipped because its deadline had passed.
                     record(
-                        entry, generation, plan, ExecutionStatus.FAILURE, retries, startedAt, endedAt,
-                        result.message, failedStep = outcome.failedStep, completedSteps = outcome.completedSteps
+                        entry, generation, plan, status, retries, startedAt, endedAt,
+                        errorMessage = outcome.errorMessage, completedSteps = outcome.completedSteps
                     )
-                    val constraints = (plan as? JvmSinglePlan)?.constraints
-                    if (result.shouldRetry && constraints != null && canRetry(constraints, attempt, null)) {
-                        setState(entry, generation, TaskState.Enqueued)
-                        delay(backoffDelay(constraints, attempt))
-                        attempt++
-                    } else {
+                    setState(entry, generation, TaskState.Cancelled, publishState)
+                    finalOutcome = ExecutionOutcome.Skipped(outcome.errorMessage)
+                    return false
+                }
+                when (val result = outcome.result) {
+                    is WorkerResult.Success -> {
+                        record(
+                            entry, generation, plan, ExecutionStatus.SUCCESS, retries, startedAt, endedAt,
+                            completedSteps = outcome.completedSteps
+                        )
+                        // A recurring task stays armed after a run, so it is enqueued again rather
+                        // than finished - the same distinction a periodic native request makes.
                         setState(
                             entry, generation,
-                            if (recurring) TaskState.Enqueued else TaskState.Failed(result.message)
+                            if (recurring) TaskState.Enqueued else TaskState.Succeeded(result.message),
+                            publishState
                         )
+                        finalOutcome = ExecutionOutcome.Succeeded(result.message, result.data)
                         return recurring
                     }
-                }
 
-                is WorkerResult.Retry -> {
-                    record(
-                        entry, generation, plan, ExecutionStatus.FAILURE, retries, startedAt, endedAt,
-                        result.reason, failedStep = outcome.failedStep, completedSteps = outcome.completedSteps
-                    )
-                    val constraints = (plan as? JvmSinglePlan)?.constraints
-                    if (constraints != null && canRetry(constraints, attempt, result.attemptCap)) {
-                        setState(entry, generation, TaskState.Enqueued)
-                        delay(result.delayMs ?: backoffDelay(constraints, attempt))
-                        attempt++
-                    } else {
-                        setState(
-                            entry, generation,
-                            if (recurring) TaskState.Enqueued else TaskState.Failed(result.reason)
+                    is WorkerResult.Failure -> {
+                        record(
+                            entry, generation, plan, ExecutionStatus.FAILURE, retries, startedAt, endedAt,
+                            result.message, failedStep = outcome.failedStep, completedSteps = outcome.completedSteps
                         )
-                        return recurring
+                        val constraints = (plan as? JvmSinglePlan)?.constraints
+                        if (result.shouldRetry && constraints != null && policy.canRetry(constraints, attempt, null)) {
+                            setState(entry, generation, TaskState.Enqueued, publishState)
+                            delay(policy.backoffDelay(constraints, attempt))
+                            attempt++
+                        } else {
+                            setState(
+                                entry, generation,
+                                if (recurring) TaskState.Enqueued else TaskState.Failed(result.message),
+                                publishState
+                            )
+                            finalOutcome = ExecutionOutcome.Failed(result.message)
+                            return recurring
+                        }
+                    }
+
+                    is WorkerResult.Retry -> {
+                        record(
+                            entry, generation, plan, ExecutionStatus.FAILURE, retries, startedAt, endedAt,
+                            result.reason, failedStep = outcome.failedStep, completedSteps = outcome.completedSteps
+                        )
+                        val constraints = (plan as? JvmSinglePlan)?.constraints
+                        if (constraints != null && policy.canRetry(constraints, attempt, result.attemptCap)) {
+                            setState(entry, generation, TaskState.Enqueued, publishState)
+                            delay(result.delayMs ?: policy.backoffDelay(constraints, attempt))
+                            attempt++
+                        } else {
+                            setState(
+                                entry, generation,
+                                if (recurring) TaskState.Enqueued else TaskState.Failed(result.reason),
+                                publishState
+                            )
+                            finalOutcome = ExecutionOutcome.Failed(result.reason)
+                            return recurring
+                        }
                     }
                 }
             }
+        } finally {
+            // The outcome is published even when the execution was cancelled: a waiter must
+            // never hang, not even on an execution that ended in a cancellation.
+            completeExecution(executionId, finalOutcome)
         }
     }
 
@@ -957,7 +1217,11 @@ internal class JvmTaskEngine(
      * cancellation keeps running for a while, and its loop would otherwise report
      * "succeeded" for a task that was cancelled or replaced in the meantime.
      */
-    private fun setState(entry: Entry, generation: Int, state: TaskState) {
+    private fun setState(entry: Entry, generation: Int, state: TaskState, publish: Boolean = true) {
+        // A follow-up that carries a payload of its own is an extra execution of the
+        // identity, not a new registration: it must not move the state of the task it runs
+        // behind - a periodic task would otherwise look finished after its follow-up.
+        if (!publish) return
         synchronized(lock) {
             if (entry.generation == generation) entry.state.value = state
         }
@@ -972,222 +1236,13 @@ internal class JvmTaskEngine(
     private suspend fun runGuarded(plan: JvmTaskPlan, attempt: Int): RunOutcome = try {
         when (plan) {
             is JvmSinglePlan -> RunOutcome(runner.run(plan.id, plan.workerKey, plan.inputJson, attempt))
-            is JvmChainPlan -> runChain(plan)
+            is JvmChainPlan -> chainExecutor.run(plan)
         }
     } catch (cause: CancellationException) {
         throw cause
     } catch (cause: @Suppress("TooGenericExceptionCaught") Exception) {
         log(Logger.Level.ERROR, "Task ${plan.id} failed", cause)
         RunOutcome(WorkerResult.Failure(cause.message ?: "Task ${plan.id} failed"))
-    }
-
-    /**
-     * Runs the chain steps in order; the workers of one step run in parallel.
-     *
-     * Every worker is retried on its own - see [runChainWorker] - so a worker that asks for a
-     * retry does not make the workers that already succeeded run again. A step whose worker
-     * was past its deadline is skipped, and the steps that depend on it do not run.
-     */
-    private suspend fun runChain(plan: JvmChainPlan): RunOutcome {
-        var previousOutput: JsonObject? = null
-        var retries = 0
-        plan.steps.forEachIndexed { index, stage ->
-            // Which workers of this stage may still start? A worker whose deadline has passed
-            // must not run at all - but the others of the same stage still may.
-            val runnable = stage.filterNot { isExpired(it.deadlineMs) }
-            val skipped = stage.size - runnable.size
-            val outcomes = runStage(plan, runnable, previousOutput)
-            retries += outcomes.sumOf { it.retries }
-            if (outcomes.any { it.deadlineExceeded }) {
-                // A worker of this stage got past its deadline while it was retrying: it is
-                // skipped, not failed, and the stages that depend on it do not run either.
-                return deadlineOutcome(index, retries)
-            }
-            val failure = outcomes.firstOrNull { it.result is WorkerResult.Failure }
-            if (failure != null) {
-                val failed = failure.result as WorkerResult.Failure
-                // The step that failed is reported, not the first step of the chain: a chain
-                // that breaks in its third step has two completed steps, and the history has
-                // to say so.
-                return RunOutcome(
-                    WorkerResult.Failure(failed.message),
-                    failedStep = index,
-                    completedSteps = index,
-                    retries = retries
-                )
-            }
-            if (skipped > 0) {
-                // A worker of this stage was past its deadline: the stage did not complete,
-                // and the steps that depend on it must not run either.
-                return deadlineOutcome(index, retries)
-            }
-            previousOutput = outcomes
-                .mapNotNull { (it.result as? WorkerResult.Success)?.data }
-                .firstOrNull()
-        }
-        return RunOutcome(
-            WorkerResult.Success("Chain ${plan.id} completed"),
-            completedSteps = plan.steps.size,
-            retries = retries
-        )
-    }
-
-    /**
-     * The outcome of a chain that stops at a deadline.
-     *
-     * A worker that was past its deadline is skipped, not failed: the chain ends with
-     * [ExecutionStatus.SKIPPED], and the steps that depend on it do not run.
-     */
-    private fun deadlineOutcome(index: Int, retries: Int) = RunOutcome(
-        WorkerResult.Failure("Deadline exceeded"),
-        status = ExecutionStatus.SKIPPED,
-        completedSteps = index,
-        errorMessage = "Deadline exceeded",
-        retries = retries
-    )
-
-    /** Runs the workers of one stage in parallel and returns their outcomes. */
-    private suspend fun runStage(
-        plan: JvmChainPlan,
-        stage: List<JvmChainStep>,
-        previousOutput: JsonObject?
-    ): List<WorkerOutcome> = if (stage.isEmpty()) {
-        emptyList()
-    } else {
-        supervisorScope {
-            stage.map { step ->
-                async {
-                    val input = if (step.mergeOutputFromPreviousStep) {
-                        mergeJson(step.inputJson, previousOutput)
-                    } else {
-                        step.inputJson
-                    }
-                    runChainWorker(plan.id, step, input)
-                }
-            }.awaitAll()
-        }
-    }
-
-    /**
-     * Runs one worker of a chain step, retrying that worker alone.
-     *
-     * The retry lives here and not around the whole chain: a worker that asks for a retry
-     * must not make the workers that already succeeded - in an earlier stage or next to it in
-     * this one - run again. Their side effects are not supposed to happen twice.
-     */
-    private suspend fun runChainWorker(chainId: String, step: JvmChainStep, input: String?): WorkerOutcome {
-        var attempt = 0
-        while (true) {
-            // A cancelled chain starts no further attempt - not even when the worker
-            // swallowed the cancellation and asked for a retry.
-            currentCoroutineContext().ensureActive()
-            // The deadline belongs to this worker, and it is checked before every attempt:
-            // a backoff that ends after the deadline must not produce a stale run.
-            if (isExpired(step.deadlineMs)) {
-                return WorkerOutcome(WorkerResult.Failure("Deadline exceeded"), attempt, deadlineExceeded = true)
-            }
-            val result = try {
-                runner.run(chainId, step.workerKey, input, attempt)
-            } catch (cause: CancellationException) {
-                throw cause
-            } catch (cause: @Suppress("TooGenericExceptionCaught") Exception) {
-                // The exception belongs to this worker: the chain has to report the step it
-                // happened in, not the first step of the chain.
-                log(Logger.Level.ERROR, "Worker ${step.workerKey} of chain $chainId failed", cause)
-                WorkerResult.Failure(cause.message ?: "Worker ${step.workerKey} failed")
-            }
-            // The worker may have swallowed the cancellation and returned an ordinary result.
-            // The chain is over either way: nothing it returns is published and no further
-            // attempt starts.
-            currentCoroutineContext().ensureActive()
-            when (result) {
-                is WorkerResult.Success -> return WorkerOutcome(result, attempt)
-
-                is WorkerResult.Failure -> {
-                    // The legacy retry hint is honoured: a worker that says so is retried
-                    // with its own policy.
-                    if (!result.shouldRetry || !canRetry(step.constraints, attempt, null)) {
-                        return WorkerOutcome(result, attempt)
-                    }
-                    delay(backoffDelay(step.constraints, attempt))
-                    attempt++
-                }
-
-                is WorkerResult.Retry -> {
-                    if (!canRetry(step.constraints, attempt, result.attemptCap)) {
-                        // The worker asked for a retry the policy does not allow: the chain
-                        // reports the failure it is.
-                        return WorkerOutcome(WorkerResult.Failure(result.reason), attempt)
-                    }
-                    delay(result.delayMs ?: backoffDelay(step.constraints, attempt))
-                    attempt++
-                }
-            }
-        }
-    }
-
-    /**
-     * Merges the output of the previous step into the input of this one.
-     *
-     * The input has to be a JSON object. A malformed input - or one that is not an object at
-     * all - would silently become an empty object and the caller's data would be lost without
-     * a word. Such a request is refused at the boundary of the backend, before a single
-     * worker is armed; this is the backstop, and it fails loudly instead of quietly dropping
-     * the data.
-     */
-    private fun mergeJson(base: String?, overlay: JsonObject?): String? {
-        val baseObject = base?.let { text ->
-            val element = Json.parseToJsonElement(text)
-            require(element is JsonObject) {
-                "The input of a step that merges the previous output has to be a JSON object"
-            }
-            element
-        } ?: JsonObject(emptyMap())
-        if (overlay == null) return base
-        return JsonObject(baseObject + overlay).toString()
-    }
-
-    /**
-     * Whether the deadline has passed.
-     *
-     * A deadline is a Unix epoch millisecond: a worker that has not started by then must not
-     * start at all. `now == deadline` is already too late - the work would be stale.
-     */
-    private fun isExpired(deadlineEpochMillis: Long?): Boolean =
-        deadlineEpochMillis != null && clock.millis() >= deadlineEpochMillis
-
-    /** Whether another attempt is allowed, honouring the result cap and the request ceiling. */
-    private fun canRetry(constraints: Constraints, attempt: Int, attemptCap: Int?): Boolean {
-        val maxAttempts = attemptCap ?: if (constraints.maxRetries >= 0) {
-            constraints.maxRetries + 1
-        } else {
-            defaultMaxRetries + 1
-        }
-        return attempt + 1 < maxAttempts
-    }
-
-    /** The retry delay for [attempt], following the request's backoff policy. */
-    private fun backoffDelay(constraints: Constraints, attempt: Int): Long {
-        val base = constraints.backoffDelayMs.coerceAtLeast(0)
-        val delay = when (constraints.backoffPolicy) {
-            BackoffPolicy.LINEAR -> saturatingMultiply(base, attempt + 1L)
-            BackoffPolicy.EXPONENTIAL ->
-                saturatingMultiply(base, 1L shl attempt.coerceAtMost(MAX_BACKOFF_SHIFT))
-        }
-        return delay.coerceAtMost(MAX_BACKOFF_DELAY_MS)
-    }
-
-    /**
-     * A multiplication that saturates instead of overflowing.
-     *
-     * `base * (attempt + 1)` with a large base overflows into a negative number, and a
-     * negative delay is not a delay at all: the retry would run immediately, again and again,
-     * and the task would burn a core instead of backing off.
-     */
-    private fun saturatingMultiply(a: Long, b: Long): Long = when {
-        a <= 0L || b <= 0L -> 0L
-        a > Long.MAX_VALUE / b -> Long.MAX_VALUE
-        else -> a * b
     }
 
     private fun record(
@@ -1237,10 +1292,18 @@ internal class JvmTaskEngine(
     companion object {
         const val DEFAULT_MAX_RETRIES: Int = 3
         const val HISTORY_LIMIT: Int = 500
+
+        /**
+         * How many execution outcomes this engine keeps.
+         *
+         * The window is a promise with an expiry: an outcome that has been dropped is
+         * reported as [ExecutionOutcome.Unknown], never as a wrong result.
+         */
+        const val EXECUTION_RETENTION: Int = 500
         const val MAX_BACKOFF_DELAY_MS: Long = 6 * 60 * 60 * 1000L
         const val MAX_BACKOFF_SHIFT: Int = 16
         const val PLATFORM: String = "jvm"
-        private const val TAG = "KmpWorkManagerJvm"
+        internal const val TAG = "KmpWorkManagerJvm"
 
         /**
          * The states in which a registration is over.
@@ -1257,7 +1320,7 @@ internal class JvmTaskEngine(
 }
 
 /** What one attempt produced: the result plus the chain bookkeeping behind it. */
-private data class RunOutcome(
+internal data class RunOutcome(
     val result: WorkerResult,
     /** The 0-based index of the step that failed, if the run was a chain. */
     val failedStep: Int? = null,
@@ -1278,7 +1341,7 @@ private data class RunOutcome(
 )
 
 /** The outcome of one chain worker: its result and the retries it needed. */
-private data class WorkerOutcome(
+internal data class WorkerOutcome(
     val result: WorkerResult,
     val retries: Int,
     /**
@@ -1288,6 +1351,29 @@ private data class WorkerOutcome(
      * stages that depend on it do not run.
      */
     val deadlineExceeded: Boolean = false
+)
+
+/**
+ * What created a pending follow-up.
+ *
+ * The two origins share the one follow-up slot of a task, but they are not the same thing:
+ * a run-now follow-up runs the task as it is registered, while an enqueue follow-up runs the
+ * payload of the request that asked for it - and it does not move the state of the task it
+ * runs behind.
+ */
+internal enum class FollowUpOrigin { RUN_NOW, ENQUEUE }
+
+/**
+ * The result of an immediate run request.
+ *
+ * @property disposition What became of the request.
+ * @property executionId The identity of the execution that satisfies the request, when the
+ *   engine knows it. It is the identity of the running execution for a coalesced request and
+ *   the identity the follow-up will carry for a queued one.
+ */
+internal data class JvmRunNow(
+    val disposition: JvmImmediateResult,
+    val executionId: ExecutionId? = null
 )
 
 /** The outcome of an immediate run request. */

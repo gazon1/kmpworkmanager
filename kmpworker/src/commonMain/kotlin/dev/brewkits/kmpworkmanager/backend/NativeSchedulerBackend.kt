@@ -1,7 +1,11 @@
 package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
+import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
 import dev.brewkits.kmpworkmanager.background.domain.ScheduleResult
 import dev.brewkits.kmpworkmanager.background.domain.TaskChain
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
@@ -74,6 +78,62 @@ internal class NativeSchedulerBackend(
             enqueueLegacyChain(chain, request.id, request.policy)
             BackendResult.Success(ScheduleReceipt(request.id))
         }
+    }
+
+    /**
+     * Starts a registered task right now, without touching its schedule.
+     *
+     * The native engines own the guarantee - the one pending follow-up of a task, the
+     * coalescing of repeated requests and the exclusion of two executions of the same
+     * identity. This adapter only translates the answer into the SPI vocabulary.
+     */
+    override suspend fun runNow(request: BackendRunNowRequest): BackendResult<RunNowReceipt> {
+        unsupported(setOf(BackendCapability.IMMEDIATE_EXECUTION))?.let { return it }
+        if (request.id.isBlank()) {
+            return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "The task id must not be blank")
+        }
+        return capture {
+            when (val outcome = nativeScheduler.runNow(request.id)) {
+                is RunNowOutcome.Started -> BackendResult.Success(
+                    RunNowReceipt(request.id, RunNowDisposition.STARTED, outcome.executionId)
+                )
+                is RunNowOutcome.Coalesced -> BackendResult.Success(
+                    RunNowReceipt(request.id, RunNowDisposition.COALESCED, outcome.executionId)
+                )
+                is RunNowOutcome.Queued -> BackendResult.Success(
+                    RunNowReceipt(request.id, RunNowDisposition.QUEUED, outcome.executionId)
+                )
+                is RunNowOutcome.UnknownTask -> BackendResult.Rejected(
+                    RejectionReason.UNKNOWN_TASK,
+                    "No task registered with id '${request.id}'"
+                )
+                is RunNowOutcome.Rejected -> BackendResult.Rejected(
+                    outcome.reason.toRejectionReason(),
+                    outcome.message
+                )
+            }
+        }
+    }
+
+    /**
+     * Awaits the terminal outcome of one execution of a native engine.
+     *
+     * The Android engine can reattach to an execution after a process recreation, as long as
+     * WorkManager still knows the work; an execution id it never issued comes back as
+     * [ExecutionOutcome.Unknown].
+     */
+    override suspend fun awaitExecution(executionId: ExecutionId): BackendResult<ExecutionOutcome> {
+        unsupported(setOf(BackendCapability.EXECUTION_OUTCOME_OBSERVATION))?.let { return it }
+        return capture { BackendResult.Success(nativeScheduler.awaitExecution(executionId)) }
+    }
+
+    /** The public rejection vocabulary mapped back onto the SPI one. */
+    private fun RunNowRejection.toRejectionReason(): RejectionReason = when (this) {
+        RunNowRejection.INVALID_REQUEST -> RejectionReason.INVALID_REQUEST
+        RunNowRejection.DEADLINE_ALREADY_PASSED -> RejectionReason.DEADLINE_ALREADY_PASSED
+        RunNowRejection.BACKEND_CLOSED -> RejectionReason.BACKEND_NOT_READY
+        RunNowRejection.UNSUPPORTED -> RejectionReason.OS_POLICY
+        RunNowRejection.CHAIN_ID -> RejectionReason.INVALID_REQUEST
     }
 
     internal suspend fun enqueueLegacyChain(chain: TaskChain, id: String?, policy: ExistingPolicy) =

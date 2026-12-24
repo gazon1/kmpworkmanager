@@ -2,6 +2,7 @@ package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.ALLOW_WHILE_IDLE
@@ -10,6 +11,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendCapability.CHARGING_CONSTRAINT
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.CONTENT_URI
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.DEVICE_IDLE
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.EXACT_TIME
+import dev.brewkits.kmpworkmanager.backend.BackendCapability.FOLLOW_UP_SCHEDULING
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.NETWORK_CONSTRAINTS
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.ONE_TIME
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.PERIODIC
@@ -34,6 +36,10 @@ fun BackendTaskRequest.requiredCapabilities(): Set<BackendCapability> = buildSet
     addAll(constraints.requiredCapabilities())
     if (tags.isNotEmpty()) add(TASK_TAGS)
     if (deadlineEpochMillis != null) add(TASK_DEADLINE)
+    // The one-follow-up policy needs a backend that can hold a follow-up slot per identity.
+    // A backend that cannot refuses the policy explicitly instead of quietly downgrading it
+    // to KEEP, which would silently drop the request the caller made.
+    if (policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP) add(FOLLOW_UP_SCHEDULING)
 }
 
 @InternalKmpWorkManagerApi

@@ -1,5 +1,7 @@
 package dev.brewkits.kmpworkmanager.backend
 
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
@@ -50,6 +52,42 @@ interface BackendOperations {
     suspend fun clearExecutionHistory(): BackendResult<Unit> =
         BackendResult.Unsupported(BackendCapability.EXECUTION_HISTORY)
     fun flushPendingProgress(): BackendResult<Unit> = BackendResult.Unsupported(BackendCapability.CHAIN_PROGRESS)
+
+    /**
+     * Starts an already registered task right now, without touching its schedule.
+     *
+     * The contract is the same on every backend:
+     *
+     * 1. If no execution of the task is active, the request starts one execution as soon as
+     *    the backend's own scheduling rules permit.
+     * 2. If an *immediate* execution of the task is already running, the request is
+     *    **coalesced** into it: no second execution starts and the running one satisfies the
+     *    request.
+     * 3. If a *scheduled* execution of the task is running, the request reserves the one
+     *    **pending follow-up** of that task. The follow-up starts only after the running
+     *    execution has physically exited - never next to it, not even when the worker
+     *    ignores its cancellation. Any number of requests that arrive while that follow-up
+     *    is pending are coalesced into it: the backlog never grows beyond one.
+     * 4. A run-now never resets, replaces or shifts a recurring schedule.
+     *
+     * The receipt names the execution that satisfies the request, so the caller can await
+     * *that* execution's outcome. It does not promise that the work is finished.
+     */
+    suspend fun runNow(request: BackendRunNowRequest): BackendResult<RunNowReceipt> =
+        BackendResult.Unsupported(BackendCapability.IMMEDIATE_EXECUTION)
+
+    /**
+     * Awaits the terminal outcome of one particular execution.
+     *
+     * The execution identity comes from a run-now receipt or from another source that names
+     * an execution. An unknown or already pruned identity answers with
+     * [ExecutionOutcome.Unknown] instead of waiting forever.
+     *
+     * Cancelling a waiter cancels the *waiter* only: the execution keeps running and the
+     * other waiters keep their answer.
+     */
+    suspend fun awaitExecution(executionId: ExecutionId): BackendResult<ExecutionOutcome> =
+        BackendResult.Unsupported(BackendCapability.EXECUTION_OUTCOME_OBSERVATION)
 }
 
 /**

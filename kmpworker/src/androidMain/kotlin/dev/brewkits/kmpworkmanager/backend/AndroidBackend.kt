@@ -7,6 +7,9 @@ import dev.brewkits.kmpworkmanager.backend.BackendCapability.BOOT_RECOVERY
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.CHARGING_CONSTRAINT
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.CONTENT_URI
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.EXACT_TIME
+import dev.brewkits.kmpworkmanager.backend.BackendCapability.EXECUTION_OUTCOME_OBSERVATION
+import dev.brewkits.kmpworkmanager.backend.BackendCapability.FOLLOW_UP_SCHEDULING
+import dev.brewkits.kmpworkmanager.backend.BackendCapability.IMMEDIATE_EXECUTION
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.EXECUTION_HISTORY
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.NETWORK_CONSTRAINTS
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.ONE_TIME
@@ -74,6 +77,19 @@ internal val androidBackendCapabilities = BackendCapabilities(setOf(
     CapabilitySupport(
         BOOT_RECOVERY, Guarantee.BEST_EFFORT,
         "WorkManager and AlarmBootReceiver with required manifest/permissions"
+    ),
+    CapabilitySupport(
+        IMMEDIATE_EXECUTION, Guarantee.BEST_EFFORT,
+        "A registered task can be started now; the library keeps the exclusion slot itself"
+    ),
+    CapabilitySupport(
+        EXECUTION_OUTCOME_OBSERVATION, Guarantee.BEST_EFFORT,
+        "The outcome of an execution of this process, or of one WorkManager still knows"
+    ),
+    CapabilitySupport(
+        FOLLOW_UP_SCHEDULING, Guarantee.GUARANTEED,
+        "Exactly one follow-up execution per task identity, started only after the running " +
+            "execution has physically exited"
     )
 ))
 

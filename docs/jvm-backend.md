@@ -49,6 +49,8 @@ table: an absent capability means the operation is rejected with
 | `WINDOWED` | `BEST_EFFORT` | Runs at the start of the window; the window end acts as the deadline. |
 | `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
 | `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | One-time tasks start without waiting for a scheduler tick. |
+| `EXECUTION_OUTCOME_OBSERVATION` | `BEST_EFFORT` | The outcome of one execution can be awaited while the process lives; the outcomes are gone when it exits. |
+| `FOLLOW_UP_SCHEDULING` | `GUARANTEED` | Exactly one follow-up execution per task identity, started only after the running execution has physically exited. |
 | `TASK_TAGS` | `GUARANTEED` | Tags are held in memory for the lifetime of the process. |
 | `TASK_DEADLINE` | `BEST_EFFORT` | A task whose deadline passed is skipped instead of executed - a run-now does not start it either. |
 | `TASK_CANCELLATION` | `BEST_EFFORT` | Cancels the loop and requests cooperative cancellation of a running worker. |
@@ -193,6 +195,29 @@ The other side of the rule is a recurring execution that wakes up while a run-no
 flight: it waits for that run instead of running the worker a second time at the same moment.
 The wait shifts the cadence of that one execution - the next period is measured from its end
 - and it never produces a catch-up burst.
+
+## Execution identities
+
+Every execution the backend runs has a stable identity. The receipt of a run-now names it,
+and `awaitExecution(executionId)` waits for the terminal outcome of exactly that run:
+
+```kotlin
+val receipt = backend.runNow("sync")   // BackendResult.Success(RunNowReceipt)
+val executionId = receipt.value.executionId
+val outcome = backend.awaitExecution(executionId)   // BackendResult.Success(ExecutionOutcome)
+```
+
+The rules:
+
+- **The identity belongs to the run, not to the task.** One task runs many times; only the
+  execution identity says which run a waiter is waiting for.
+- **Several waiters share one answer.** Cancelling one waiter cancels that waiter only.
+- **An unknown identity answers with `ExecutionOutcome.Unknown`** instead of waiting
+  forever - never issued, or already pruned from the retention window.
+- **The outcomes live in the process.** They are gone when the JVM exits; a caller that
+  needs the outcome to survive a restart has to persist it itself. (On Android the
+  identity is the id of the WorkManager request, so a caller can reattach to an execution
+  after the process was recreated.)
 
 ## Time
 

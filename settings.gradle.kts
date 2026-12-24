@@ -47,6 +47,9 @@ include(":kmpworker-http")
 include(":kmpworker-annotations")
 include(":kmpworker-ksp")
 include(":kmpworker-testing")
+// Optional DI integration: Koin lives here and nowhere else. Core, the Android facade and
+// the JVM backend must never acquire a transitive Koin dependency.
+include(":kmpworker-koin")
 include(":composeApp")
 
 // Spike modules are not published. They exist to evaluate candidate engines before a

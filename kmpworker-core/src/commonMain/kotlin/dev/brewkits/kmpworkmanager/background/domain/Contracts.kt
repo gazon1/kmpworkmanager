@@ -144,9 +144,30 @@ enum class Qos {
  * - [UPDATE]: The existing periodic task's constraints and input are updated **without**
  *   resetting the interval timer. The next execution time is preserved. Ignored for
  *   one-time tasks (treated as [REPLACE]).
+ * - [QUEUE_ONE_FOLLOW_UP]: The request does not replace anything. If no work of that identity
+ *   is active, the request is enqueued normally. If an execution of that identity is running,
+ *   exactly **one** follow-up execution is retained: it starts after the running execution has
+ *   physically exited and never runs next to it. Every further request that arrives while
+ *   that follow-up is pending is coalesced into it - the backlog never grows beyond one.
+ *   A request that arrives while the work is still *pending* (armed, not started) is coalesced
+ *   into the pending execution: the payload of the first registration wins. The recurring
+ *   schedule is never reset by a follow-up.
  */
 enum class ExistingPolicy {
     KEEP,
     REPLACE,
-    UPDATE
+    UPDATE,
+
+    /**
+     * Keeps the work that is already running and retains exactly one follow-up execution.
+     *
+     * The policy exists for event-driven work: "something happened, run once more when the
+     * current run is over". Repeated events during one run do not pile up - they all end up
+     * in the same single follow-up.
+     *
+     * The follow-up carries the payload of the request that **created** it. A request that
+     * arrives while a follow-up is already pending is coalesced into that follow-up and does
+     * not change its payload. This rule is deterministic and identical on every backend.
+     */
+    QUEUE_ONE_FOLLOW_UP
 }

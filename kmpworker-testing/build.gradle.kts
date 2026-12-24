@@ -30,6 +30,10 @@ kotlin {
     // A real JVM target: the fake scheduler is a test double for the Core SPI, so it must
     // be usable from a plain JVM (desktop) test suite — not only from an Android one.
     jvm()
+    // Same JVM bytecode level as the other published modules: the contract suite in this
+    // module is consumed by the JVM backend's test source set, which runs on a JDK 17
+    // toolchain. A newer bytecode level would break the consumer at class-load time.
+    jvmToolchain(17)
 
     // Support Maven Central requirements
     withSourcesJar()

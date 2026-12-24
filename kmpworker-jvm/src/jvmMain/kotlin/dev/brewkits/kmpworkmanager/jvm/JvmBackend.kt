@@ -9,6 +9,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendContext
 import dev.brewkits.kmpworkmanager.backend.BackendDescriptor
 import dev.brewkits.kmpworkmanager.backend.BackendExecutionHost
 import dev.brewkits.kmpworkmanager.backend.BackendExecutionRequest
+import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.backend.BackendId
 import dev.brewkits.kmpworkmanager.backend.BackendLogger
 import dev.brewkits.kmpworkmanager.backend.BackendResult
@@ -18,8 +19,12 @@ import dev.brewkits.kmpworkmanager.backend.CapabilitySupport
 import dev.brewkits.kmpworkmanager.backend.Guarantee
 import dev.brewkits.kmpworkmanager.backend.PlatformBackend
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
+import dev.brewkits.kmpworkmanager.backend.RunNowDisposition
+import dev.brewkits.kmpworkmanager.backend.RunNowReceipt
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
@@ -89,6 +94,18 @@ val jvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
             BackendCapability.IMMEDIATE_EXECUTION,
             Guarantee.BEST_EFFORT,
             "One-time tasks start without waiting for a scheduler tick"
+        ),
+        CapabilitySupport(
+            BackendCapability.EXECUTION_OUTCOME_OBSERVATION,
+            Guarantee.BEST_EFFORT,
+            "In-memory outcomes of the executions this backend ran; they are gone when the " +
+                "process exits"
+        ),
+        CapabilitySupport(
+            BackendCapability.FOLLOW_UP_SCHEDULING,
+            Guarantee.GUARANTEED,
+            "Exactly one follow-up execution per task identity, started only after the " +
+                "running execution has physically exited"
         ),
         CapabilitySupport(
             BackendCapability.TASK_TAGS,
@@ -411,31 +428,66 @@ class JvmBackend(
      * not started by a run-now either - the run is refused with
      * [RejectionReason.DEADLINE_ALREADY_PASSED].
      */
-    fun runNow(taskId: String): BackendResult<Unit> {
+    override suspend fun runNow(request: BackendRunNowRequest): BackendResult<RunNowReceipt> =
+        runNowInternal(request.id)
+
+    private fun runNowInternal(taskId: String): BackendResult<RunNowReceipt> {
         notReady()?.let { return it }
-        return when (engine.runNow(taskId)) {
-            JvmImmediateResult.STARTED -> BackendResult.Success(Unit)
-            // The run is queued behind the recurring execution that is in flight: it starts
+        if (taskId.isBlank()) {
+            return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "The task id must not be blank")
+        }
+        val run = engine.runNow(taskId)
+        return when (run.disposition) {
+            JvmImmediateResult.STARTED -> BackendResult.Success(
+                RunNowReceipt(taskId, RunNowDisposition.STARTED, run.executionId)
+            )
+            // The run is queued behind the scheduled execution that is in flight: it starts
             // as soon as that execution is over.
-            JvmImmediateResult.QUEUED -> BackendResult.Success(Unit)
-            JvmImmediateResult.ALREADY_RUNNING -> BackendResult.Success(Unit)
+            JvmImmediateResult.QUEUED -> BackendResult.Success(
+                RunNowReceipt(taskId, RunNowDisposition.QUEUED, run.executionId)
+            )
+            // The request was coalesced into an execution that already exists: the running
+            // immediate run, or the one pending follow-up, satisfies it.
+            JvmImmediateResult.ALREADY_RUNNING -> BackendResult.Success(
+                RunNowReceipt(taskId, RunNowDisposition.COALESCED, run.executionId)
+            )
             JvmImmediateResult.UNKNOWN ->
-                BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "No task registered with id '$taskId'")
+                BackendResult.Rejected(RejectionReason.UNKNOWN_TASK, "No task registered with id '${taskId}'")
             // A cancelled task stays cancelled: running it now would undo the cancellation
             // the caller already observed.
             JvmImmediateResult.CANCELLED ->
-                BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task '$taskId' was cancelled")
+                BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task '${taskId}' was cancelled")
             // The deadline of the request applies to a run-now as well: work that is already
             // stale must not start.
             JvmImmediateResult.DEADLINE_PASSED ->
                 BackendResult.Rejected(
                     RejectionReason.DEADLINE_ALREADY_PASSED,
-                    "The deadline of task '$taskId' has passed"
+                    "The deadline of task '${taskId}' has passed"
                 )
             // A closed backend starts no new work: the run would outlive the close.
             JvmImmediateResult.CLOSED ->
                 BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY, "The backend was closed")
         }
+    }
+
+    /**
+     * Runs a registered task right now, without touching its schedule.
+     *
+     * A convenience over [runNow] for the callers that only have the task id. The receipt
+     * says what became of the request and names the execution that satisfies it.
+     */
+    fun runNow(taskId: String): BackendResult<RunNowReceipt> = runNowInternal(taskId)
+
+    /**
+     * Awaits the outcome of one execution this backend ran.
+     *
+     * The outcomes live in the process: they are gone when it exits. An execution that was
+     * never issued - or whose outcome has already been pruned - answers with
+     * [ExecutionOutcome.Unknown] instead of waiting forever.
+     */
+    override suspend fun awaitExecution(executionId: ExecutionId): BackendResult<ExecutionOutcome> {
+        notReady()?.let { return it }
+        return BackendResult.Success(engine.awaitOutcome(executionId))
     }
 
     override fun observeTaskState(id: String): BackendResult<Flow<TaskState>> {

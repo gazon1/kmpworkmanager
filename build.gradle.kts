@@ -145,6 +145,9 @@ val expectedMavenArtifacts = listOf(
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-testing-jvm",
+    "kmpworkmanager-koin",
+    "kmpworkmanager-koin-android",
+    "kmpworkmanager-koin-jvm",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -635,6 +638,94 @@ val verifyJvmBackendPublication by tasks.registering {
     }
 }
 
+// The isolated consumer check for the JVM backend (issue 62).
+//
+// The publication checks above look at the staged *files*. This task proves what an
+// independent consumer actually gets: a separate Gradle build that declares
+// `dev.brewkits:kmpworkmanager-jvm:<VERSION_NAME>` as an ordinary external dependency,
+// resolves it from the staging repository, selects the JVM variant through the module
+// metadata and compiles against the public API with Core resolved transitively.
+//
+// The fixture is a build of its own (`samples/jvm-backend`): it never sees a `project(...)`
+// dependency, a composite build or an unpublished project output, and it needs neither the
+// Android SDK nor Apple tooling.
+val verifyJvmBackendConsumer by tasks.registering(GradleBuild::class) {
+    group = "publishing"
+    description = "Compile and run an isolated consumer against the staged JVM backend."
+
+    dependsOn(":kmpworker-core:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val stagingDir = layout.buildDirectory.dir("maven-central-staging")
+
+    dir = layout.projectDirectory.dir("samples/jvm-backend").asFile
+    tasks = listOf("clean", "test", "verifyPublishedJvmVariant")
+    startParameter.projectProperties = startParameter.projectProperties + mapOf(
+        "backendVersion" to versionName,
+        "backendRepository" to stagingDir.get().asFile.absolutePath
+    )
+}
+
+// The Koin integration is optional, and optional has to mean optional: Koin may appear in
+// the publication of the integration artifact and in nothing else. Core, the Android facade
+// and the JVM backend must stay usable by an application that has no DI container at all.
+val verifyKoinPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify the staged Koin integration and that Koin appears in no other publication."
+    dependsOn(":kmpworker-koin:publishAllPublicationsToMavenCentralLocalRepository")
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    doLast {
+        val koinArtifacts = listOf(
+            "kmpworkmanager-koin",
+            "kmpworkmanager-koin-jvm",
+            "kmpworkmanager-koin-android"
+        )
+        koinArtifacts.forEach { artifact ->
+            val directory = staging.get().dir("$artifact/$versionName").asFile
+            check(directory.isDirectory) { "Missing staged publication for " + artifact }
+            val pom = directory.resolve("$artifact-$versionName.pom")
+            check(pom.isFile) { "Missing POM for " + artifact }
+            val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                .newDocumentBuilder().parse(pom)
+            val root = xml.documentElement
+            check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
+                "Wrong groupId in the POM of " + artifact
+            }
+            check(root.getElementsByTagName("artifactId").item(0).textContent == artifact) {
+                "Wrong artifactId in the POM of " + artifact
+            }
+            val deps = root.getElementsByTagName("dependency")
+            val declared = (0 until deps.length).map { index ->
+                val dep = deps.item(index) as org.w3c.dom.Element
+                dep.getElementsByTagName("groupId").item(0).textContent to
+                    dep.getElementsByTagName("artifactId").item(0).textContent
+            }
+            check(declared.any { it.first == "io.insert-koin" }) {
+                artifact + " must depend on Koin, found " + declared
+            }
+            check(declared.all { it.first in setOf("io.insert-koin", "dev.brewkits", "org.jetbrains.kotlin") }) {
+                artifact + " must depend on Koin, Core and the Kotlin runtime only - found " + declared
+            }
+        }
+
+        // Koin appears only in the integration artifact: no other publication of this
+        // library may pull a DI container into an application that did not ask for one.
+        staging.get().asFile.listFiles()?.forEach { moduleDirectory ->
+            if (!moduleDirectory.isDirectory || moduleDirectory.name in koinArtifacts) return@forEach
+            val versionDirectory = File(moduleDirectory, versionName)
+            versionDirectory.listFiles { file -> file.name.endsWith(".pom") }?.forEach { pom ->
+                check(!pom.readText().contains("io.insert-koin")) {
+                    "Koin leaked into the publication " + pom.name
+                }
+            }
+        }
+    }
+}
+
 // Proves that the publication check rejects a broken publication. Without it the
 // check is only ever exercised against a healthy staging directory, which is exactly
 // the situation in which a check that looks right but checks nothing stays green.
@@ -651,6 +742,8 @@ val verifyMavenStaging by tasks.registering {
 
     dependsOn(verifyCorePublication)
     dependsOn(verifyJvmBackendPublication)
+    dependsOn(verifyJvmBackendConsumer)
+    dependsOn(verifyKoinPublication)
     dependsOn("testAndroidFacadePublicationVerification")
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
@@ -658,6 +751,7 @@ val verifyMavenStaging by tasks.registering {
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-koin:publishAllPublicationsToMavenCentralLocalRepository")
 
     outputs.upToDateWhen { false }
 
@@ -701,6 +795,7 @@ tasks.register<Zip>("generateFullMavenZip") {
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-koin:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(verifyMavenStaging)
     
     // Checksums are handled by each module or a global step

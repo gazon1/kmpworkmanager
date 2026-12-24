@@ -117,6 +117,58 @@ process-death survival.
 
 ---
 
+## 4b. Run-now requests and execution observation
+
+Two new operations on the platform-neutral SPI, with the same contract on Android and on
+the JVM backend:
+
+```kotlin
+val outcome = scheduler.runNow("data-sync")
+val executionId = (outcome as? RunNowOutcome.Started)?.executionId
+val result = executionId?.let { scheduler.awaitExecution(it) }
+```
+
+* `runNow(id)` starts a registered task right now, without touching its schedule. A
+  repeated request is **coalesced** into the running execution; a request that arrives
+  while a *scheduled* execution is running is **queued** behind it as the one pending
+  follow-up of the task.
+* `awaitExecution(executionId)` waits for the terminal outcome of one particular run.
+  Several waiters share one answer, and an identity that was never issued answers with
+  `ExecutionOutcome.Unknown` instead of waiting forever.
+
+Nothing breaks for an existing application: both operations are new members with a
+default that throws `UnsupportedBackendCapabilityException` on a backend that does not
+implement them.
+
+The new `ExistingPolicy.QUEUE_ONE_FOLLOW_UP` works the same way on both backends: an
+enqueue request that collides with running work retains exactly one successor for it,
+which starts only after the running execution has physically exited. The payload of the
+first registration wins.
+
+---
+
+## 4c. The optional Koin integration
+
+Koin is now supported - in its own artifact, so that no application without a DI
+container acquires one:
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-koin:4.0.0")
+}
+```
+
+```kotlin
+val runtime = BackendRuntime.create(
+    backend = backend,
+    workerFactory = koinWorkerFactory(koin),
+)
+```
+
+See [`koin-integration.md`](koin-integration.md).
+
+---
+
 ## 5. The sample app
 
 The Compose sample now has two targets:
@@ -170,4 +222,5 @@ negative and positive regression fixtures.
   how an iOS backend would integrate with the Core SPI.
 * [`ARCHITECTURE.md`](ARCHITECTURE.md) - the module layout after the split.
 * [`jvm-backend.md`](jvm-backend.md) - the JVM backend and its capabilities.
+* [`koin-integration.md`](koin-integration.md) - the optional Koin adapter.
 * [`../CHANGELOG.md`](../CHANGELOG.md) - the full release history.

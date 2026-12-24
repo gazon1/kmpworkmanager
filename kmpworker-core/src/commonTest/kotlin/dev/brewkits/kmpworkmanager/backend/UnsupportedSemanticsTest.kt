@@ -295,7 +295,10 @@ class UnsupportedSemanticsTest {
             BackendCapability.UNMETERED_NETWORK_CONSTRAINT,
             BackendCapability.CHARGING_CONSTRAINT,
             BackendCapability.TASK_TAGS,
-            BackendCapability.TASK_DEADLINE
+            BackendCapability.TASK_DEADLINE,
+            // The one-follow-up policy is a request field: a request that asks for it needs
+            // a backend that can keep the one-follow-up bound.
+            BackendCapability.FOLLOW_UP_SCHEDULING
         )
         val operationGated = setOf(
             BackendCapability.TASK_CANCELLATION,
@@ -306,12 +309,18 @@ class UnsupportedSemanticsTest {
             BackendCapability.TASK_QUERY,
             BackendCapability.EXECUTION_HISTORY,
             BackendCapability.TASK_CHAINS,
-            BackendCapability.CHAIN_PROGRESS
+            BackendCapability.CHAIN_PROGRESS,
+            // The observation of one execution is an operation: a backend that cannot report
+            // it says so instead of resolving every wait with a made-up answer.
+            BackendCapability.EXECUTION_OUTCOME_OBSERVATION
         )
         // Backend behaviour claims: they describe what the backend guarantees, not a request
         // field the runtime can gate. IMMEDIATE_EXECUTION in particular is not a gate: a plain
         // one-time task without a delay is not an "immediate execution" request.
         val behaviourOnly = setOf(
+            // A calendar recurrence is a backend behaviour claim as well: no request field
+            // of the SPI v1 model produces it.
+            BackendCapability.CALENDAR_RECURRENCE,
             BackendCapability.PERSISTENT_SCHEDULE,
             BackendCapability.PROCESS_DEATH_RECOVERY,
             BackendCapability.BOOT_RECOVERY,
@@ -346,6 +355,9 @@ class UnsupportedSemanticsTest {
         ).requiredCapabilities()
         produced += request().copy(tags = setOf("tag")).requiredCapabilities()
         produced += request().copy(deadlineEpochMillis = Long.MAX_VALUE).requiredCapabilities()
+        produced += request()
+            .copy(policy = dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+            .requiredCapabilities()
 
         assertEquals(requestGated, produced)
     }

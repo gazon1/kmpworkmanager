@@ -26,7 +26,6 @@
     <ID>MaxLineLength:NativeTaskScheduler.kt$NativeTaskScheduler$is TaskTrigger.ContentUri -&gt; scheduleContentUriWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)</ID>
     <ID>MaxLineLength:NativeTaskScheduler.kt$NativeTaskScheduler$is TaskTrigger.OneTime -&gt; scheduleOneTimeWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)</ID>
     <ID>MaxLineLength:NativeTaskScheduler.kt$NativeTaskScheduler$is TaskTrigger.Periodic -&gt; schedulePeriodicWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)</ID>
-    <ID>MaxLineLength:NativeTaskScheduler.kt$NativeTaskScheduler$throw IllegalArgumentException("Periodic task input too large (&gt; 8KB). WorkManager reuses Data, so disk spill is unsafe.")</ID>
     <ID>MaxLineLength:NativeTaskScheduler.kt$NativeTaskScheduler$val canSchedule = if (android.os.Build.VERSION.SDK_INT &gt;= android.os.Build.VERSION_CODES.S) alarmManager.canScheduleExactAlarms() else true</ID>
     <ID>MaxLineLength:NativeTaskScheduler.kt$NativeTaskScheduler.Companion$Logger.i(LogTags.SCHEDULER, "Cleaned up $deleted zombie overflow file(s), freed ${freed / 1024}KB")</ID>
     <ID>MaxLineLength:OverflowFileRegistry.kt$OverflowFileRegistry$Logger.i(LogTags.ALARM, "OverflowFileRegistry: migrated $migrated legacy entrie(s) to file-backed storage")</ID>
@@ -58,7 +57,6 @@
     <ID>TooManyFunctions:NativeTaskScheduler.kt$NativeTaskScheduler : BackgroundTaskScheduler</ID>
     <ID>UnusedParameter:NativeTaskScheduler.kt$NativeTaskScheduler$constraints: Constraints</ID>
     <ID>UseCheckOrError:KmpWorkManager.android.kt$KmpWorkManagerAndroid$throw IllegalStateException("KmpWorkManager already initialized")</ID>
-    <ID>UseRequire:NativeTaskScheduler.kt$NativeTaskScheduler$throw IllegalArgumentException("Periodic task input too large (&gt; 8KB). WorkManager reuses Data, so disk spill is unsafe.")</ID>
     <ID>WildcardImport:BaseKmpWorker.kt$import dev.brewkits.kmpworkmanager.background.domain.*</ID>
     <ID>WildcardImport:KmpHeavyWorker.kt$import dev.brewkits.kmpworkmanager.background.domain.*</ID>
     <ID>WildcardImport:KmpWorker.kt$import dev.brewkits.kmpworkmanager.background.domain.*</ID>

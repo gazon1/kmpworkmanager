@@ -1,0 +1,135 @@
+package dev.brewkits.kmpworkmanager.background.data
+
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.utils.LogTags
+import dev.brewkits.kmpworkmanager.utils.Logger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * The WorkManager side of the executions: the work that runs them, the watcher that follows
+ * a running work, and the outcome a finished work stands for.
+ */
+internal class NativeExecutionWork(
+    private val workManager: WorkManager,
+    private val outcomes: NativeOutcomeRegistry,
+    private val slots: NativeExecutionSlots,
+    private val scope: CoroutineScope
+) {
+    /**
+     * Enqueues the one-time work that runs an execution.
+     *
+     * The work carries the identity of the execution in its input data, so the worker can
+     * report the outcome under it and release the slot it occupies.
+     */
+    fun enqueue(taskId: String, task: RegisteredTask, executionId: String, origin: FollowUpOrigin) {
+        val workId = UUID.fromString(executionId)
+        val builder = if (task.constraints.isHeavyTask) {
+            OneTimeWorkRequestBuilder<KmpHeavyWorker>()
+        } else {
+            OneTimeWorkRequestBuilder<KmpWorker>()
+        }
+        builder.setId(workId)
+            .setInputData(
+                Data.Builder()
+                    .putString("workerClassName", task.workerClassName)
+                    .putString(NativeTaskScheduler.KEY_TASK_ID, taskId)
+                    .putString(NativeTaskScheduler.KEY_EXECUTION_ID, executionId)
+                    .putBoolean(NativeTaskScheduler.KEY_RUN_NOW, origin == FollowUpOrigin.RUN_NOW)
+                    .apply {
+                        task.inputJson?.let { putString("inputJson", it) }
+                        task.deadlineMs?.let { putLong(NativeTaskScheduler.KEY_DEADLINE_MS, it) }
+                        if (task.constraints.maxRetries >= 0) {
+                            putInt(NativeTaskScheduler.KEY_MAX_RETRIES, task.constraints.maxRetries)
+                        }
+                    }
+                    .build()
+            )
+            .setConstraints(androidx.work.Constraints.Builder().build())
+            .addTag(NativeTaskScheduler.TAG_KMP_TASK)
+            .addTag("id-" + taskId)
+            .addTag("worker-" + task.workerClassName)
+        task.tags.forEach { builder.addTag("user-" + it) }
+        workManager.enqueueUniqueWork(
+            executionWorkName(taskId),
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            builder.build()
+        )
+    }
+
+    /** Follows the WorkManager work of an execution and publishes its outcome. */
+    fun watch(executionId: String, workId: UUID) {
+        val alreadyWatched = !outcomes.markWatched(executionId)
+        if (alreadyWatched) return
+        scope.launch {
+            workManager.getWorkInfoByIdFlow(workId).collect { info ->
+                when {
+                    // The work is gone: nobody will ever finish it.
+                    info == null -> {
+                        outcomes.record(executionId, ExecutionOutcome.Unknown)
+                        return@collect
+                    }
+                    info.state.isFinished -> {
+                        outcomes.record(executionId, info.toOutcome())
+                        return@collect
+                    }
+                }
+            }
+        }
+    }
+
+    /** The outcome a finished work stands for. */
+    fun outcomeOf(info: WorkInfo): ExecutionOutcome = info.toOutcome()
+
+    /**
+     * Starts the follow-up that waited for an execution that is over.
+     *
+     * The work it enqueues occupies the slot of the task again, so the follow-up does not
+     * overlap with the execution it waited for.
+     */
+    fun startFollowUp(taskId: String, followUp: PersistedFollowUp) {
+        outcomes.markKnown(followUp.executionId)
+        val task = followUp.task.toRegisteredTask()
+        val deadline = task.deadlineMs
+        if (deadline != null && deadline < System.currentTimeMillis()) {
+            // The follow-up is stale: it must not start. Its waiter learns that it was
+            // skipped instead of waiting for an execution that will never happen.
+            outcomes.record(followUp.executionId, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
+            return
+        }
+        try {
+            enqueue(taskId, task, followUp.executionId, followUp.origin)
+            slots.occupy(taskId, followUp.executionId, immediate = followUp.origin == FollowUpOrigin.RUN_NOW)
+        } catch (cause: IllegalStateException) {
+            failFollowUp(followUp, cause)
+        } catch (cause: IllegalArgumentException) {
+            failFollowUp(followUp, cause)
+        }
+    }
+
+    private fun failFollowUp(followUp: PersistedFollowUp, cause: Exception) {
+        Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
+        outcomes.record(followUp.executionId, ExecutionOutcome.Failed(cause.message, cause))
+    }
+
+    private fun WorkInfo.toOutcome(): ExecutionOutcome = when (state) {
+        WorkInfo.State.SUCCEEDED -> ExecutionOutcome.Succeeded(null)
+        WorkInfo.State.FAILED -> ExecutionOutcome.Failed(null)
+        WorkInfo.State.CANCELLED -> ExecutionOutcome.Cancelled
+        // Not terminal: the caller does not get an answer for a running execution here.
+        WorkInfo.State.ENQUEUED,
+        WorkInfo.State.RUNNING,
+        WorkInfo.State.BLOCKED -> ExecutionOutcome.Unknown
+    }
+
+    companion object {
+        /** The unique work name under which the executions of a task run. */
+        fun executionWorkName(taskId: String): String = "kmp-execution:" + taskId
+    }
+}

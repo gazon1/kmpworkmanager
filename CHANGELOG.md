@@ -30,6 +30,35 @@ for the release notes.
 - `samples/ksp-consumer`: a standalone consumer build that compiles the published KSP
   processor for both the JVM and the Android target and asserts the generated factories
   resolve the annotated workers.
+- Portable **run-now requests**: `BackgroundTaskScheduler.runNow(id)` starts a registered
+  task right now without touching its schedule. The contract is the same on every
+  backend: an idle task starts an execution, a repeated request is coalesced into the
+  running execution, and a request that arrives while a *scheduled* execution is running
+  is queued behind it as the one pending follow-up of the task - which never runs next to
+  the execution it waits for.
+- **Execution identities**: every execution has a stable `ExecutionId`, and
+  `BackgroundTaskScheduler.awaitExecution(executionId)` waits for the terminal outcome of
+  exactly that run (`ExecutionOutcome.Succeeded`/`Failed`/`Cancelled`/`Skipped`/
+  `Abandoned`/`Unknown`). Several waiters share one answer; an identity that was never
+  issued answers with `Unknown` instead of waiting forever. On Android the identity is
+  the id of the WorkManager request, so a caller can reattach to an execution after the
+  process was recreated.
+- `ExistingPolicy.QUEUE_ONE_FOLLOW_UP`: an enqueue request that collides with running
+  work retains exactly one successor for it. The successor starts only after the running
+  execution has physically exited, a request that arrives while it is pending is
+  coalesced into it, and the payload of the first registration wins.
+- New artifact `kmpworker-koin` (`dev.brewkits:kmpworkmanager-koin`): an **optional**
+  Koin integration. `koinWorkerFactory(koin)` resolves the workers of a runtime from a
+  Koin instance you pass in. Koin is a dependency of this artifact and of no other one -
+  the publication check `verifyKoinPublication` fails the build if it ever leaks into
+  Core, the Android facade or the JVM backend.
+- `kmpworker-testing` publishes the **shared backend contract suite**: the very same
+  checks now run against the JVM backend and against the Android backend, so the two
+  cannot drift apart.
+- `verifyJvmBackendConsumer`: an isolated consumer build resolves
+  `dev.brewkits:kmpworkmanager-jvm` from the local staging repository, selects the JVM
+  variant through the Gradle module metadata, resolves Core transitively and compiles
+  against the public API. It runs as part of `verifyMavenStaging`.
 
 ### Changed
 
