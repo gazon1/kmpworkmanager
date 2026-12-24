@@ -2,7 +2,7 @@
 
 The **opt-in** durable backend for JVM Desktop applications. It implements the published
 [Core SPI v1](../kmpworker-core/README.md) (`PlatformBackend`) and depends on
-`dev.brewkits:kmpworkmanager-core` and `dev.brewkits:kmpworkmanager-jvm` only - no Android
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-core` and `com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm` only - no Android
 facade, no native engine, no DI framework.
 
 The [in-process JVM backend](../kmpworker-jvm/README.md) is still the default and is not
@@ -11,7 +11,7 @@ changed by this module. This one exists for the application that needs a schedul
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm-durable:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.0.0")
     implementation("org.xerial:sqlite-jdbc:3.55.0.0") // the consumer supplies the JDBC driver
 }
 ```

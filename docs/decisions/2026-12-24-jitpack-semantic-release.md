@@ -1,0 +1,96 @@
+---
+title: 'JitPack distribution and semantic-release ownership of the release'
+date: 2026-12-24
+status: accepted
+tags: ['release', 'jitpack', 'ci']
+---
+
+# JitPack distribution and semantic-release ownership of the release
+
+## Context
+
+Consumers must be able to resolve KMP WorkManager as normal Gradle dependencies through
+[JitPack](https://jitpack.io/) from immutable tags of the public repository, without cloning
+the repository or using local staging. Before this decision the repository had:
+
+- a manual `workflow_dispatch` release workflow (`release.yml`) that bumped the version from
+  an input, generated a changelog with git-cliff, tagged, and then built a Maven Central
+  bundle for manual upload;
+- a legacy GitHub Packages workflow (`publish.yml`);
+- no tags or semantic-release configuration to calculate a version from commits.
+
+That left two competing release paths, a manual version input, and a distribution path
+(GitHub Packages / Maven Central) that JitPack does not need.
+
+## Decision
+
+1. **JitPack is the public distribution path.** Consumers use the JitPack group
+   `com.github.gazon1.kmpworkmanager`, the module artifact ids of the published publications,
+   and an immutable `vX.Y.Z` Git tag as the version. `.github/workflows/publish.yml`,
+   `release.yml`, `cliff.toml` and the manual `scripts/release-version.sh` are removed. No
+   Maven Central credentials, signing keys or upload pipeline are added for JitPack.
+2. **semantic-release is the single authoritative release mechanism.** `.releaserc.json`
+   (angular preset, explicit `feat` → minor, `fix`/`perf` → patch, breaking → major, revert →
+   no release) decides the version and notes. A single release job runs only on a push to
+   `main`, only after `PR gate (all checks)` succeeded, and only for `main`'s tip.
+3. **The release commit carries the synchronized version references.** A local prepare plugin
+   (`scripts/release/semantic-release-version-sync.cjs`) writes the calculated version into
+   `gradle.properties` (`VERSION_NAME`) and the current JitPack coordinates in the
+   installation documentation. `@semantic-release/git` commits those files and pushes `main`,
+   which moves `nextRelease.gitHead`; semantic-release then creates and pushes the immutable
+   tag at the release commit. The GitHub Release is published by `@semantic-release/github`.
+4. **The committed CHANGELOG is preserved.** `@semantic-release/changelog` writes the generated
+   semantic-release notes to `CHANGELOG.md`, keeping the existing header and all previous
+   entries. `git-cliff` is not used so there is no second format or duplicate section. A local
+   notes-limit plugin (ported from `gazon1/sing`) bounds only the GitHub release body at a
+   line boundary; the full notes remain in the changelog.
+5. **No `jitpack.yml` is required today.** The checked-in Gradle wrapper, build files and
+   `gradle/gradle-daemon-jvm.properties` build the repository on the current JitPack image
+   (the Android SDK platform and the Java 17 toolchain are provisioned by the build). A
+   `jitpack.yml` is added only if a real JitPack build proves the environment needs an
+   override.
+
+## Reused from `gazon1/sing` and deliberate deviations
+
+| Sing file / policy | Adaptation here | Why |
+|---|---|---|
+| `package.json` pinned semantic-release/commitlint dependencies and scripts | Same versions and scripts, repository renamed; added `@semantic-release/changelog` and `@semantic-release/git` | This is a library with a Gradle version file and an existing `CHANGELOG.md`; Sing's app release has a separate artifact publisher. |
+| `package-lock.json` | Regenerated from scratch with `npm install --package-lock-only` | Reproducible `npm ci`; never hand-edited. |
+| `.releaserc.json` | `main` branch, `v${version}` tags, angular analysis and explicit rules copied; added `parserOpts` (`breakingHeaderPattern`) to commit-analyzer and release-notes-generator | Same release policy. The angular preset does not parse the Conventional Commits `feat!:` shorthand as breaking by default, so an explicit breaking type/scope syntax would be silently ignored without `parserOpts`; the acceptance requires `!` and `BREAKING CHANGE:` both to map to major. Added changelog, version-sync and git prepare plugins. |
+| `scripts/release/semantic-release-notes-limit.cjs` | Copied, with the `prepare` hook signature corrected to `(pluginConfig, context)` and local policy tests | Applies to large note bodies as in Sing. semantic-release passes plugin options as the first hook argument; the single-argument port would have received options instead of the release context and never cut a body. |
+| `.github/workflows/semantic-release.yml` | Adapted reusable workflow (`workflow_call` publish input + `workflow_dispatch` dry run), called from `build.yml` after `pr-gate` | This repository's `build.yml` owns CI and `pr-gate` is the required aggregate. The gate's exhaustive job poll ignores the `Semantic release` job because that job consumes the gate. |
+| `.github/pkl/workflows/semantic-release.pkl` | Not ported; YAML is the source of truth | This repository does not use Pkl; adding Pkl just for this workflow would introduce a second build-tool requirement without a justified migration. |
+| `mise.toml` Node `26.15.0` | Added minimal `mise.toml` with only Node pinned | No other external release tools exist here. |
+| GitHub App installation token for tag/release creation | `GITHUB_TOKEN` with `contents: write` only on the publication job; read-only for dry run | This repository needs no tag-triggered Actions for JitPack (JitPack builds tags on demand). The optional Firebase Test Lab tag workflow has no configured secret and is not part of the release; if a future tag-triggered workflow becomes required, the credential model must be revisited because a tag pushed with `GITHUB_TOKEN` does not trigger workflows. No silent fallback is introduced. |
+| Draft GitHub release (`draftRelease: true`) | `draftRelease: false` | Sing drafts a release because its `release.yml` attaches packages and publishes the draft. This repository has no artifact-attaching release workflow; a draft would remain unpublished. Publishing the release directly through semantic-release keeps the required Release and its notes visible to consumers. |
+| No changelog writer (GitHub release notes only) | Committed `CHANGELOG.md` via `@semantic-release/changelog` | The repository already maintains `CHANGELOG.md`; the issue requires an explicit tested decision. The changelog writer is tested, and git-cliff is retired. |
+
+## Baseline migration
+
+semantic-release derives the next version from an existing tag. The repository carries
+`VERSION_NAME=4.0.0` and a `4.0.0` changelog entry from the commit that set 4.0.0, so the
+migration baseline is the `v4.0.0` tag on that commit. The tag must exist before semantic-release
+takes over; after that, semantic-release is the only mechanism that creates release tags. The
+command is documented in `docs/releasing.md`.
+
+## Consequences
+
+- One mechanism decides the version, the tag, the changelog and the GitHub Release; a manual
+  version input or a second calculator cannot conflict with it.
+- `VERSION_NAME`, the README/docs coordinates and `CHANGELOG.md` at a tag match that tag.
+- A consumer resolves `com.github.gazon1.kmpworkmanager:<module>:vX.Y.Z` from JitPack with
+  Gradle Module Metadata selecting the Android/JVM variants and transitive dependencies.
+- Release automation has a write token only in the publication job on `main`; fork pull
+  requests cannot see it.
+- JitPack builds are on demand from the tag; inspecting the build log, retrying a failed build
+  and the recovery procedure are documented in `docs/releasing.md`.
+- The existing local Maven staging checks (including the JVM backend consumer check) remain
+  independent local verification and are not presented as proof of JitPack publication.
+
+## Links
+
+- `docs/releasing.md` — runbook and coordinates.
+- `.releaserc.json`, `package.json`, `package-lock.json`, `mise.toml`.
+- `scripts/release/semantic-release-version-sync.cjs`, `scripts/release/semantic-release-notes-limit.cjs`.
+- `.github/workflows/semantic-release.yml`, `.github/workflows/build.yml`.
+- `scripts/test-release-policy.sh`.

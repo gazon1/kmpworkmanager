@@ -2,12 +2,12 @@
 
 The official in-process backend for JVM Desktop applications. It implements the
 published [Core SPI v1](../kmpworker-core/README.md) (`PlatformBackend`) and depends on
-`dev.brewkits:kmpworkmanager-core` only - no Android facade, no native engine, no DI
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-core` only - no Android facade, no native engine, no DI
 framework.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
 }
 ```
 

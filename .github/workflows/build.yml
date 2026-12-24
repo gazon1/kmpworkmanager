@@ -317,18 +317,22 @@ jobs:
           path: build/maven-central-staging/
           retention-days: 7
 
-  # Release tooling. scripts/release-version.sh decides which version the release
-  # workflow writes into gradle.properties, the README coordinates, the changelog and
-  # the git tag, so its rules (strict MAJOR.MINOR.PATCH, the major release after 3.x,
-  # no downgrade, no re-publish) are asserted here rather than discovered while a
+  # Release automation policy. semantic-release is the single authoritative version
+  # calculator: its commit-analysis rules, the version-sync plugin, the notes limit
+  # and the changelog decision are asserted here instead of being discovered while a
   # release is being cut.
-  release-tooling:
-    name: Release version rules
+  release-policy:
+    name: Release automation policy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Release version calculation tests
-        run: scripts/test-release-version.sh
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          install: true
+      - name: Install the release toolchain from the lockfile
+        run: npm ci
+      - name: Run the semantic-release policy tests
+        run: scripts/test-release-policy.sh
 
   # ───────────────────────────────────────────────────────────────────────────
   # Android unit tests (Robolectric). Cheap — runs on every commit.
@@ -579,6 +583,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           GATE_JOB_NAME: PR gate (all checks)
+          RELEASE_JOB_NAME: Semantic release
         run: |
           set -u
           deadline=$(( $(date +%s) + 3300 ))
@@ -598,6 +603,12 @@ jobs:
             for row in "${rows[@]}"; do
               IFS='|' read -r status conclusion name <<<"$row"
               [ "$name" = "$GATE_JOB_NAME" ] && continue
+              # The release job waits on this gate (it is a consumer of the gate,
+              # not a CI check the gate waits on), so counting it here would deadlock.
+              # A reusable workflow's jobs can appear as "<caller name> / <job name>".
+              case "$name" in
+                "$RELEASE_JOB_NAME"|"$RELEASE_JOB_NAME / "*) continue ;;
+              esac
               if [ "$status" != "completed" ]; then
                 echo "still running: $name"
                 pending=1
@@ -615,3 +626,20 @@ jobs:
             sleep 30
           done
           echo "every job of this run succeeded"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Release automation. Runs only on a push to main, only after the PR gate
+  # (the aggregate over every CI check) succeeded, and only for the commit that
+  # gate verified. The reusable workflow owns the dry-run vs publish separation,
+  # the main-tip checks and the minimal token permissions; see
+  # .github/workflows/semantic-release.yml and docs/releasing.md.
+  # ───────────────────────────────────────────────────────────────────────────
+  release:
+    name: Semantic release
+    needs: [ pr-gate ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/semantic-release.yml
+    with:
+      publish: true
+    permissions:
+      contents: write

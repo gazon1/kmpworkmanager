@@ -1,11 +1,11 @@
-# JVM backend (`dev.brewkits:kmpworkmanager-jvm`)
+# JVM backend (`com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm`)
 
 The in-process backend for JVM Desktop applications. It implements the published Core SPI v1
-(`PlatformBackend`) and depends on `dev.brewkits:kmpworkmanager-core` only.
+(`PlatformBackend`) and depends on `com.github.gazon1.kmpworkmanager:kmpworkmanager-core` only.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
 }
 ```
 

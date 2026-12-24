@@ -15,6 +15,17 @@ Comprehensive guide for configuring KMP WorkManager on Android and JVM Desktop.
 
 ### 1. Dependencies
 
+Add the JitPack repository and the dependency to your Gradle files:
+
+```kotlin
+// settings.gradle.kts
+repositories {
+    mavenCentral()
+    google()
+    maven { url = uri("https://jitpack.io") }
+}
+```
+
 Add to your `build.gradle.kts`:
 
 ```kotlin
@@ -22,7 +33,7 @@ kotlin {
     sourceSets {
         androidMain.dependencies {
             // KMP WorkManager (required)
-            implementation("dev.brewkits:kmpworkmanager:2.5.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
 
             // WorkManager (optional - already included transitively)
             implementation("androidx.work:work-runtime-ktx:2.11.0")
@@ -275,13 +286,14 @@ scheduler.enqueue(
 
 ### 1. Dependencies
 
-Add to your `build.gradle.kts`:
+Add the JitPack repository (see [Android Setup](#android-setup)) and the dependencies to your
+`build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")  // JVM backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")  // JVM backend (includes Core)
     // Optional - only if you use the built-in HTTP workers.
-    implementation("dev.brewkits:kmpworkmanager-http:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")
 }
 ```
 
