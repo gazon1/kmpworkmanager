@@ -21,7 +21,8 @@ catalogue (`gradle/**`), the API dumps (`api/*.api`), the scripts (`scripts/**`)
 (`.github/workflows/**`) and every shared source file are never filtered out.
 
 Superseded runs of the same pull request are cancelled; the concurrency group is keyed by the
-pull request number, so one pull request never cancels the checks of another.
+ref, which for a pull request is its own merge ref, so one pull request never cancels the
+checks of another.
 
 ## The checks
 
@@ -34,6 +35,7 @@ pull request number, so one pull request never cancels the checks of another.
 | `Platform dependency boundary` | `platform-boundary` | No Apple / Kotlin-Native dependency leaks into the supported Android + JVM artifacts (Core, facade, HTTP, JVM backend, test doubles, conformance suite). |
 | `Published Core backend sample and conformance suite` | `external-backend` | The standalone consumer of #11 resolves the **staged** Core and testing artifacts and runs its own tests plus the published conformance suite - with `ANDROID_HOME` and `ANDROID_SDK_ROOT` unset. |
 | `Published JVM backend sample` | `jvm-backend` | The standalone JVM backend consumer of the staged publication. |
+| `db-scheduler spike` | `db-scheduler-spike` | The spike that evaluates the db-scheduler as the substrate of the persistent JVM scheduler. |
 | `Static analysis (detekt + binary compatibility)` | `static-analysis` | detekt and the binary-compatibility validator for every published module, plus the Android facade publication boundary check. |
 | `Publication verification (staged metadata)` | `publication-verification` | Every published artifact is staged and checked: coordinates, variants, Gradle module metadata and the dependency boundary. A missing artifact fails the job. |
 | `Release version rules` | `release-tooling` | The release script computes the next version and rejects an illegal one. |
@@ -41,7 +43,7 @@ pull request number, so one pull request never cancels the checks of another.
 | `Android instrumented (API 28)` ... `Android instrumented (API 35)` | `android-instrumented-tests` | The instrumented tests of the facade and of the demo app on the supported API levels (28, 30, 33, 35) on the Linux emulator with KVM. |
 | `Android instrumented tests (all API levels)` | `android-instrumented-gate` | A **stable** aggregate over the emulator matrix - it succeeds only when every API level passed. |
 | `Demo app builds` | `demo-builds` | The Android demo application still assembles. |
-| `PR gate (all checks)` | `pr-gate` | A **stable** aggregate over every job above. It fails when a job failed, was cancelled or was skipped. |
+| `PR gate (all checks)` | `pr-gate` | A **stable** aggregate: it checks its own dependencies and then asks the Actions API for **every** job of the run and waits for the ones that are still running. It fails when a job failed, was cancelled or was skipped. |
 
 ## The required checks
 
@@ -85,6 +87,7 @@ required check that no longer exists blocks every pull request. The stable aggre
     :kmpworker-testing-android:check :kmpworker-testing:check :kmpworker-jvm:check \
     -x :kmpworker:connectedAndroidTest -x :kmpworker-http:connectedAndroidTest
 ./gradlew :kmpworker-ksp:test
+./gradlew :spikes:db-scheduler-spike:test
 ./gradlew :kmpworker-http:jvmTest
 ./gradlew verifySupportedPlatforms
 scripts/test-release-version.sh
