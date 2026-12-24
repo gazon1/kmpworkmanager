@@ -15,12 +15,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -1079,28 +1081,37 @@ class DurableStorageFailureTest {
     // ── The outcome of an operation and the outcome of another one ──────────────────
 
     /**
-     * A registration that was refused may not destroy the compensation of a failed one.
+     * The deferred compensation of a failed replacement survives a refused registration.
      *
-     * The scheduler claimed the replaced row before the metadata of the replacement was
-     * committed, so the compensation of the failed replacement could not give the previous
-     * registration back right away: the row belongs to the execution that claimed it, and that
-     * execution gives it back when it is done.
+     * The scenario is the one that used to lose a registration:
      *
-     * A registration that is refused in the meantime - the row is still claimed - changed
-     * nothing: it may not publish an outcome for the registration that is in the database, and
-     * it may not take the information about the compensation with it.
+     * - the work item is registered as A;
+     * - a replacement writes B into the scheduler row, and the scheduler claims that row
+     *   before the metadata of B is written;
+     * - the metadata write of B fails, so the compensation cannot give A back right away: the
+     *   row belongs to the execution that claimed it. The compensation is **deferred** to that
+     *   execution - the information that A has to be given back belongs to the registration of B;
+     * - a registration that follows is **refused** - the row is still claimed - and it changed
+     *   nothing: the scheduler even answers it with the payload of the claimed row;
+     * - the completion of the claim gives A back.
+     *
+     * The refused registration may not take the deferred compensation with it: it may not
+     * publish an outcome for a registration it did not write, and the outcome of B - with the
+     * information that A has to be given back - has to survive it. When it does not, the
+     * completion of the claim removes the row of B and the previous registration A is lost.
      *
      * The order of the events is arranged, not waited for:
      *
      * - the worker of the blocker holds the only thread of the engine, so the scheduler can
      *   not claim the replaced row before the test lets it;
-     * - the registration that follows announces itself before the claim, so the execution of
-     *   the claim finds it waiting;
+     * - the registration that follows waits for the registration that is in flight **before** the
+     *   claim, so it is the first to be woken when that registration fails: it is refused while
+     *   the row is still claimed, and the execution of the claim finds it waiting;
      * - the metadata write is released last, so the claim and the registration that follows
      *   are both in flight when the registration fails.
      */
     @Test
-    fun `a refused registration does not destroy the compensation of a failed replacement`() =
+    fun `the deferred compensation of a failed replacement survives a refused registration`() =
         runBlocking {
             val writeGate = MetadataWriteGate(dataSource)
             val backend = DurableJvmBackend(writeGate, testConfig(threads = 1)).also { backends += it }
@@ -1119,6 +1130,7 @@ class DurableStorageFailureTest {
             )
             backend.start(host)
 
+            // ── Step A: the registration A ──────────────────────────────────────────
             backend.enqueue(oneTime("blocker", workerKey = "blocker", delayMillis = 0)).value()
             assertTrue(
                 blockerStarted.await(30, TimeUnit.SECONDS),
@@ -1127,8 +1139,23 @@ class DurableStorageFailureTest {
             backend.enqueue(
                 oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000)
             ).value()
+            // The truth about A: the payload of the row and the next run of the row. The
+            // compensation has to give exactly this back.
             val before = rowOf("work-1")!!
+            val payloadA = payloadOf(before)
+            assertEquals("worker-a", payloadA.workerKey, "the row does not hold the registration A")
+            assertEquals(
+                "worker-a",
+                store.metaOf("work-1")?.workerKey,
+                "the metadata does not describe the registration A"
+            )
+            assertEquals(
+                DurableWorkState.ENQUEUED,
+                store.metaOf("work-1")?.state,
+                "the metadata does not describe a queued registration"
+            )
 
+            // ── Step B: the replacement B ──────────────────────────────────────────
             writeGate.enabled = true
             writeGate.failTheWrite = true
             // The replacement is due at once: the scheduler claims it while its metadata is
@@ -1147,9 +1174,19 @@ class DurableStorageFailureTest {
                 writeGate.awaitReached(),
                 "the metadata write of the replacement did not reach the gate"
             )
-            // The registration that follows waits for the registration that is in flight. It
-            // announces itself before the scheduler claims the row, so that the execution of
-            // the claim finds it waiting for the registration that fails.
+            // The row of the scheduler holds the replacement: the row is written before the
+            // metadata, and the metadata write is held at its boundary.
+            assertEquals(
+                "worker-b",
+                payloadOf(rowOf("work-1")!!).workerKey,
+                "the replacement did not write its row"
+            )
+
+            // ── Step C: the claim and the failed metadata write ─────────────────────
+            // The registration that follows waits for the registration that is in flight, and it
+            // waits for it **before** the scheduler claims the row: it is then the first to be
+            // woken when the registration that fails settles, so it is refused while the row is
+            // still claimed - and the execution of the claim finds it waiting.
             val refused = async(Dispatchers.Unconfined) {
                 backend.enqueue(
                     oneTime(
@@ -1170,6 +1207,24 @@ class DurableStorageFailureTest {
             val result = replacement.await()
             assertIs<BackendResult.Failure>(result, "the failed replacement was a success: \$result")
 
+            // The immediate compensation was **deferred**: the row is still the claimed row of
+            // the replacement, and the backend says that the execution which claimed it gives
+            // the previous registration back.
+            val claimed = rowOf("work-1")!!
+            assertTrue(claimed.picked, "the row of the failed replacement was not claimed any more")
+            assertEquals(
+                "worker-b",
+                payloadOf(claimed).workerKey,
+                "the previous registration was given back before the claim was over"
+            )
+            assertTrue(
+                host.logs.any {
+                    it.contains("work-1") && it.contains("restored by the execution that claimed the row")
+                },
+                "the compensation of the failed replacement was not deferred: ${host.logs}"
+            )
+
+            // ── Step D: the refused registration C ──────────────────────────────────
             // The row is still claimed: the registration that follows is refused, and it did
             // not change the registration that is in the database.
             val refusal = refused.await()
@@ -1179,20 +1234,87 @@ class DurableStorageFailureTest {
                 (refusal as BackendResult.Rejected).reason,
                 "the registration was refused for another reason"
             )
+            // The refused registration published no outcome of its own: it did not write a row
+            // and it did not remove the row of the failed replacement either - that row is the
+            // one the deferred compensation belongs to.
+            val afterRefusal = rowOf("work-1")
+            assertNotNull(
+                afterRefusal,
+                "the refused registration removed the row of the failed replacement"
+            )
+            assertNotEquals(
+                "worker-c",
+                payloadOf(afterRefusal).workerKey,
+                "the refused registration wrote its own row"
+            )
 
-            // The execution of the failed replacement gives the previous registration back:
-            // the refused registration did not take that information with it.
+            // ── Step E: the completion gives A back ─────────────────────────────────
             awaitCondition(description = "the previous registration to be given back") {
                 val row = rowOf("work-1")
                 row != null &&
                     payloadOf(row).workerKey == "worker-a" &&
                     row.executionTimeMillis == before.executionTimeMillis
             }
-            assertEquals(0, host.countOf("work-1"), "the worker of the failed replacement ran")
+            val restored = rowOf("work-1")!!
+            // 1. The scheduler holds the restored registration A again.
+            assertEquals("worker-a", payloadOf(restored).workerKey, "A was not given back")
+            // 2. The payload of A is the payload of A - not a recomputed one.
+            assertEquals(payloadA, payloadOf(restored), "the restored registration is not A")
+            // 3. The next run of A is the next run of A - not the one of B or of C, and not a
+            //    recomputed one.
             assertEquals(
-                "worker-a",
-                store.metaOf("work-1")?.workerKey,
-                "the metadata describes another registration than the one in the database"
+                before.executionTimeMillis,
+                restored.executionTimeMillis,
+                "the next run of A was not given back"
+            )
+            // 4. The metadata describes A and agrees with the scheduler.
+            val meta = store.metaOf("work-1")
+            assertEquals("worker-a", meta?.workerKey, "the metadata describes another registration")
+            assertEquals(payloadA.schemaVersion, meta?.payloadVersion, "the metadata is of another payload")
+            assertEquals(
+                DurableWorkState.ENQUEUED,
+                meta?.state,
+                "the completion of the failed replacement left a false state behind"
+            )
+            // 5. There is one registration for the work id, and it is A.
+            assertEquals(
+                1,
+                store.schedulerRows().count { it.taskInstance == "work-1" },
+                "the scheduler holds more than one registration for the work id"
+            )
+            // 6. and 7. No worker of the replacement and no worker of the refused
+            // registration ran.
+            assertEquals(
+                0,
+                host.requests.count { it.workerKey == "worker-b" },
+                "the worker of the failed replacement ran"
+            )
+            assertEquals(
+                0,
+                host.requests.count { it.workerKey == "worker-c" },
+                "the worker of the refused registration ran"
+            )
+
+            // ── The work id is not left blocked ─────────────────────────────────────
+            // The engine released the row of the restored registration, so the next
+            // registration of the same work id is a normal one and does not wait for a
+            // coordination that was never released.
+            awaitCondition(description = "the engine to release the restored registration") {
+                rowOf("work-1")?.picked == false
+            }
+            val next = withTimeout(30_000) {
+                backend.enqueue(
+                    oneTime("work-1", workerKey = "worker-d", delayMillis = 60_000)
+                )
+            }
+            val accepted = assertIs<BackendResult.Success<ScheduleReceipt>>(
+                next,
+                "the registration after the deferred compensation failed: \$next"
+            )
+            assertEquals(
+                "work-1",
+                accepted.value.taskId,
+                "the registration after the deferred compensation belongs to another work item"
             )
         }
 }
