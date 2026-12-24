@@ -3,7 +3,8 @@
 The supported build separates the platform-neutral runtime and worker contracts from
 the platform implementations. **Android and JVM (Desktop)** are the supported targets:
 the Android facade is built on WorkManager and AlarmManager, the JVM backend is an
-in-process engine, and any third party can implement the same SPI.
+in-process engine, the durable JVM backend is an opt-in engine that persists its
+registrations in a caller-owned database, and any third party can implement the same SPI.
 
 ## High-level architecture
 
@@ -14,6 +15,9 @@ graph TD
     Facade --> AndroidEngine[WorkManager and AlarmManager]
     JVMApp[JVM Desktop application] --> JvmBackend[kmpworkmanager-jvm backend]
     JvmBackend --> Core
+    JVMApp --> DurableBackend[kmpworkmanager-jvm-durable backend]
+    DurableBackend --> Core
+    DurableBackend --> DurableDb[(Caller-owned JDBC DataSource)]
     JVMApp --> External[Custom PlatformBackend]
     External --> Core
     Core --> Contract[WorkerFactory and BackendOperations]
@@ -23,7 +27,8 @@ graph TD
 Core owns capability checks, runtime admission, worker execution and event flows.
 Platform backends own their scheduling, storage and recovery facilities.
 See the [Core README](../kmpworker-core/README.md),
-[the JVM backend guide](jvm-backend.md) and the
+[the JVM backend guide](jvm-backend.md),
+[the durable JVM backend guide](jvm-durable-backend.md) and the
 [external JVM sample](../samples/external-backend/README.md).
 
 A backend advertises only the capabilities it can actually satisfy. An operation the

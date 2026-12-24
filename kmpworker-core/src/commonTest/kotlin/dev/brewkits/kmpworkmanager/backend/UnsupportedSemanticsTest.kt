@@ -315,7 +315,11 @@ class UnsupportedSemanticsTest {
             BackendCapability.PERSISTENT_SCHEDULE,
             BackendCapability.PROCESS_DEATH_RECOVERY,
             BackendCapability.BOOT_RECOVERY,
-            BackendCapability.IMMEDIATE_EXECUTION
+            BackendCapability.IMMEDIATE_EXECUTION,
+            // The wall-clock recurrence is requested through a backend-specific request
+            // (BackendRecurrenceRequest), not through a field of the shared request, so the
+            // shared validation cannot gate it either.
+            BackendCapability.CALENDAR_RECURRENCE
         )
 
         assertEquals(

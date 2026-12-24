@@ -34,6 +34,29 @@ kotlin {
             implementation(libs.kotlinx.coroutines.test)
         }
     }
+
+    // The scheduling-driver seam (JvmSchedulingDriver, JvmTaskPlan, JvmWorkExecutor, ...) is
+    // published for the durable backend module, but it is not a stable API: it carries the
+    // [InternalKmpWorkManagerApi] marker and is therefore excluded from the API dump below.
+    // The module opts in once, so that neither the production code nor the tests have to
+    // repeat the annotation on every file.
+    targets.all {
+        compilations.all {
+            compileTaskProvider.configure {
+                compilerOptions {
+                    freeCompilerArgs.add(
+                        "-opt-in=dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi"
+                    )
+                }
+            }
+        }
+    }
+}
+
+apiValidation {
+    // The driver seam is an implementation detail of the JVM backends: it is public only so
+    // that the durable backend module can implement it, and it is not part of the stable API.
+    nonPublicMarkers.add("dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi")
 }
 
 // Empty javadoc JAR required by Maven Central — registered once, shared across all publications.

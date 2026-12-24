@@ -189,7 +189,10 @@ class JvmTaskScheduler(
         RejectionReason.INVALID_REQUEST,
         RejectionReason.OS_POLICY,
         RejectionReason.STORAGE_UNAVAILABLE,
-        RejectionReason.BACKEND_NOT_READY -> ScheduleResult.REJECTED_OS_POLICY
+        RejectionReason.BACKEND_NOT_READY,
+        // The work item is running: the request was not applied, and reporting a success
+        // would be a lie. The scheduler SPI has no finer vocabulary for it.
+        RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING -> ScheduleResult.REJECTED_OS_POLICY
     }
 }
 

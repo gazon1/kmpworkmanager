@@ -1,0 +1,1388 @@
+package dev.brewkits.kmpworkmanager.jvm.durable
+
+import dev.brewkits.kmpworkmanager.backend.BACKEND_SPI_MAJOR
+import dev.brewkits.kmpworkmanager.backend.BackendCapability
+import dev.brewkits.kmpworkmanager.backend.BackendCapabilities
+import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
+import dev.brewkits.kmpworkmanager.backend.BackendContext
+import dev.brewkits.kmpworkmanager.backend.BackendDescriptor
+import dev.brewkits.kmpworkmanager.backend.BackendExecutionHost
+import dev.brewkits.kmpworkmanager.backend.BackendExecutionRequest
+import dev.brewkits.kmpworkmanager.backend.BackendId
+import dev.brewkits.kmpworkmanager.backend.BackendLogger
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
+import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.backend.CapabilitySupport
+import dev.brewkits.kmpworkmanager.backend.Guarantee
+import dev.brewkits.kmpworkmanager.backend.PlatformBackend
+import dev.brewkits.kmpworkmanager.backend.RejectionReason
+import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
+import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
+import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
+import dev.brewkits.kmpworkmanager.background.domain.TaskState
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import dev.brewkits.kmpworkmanager.background.domain.kind
+import dev.brewkits.kmpworkmanager.jvm.JvmChainPlan
+import dev.brewkits.kmpworkmanager.jvm.JvmChainStep
+import dev.brewkits.kmpworkmanager.jvm.JvmSchedule
+import dev.brewkits.kmpworkmanager.jvm.JvmSinglePlan
+import dev.brewkits.kmpworkmanager.jvm.JvmTaskPlan
+import dev.brewkits.kmpworkmanager.jvm.JvmTaskRunner
+import dev.brewkits.kmpworkmanager.jvm.JvmWorkExecutor
+import dev.brewkits.kmpworkmanager.utils.Logger
+import java.time.Instant
+import java.util.UUID
+import javax.sql.DataSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
+
+/**
+ * The capability table of the durable JVM backend.
+ *
+ * The durable backend persists its registrations, so it can promise more than the in-process
+ * backend - but only what it really implements. The capabilities that are **absent** are the
+ * honest part of this table:
+ *
+ * - `BOOT_RECOVERY` is not declared: there is no operating system launcher in a desktop JVM.
+ *   Nothing starts this backend after a reboot; the consumer starts it.
+ * - `CONTENT_URI`, `DEVICE_IDLE`, `ALLOW_WHILE_IDLE`, `BATTERY_CONSTRAINTS`,
+ *   `STORAGE_CONSTRAINTS`, `NETWORK_CONSTRAINTS`, `UNMETERED_NETWORK_CONSTRAINT` and
+ *   `CHARGING_CONSTRAINT` are not declared either. There is no operating system in the middle
+ *   that could honour them, so a request carrying one is rejected explicitly instead of being
+ *   silently ignored.
+ * - `CALENDAR_RECURRENCE` is not declared: the durable backend does not implement the wall-clock
+ *   recurrence of the in-process backend yet.
+ *
+ * The guarantees are about *this* deployment model: **one backend owner per database**. Two
+ * backend processes against the same database are not supported and are not advertised.
+ */
+val durableJvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
+    setOf(
+        CapabilitySupport(
+            BackendCapability.ONE_TIME,
+            Guarantee.BEST_EFFORT,
+            "The registration is committed to the database before the receipt is returned"
+        ),
+        CapabilitySupport(
+            BackendCapability.PERIODIC,
+            Guarantee.BEST_EFFORT,
+            "Fixed delay: the next run is one interval after the completion of the previous one"
+        ),
+        CapabilitySupport(
+            BackendCapability.EXACT_TIME,
+            Guarantee.BEST_EFFORT,
+            "The due time is persisted; a restart does not move it"
+        ),
+        CapabilitySupport(
+            BackendCapability.WINDOWED,
+            Guarantee.BEST_EFFORT,
+            "The window start is the due time, the window end acts as the deadline"
+        ),
+        CapabilitySupport(
+            BackendCapability.PERIODIC_FLEX,
+            Guarantee.BEST_EFFORT,
+            "The run is placed in the second half of the flex window of each period"
+        ),
+        CapabilitySupport(
+            BackendCapability.IMMEDIATE_EXECUTION,
+            Guarantee.BEST_EFFORT,
+            "A one-time registration without a delay runs as soon as the scheduler polls it"
+        ),
+        CapabilitySupport(
+            BackendCapability.PERSISTENT_SCHEDULE,
+            Guarantee.GUARANTEED,
+            "The registration, its payload and its next run time survive a restart of the process"
+        ),
+        CapabilitySupport(
+            BackendCapability.PROCESS_DEATH_RECOVERY,
+            Guarantee.BEST_EFFORT,
+            "A registration that was interrupted is retried at most once it is claimed again; " +
+                "non-idempotent work is reported as interrupted instead of being replayed"
+        ),
+        CapabilitySupport(
+            BackendCapability.TASK_TAGS,
+            Guarantee.GUARANTEED,
+            "The tags are indexed in the database, so a tag cancellation survives a restart"
+        ),
+        CapabilitySupport(
+            BackendCapability.TASK_DEADLINE,
+            Guarantee.BEST_EFFORT,
+            "Work that is past its deadline is skipped instead of executed"
+        ),
+        CapabilitySupport(
+            BackendCapability.TASK_CANCELLATION,
+            Guarantee.BEST_EFFORT,
+            "Cancels the registration; a work item that is already running is reported as " +
+                "currently executing instead of being reported as stopped"
+        ),
+        CapabilitySupport(
+            BackendCapability.ALL_TASK_CANCELLATION,
+            Guarantee.BEST_EFFORT,
+            "Cancels every registration this backend owns"
+        ),
+        CapabilitySupport(
+            BackendCapability.TAG_CANCELLATION,
+            Guarantee.BEST_EFFORT,
+            "Cancels the registrations carrying the tag, through the durable tag index"
+        ),
+        CapabilitySupport(
+            BackendCapability.WORKER_TYPE_CANCELLATION,
+            Guarantee.BEST_EFFORT,
+            "Cancels the registrations running the worker key, through the durable metadata"
+        ),
+        CapabilitySupport(
+            BackendCapability.TASK_STATE_OBSERVATION,
+            Guarantee.BEST_EFFORT,
+            "A snapshot of the persisted state; the state of a running work item is persisted " +
+                "by the backend, not by the scheduler"
+        ),
+        CapabilitySupport(
+            BackendCapability.TASK_QUERY,
+            Guarantee.BEST_EFFORT,
+            "A query over the persisted metadata, not over the scheduler's due-time queue"
+        ),
+        CapabilitySupport(
+            BackendCapability.EXECUTION_HISTORY,
+            Guarantee.BEST_EFFORT,
+            "The persisted metadata of the finished work; it is pruned by the retention policy"
+        ),
+        CapabilitySupport(
+            BackendCapability.TASK_CHAINS,
+            Guarantee.BEST_EFFORT,
+            "The steps run in order and the workers of one step run in parallel; the checkpoint " +
+                "of a chain survives a restart"
+        )
+    )
+)
+
+/**
+ * The opt-in durable JVM backend.
+ *
+ * ## What it is
+ *
+ * A backend that persists its registrations in a database the **caller** owns, and that lets a
+ * scheduler engine own the due times, the claims and the leases. It implements the same SPI
+ * v1 as the in-process [dev.brewkits.kmpworkmanager.jvm.JvmBackend] and reuses the same worker
+ * execution and chain orchestration - the two backends run a worker the same way.
+ *
+ * ## What it guarantees - and what it does not
+ *
+ * - A registration is committed to the database **before** the receipt is returned. A receipt is
+ *   never a promise about work that was only queued in memory.
+ * - A process that dies does not lose the registrations: they are in the database.
+ * - The execution is **at-least-once**, never exactly-once: a worker that was interrupted in the
+ *   middle may run again. Non-idempotent work is not replayed blindly - it is reported as
+ *   interrupted.
+ * - The supported deployment model is **one backend owner per database**.
+ *
+ * ## Ownership
+ *
+ * The caller supplies the JDBC `DataSource` and keeps it. The backend closes its scheduler and
+ * nothing else: it never closes the caller's `DataSource`, its pool or a connection it did not
+ * borrow.
+ *
+ * ```kotlin
+ * val backend = DurableJvmBackend(dataSource)
+ * val runtime = BackendRuntime.create(backend = backend, workerFactory = myFactory)
+ * ```
+ */
+@Suppress("TooManyFunctions", "LargeClass") // The SPI exposes one operation per scheduling concern.
+class DurableJvmBackend(
+    private val dataSource: DataSource,
+    private val config: DurableBackendConfig = DurableBackendConfig()
+) : PlatformBackend {
+
+    override val descriptor: BackendDescriptor = BackendDescriptor(
+        id = BackendId("jvm-durable"),
+        displayName = "KMP WorkManager durable JVM backend",
+        spiMajor = BACKEND_SPI_MAJOR
+    )
+
+    override val capabilities: BackendCapabilities = durableJvmBackendCapabilities
+
+    private val store = DurableStore(dataSource, config.tableName, config.schedulerTableDdl)
+
+    @Volatile
+    private var executionHost: BackendExecutionHost? = null
+
+    @Volatile
+    private var backendLogger: BackendLogger = BackendLogger { _, _, _, _ -> }
+
+    @Volatile
+    private var closed = false
+
+    /** Set once the recovery finished: until then the backend accepts no operation. */
+    @Volatile
+    private var ready = false
+
+    private var adapter: DurableSchedulerAdapter? = null
+    private var executor: JvmWorkExecutor? = null
+
+    /** The bridge between the engine's synchronous handler and Core's suspending workers. */
+    private val bridgeJob = kotlinx.coroutines.SupervisorJob()
+
+    /**
+     * Starts the backend: validates the storage, migrates the schema, recovers the persisted work
+     * and only then accepts operations.
+     *
+     * The order matters. A backend that accepts an enqueue before the recovery finished could
+     * hand out a receipt for a work item that the recovery is about to overwrite. The recovery
+     * therefore runs **before** the first operation is admitted, and a failure of the recovery is
+     * an explicit startup failure - never a silently empty backend.
+     */
+    override fun start(context: BackendContext) {
+        executionHost = context.executionHost
+        backendLogger = context.logger
+        requireAutoCommitEnabled()
+        // The startup runs synchronously on the caller's thread: the SPI contract of
+        // PlatformBackend.start is synchronous, and the readiness gate below only opens after
+        // the schema was migrated and the recovery finished.
+        store.initialize()
+        recover(context.executionHost)
+        val workerExecutor = JvmWorkExecutor(
+            runner = JvmTaskRunner { taskId, workerKey, inputJson, attempt ->
+                val host = executionHost
+                if (host == null) {
+                    WorkerResult.Failure("The durable backend is not running")
+                } else {
+                    host.execute(BackendExecutionRequest(taskId, workerKey, inputJson, attempt))
+                }
+            },
+            clock = config.clock,
+            logger = context.logger,
+            defaultMaxRetries = config.defaultMaxRetries
+        )
+        executor = workerExecutor
+        val schedulerAdapter = DurableSchedulerAdapter(
+            dataSource = dataSource,
+            store = store,
+            config = config,
+            handler = { payload, dueAt -> executeWork(payload, dueAt, workerExecutor) },
+            deadHandler = { payload -> onDeadExecution(payload) }
+        )
+        adapter = schedulerAdapter
+        schedulerAdapter.start()
+        ready = true
+    }
+
+    // ── Registration ───────────────────────────────────────────────────────────────
+
+    override suspend fun enqueue(request: BackendTaskRequest): BackendResult<ScheduleReceipt> {
+        notReady()?.let { return it }
+        validateId(request.id, request.workerKey)?.let { return it }
+        unsupportedConstraint(request.constraints)?.let { return it }
+        invalidFlex(request)?.let { return it }
+        periodicDeadline(request)?.let { return it }
+        if (request.trigger is TaskTrigger.ContentUri) {
+            return BackendResult.Unsupported(BackendCapability.CONTENT_URI)
+        }
+        val payload = payloadFor(request)
+        return register(payload, executionTimeFor(payload))
+    }
+
+    override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
+        notReady()?.let { return it }
+        if (request.id.isBlank() || request.steps.isEmpty() || request.steps.any { it.isEmpty() }) {
+            return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "A chain needs an id and non-empty steps")
+        }
+        request.steps.flatten().forEach { task ->
+            unsupportedConstraint(task.constraints ?: Constraints())?.let { return it }
+        }
+        val payload = chainPayloadFor(request)
+        return register(payload, executionTimeFor(payload))
+    }
+
+    /**
+     * Registers the work item in the database.
+     *
+     * The receipt is returned **after** the commit: a caller that gets a receipt holds a
+     * registration that is in the database. A storage failure is reported as a failure - never
+     * as a success.
+     */
+    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // One branch per existing-work policy.
+    private suspend fun register(
+        payload: DurableWorkPayload,
+        executionTime: Instant
+    ): BackendResult<ScheduleReceipt> {
+        val scheduler = adapter ?: return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
+        return try {
+            // A work id that is registered under a foreign task name has an ambiguous identity:
+            // the backend refuses it instead of guessing which row the caller meant.
+            val foreign = store.taskNamesOf(payload.workId)
+                .filter { it != DurableSchedulerAdapter.WORK_TASK }
+            if (foreign.isNotEmpty()) {
+                return BackendResult.Rejected(
+                    RejectionReason.INVALID_REQUEST,
+                    "The work id is registered under the task name(s) ${foreign.joinToString()}, " +
+                        "which this backend does not own. The foreign registration was left untouched."
+                )
+            }
+            val existing = store.schedulerRows().any {
+                it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == payload.workId
+            }
+            // The write and the metadata update are two steps. The scheduler row is written
+            // first - it is the authoritative queue - and the metadata follows in its own
+            // transaction. A crash between the two leaves a registration without metadata, and
+            // the recovery recreates the metadata from the payload: the work item is never lost
+            // and it is never registered twice.
+            var keepMetadata = false
+            val write: DurableSchedulerAdapter.WriteResult = withContextSync {
+                when (payload.policy) {
+                    ExistingPolicy.KEEP.name -> {
+                        if (existing) {
+                            // The existing registration keeps its payload *and* its next run time.
+                            keepMetadata = true
+                            DurableSchedulerAdapter.WriteResult.Written(created = false)
+                        } else {
+                            val created = scheduler.scheduleIfAbsent(payload, executionTime)
+                            DurableSchedulerAdapter.WriteResult.Written(created = created)
+                        }
+                    }
+
+                    ExistingPolicy.REPLACE.name -> {
+                        if (existing) {
+                            scheduler.reschedule(payload, executionTime)
+                        } else {
+                            val created = scheduler.scheduleIfAbsent(payload, executionTime)
+                            DurableSchedulerAdapter.WriteResult.Written(created = created)
+                        }
+                    }
+
+                    ExistingPolicy.UPDATE.name -> {
+                        if (!existing) {
+                            // UPDATE changes an existing registration - it is not an enqueue.
+                            DurableSchedulerAdapter.WriteResult.NotFound
+                        } else {
+                            val current = currentPayloadOf(payload.workId)
+                            when {
+                                current == null -> DurableSchedulerAdapter.WriteResult.NotFound
+                                current.trigger::class != payload.trigger::class ->
+                                    DurableSchedulerAdapter.WriteResult.TriggerMismatch
+                                else -> {
+                                    // The attempt counter and the chain checkpoint belong to
+                                    // the library: an update does not reset them.
+                                    val meta = store.metaOf(payload.workId)
+                                    scheduler.updatePayload(
+                                        payload,
+                                        current.copy(
+                                            attempt = meta?.attempt ?: current.attempt,
+                                            completedStepIndex =
+                                                meta?.completedStepIndex ?: current.completedStepIndex
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val created = scheduler.scheduleIfAbsent(payload, executionTime)
+                        DurableSchedulerAdapter.WriteResult.Written(created = created)
+                    }
+                }
+            }
+            when (write) {
+                is DurableSchedulerAdapter.WriteResult.Written -> {
+                    if (!keepMetadata) {
+                        try {
+                            store.transaction { connection ->
+                                store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
+                            }
+                        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+                            // The registration was committed, but its bookkeeping was not: the
+                            // work item would exist without the metadata that describes it. A
+                            // *fresh* registration is compensated - it is removed again, so a
+                            // failed enqueue leaves nothing behind and the next enqueue starts
+                            // from a clean state. A registration that replaced an existing one
+                            // is kept: removing it would lose the work item that was already
+                            // committed, and the recovery reconciles its metadata.
+                            if (write.created) {
+                                runCatching { store.deleteSchedulerRowImmediately(payload.workId) }
+                            }
+                            return BackendResult.Failure(cause)
+                        }
+                    }
+                    BackendResult.Success(ScheduleReceipt(payload.workId))
+                }
+
+                DurableSchedulerAdapter.WriteResult.NotFound -> BackendResult.Rejected(
+                    RejectionReason.INVALID_REQUEST,
+                    "There is no registration for '${payload.workId}' to update. " +
+                        "REPLACE is the operation that creates a missing registration."
+                )
+
+                DurableSchedulerAdapter.WriteResult.TriggerMismatch -> BackendResult.Rejected(
+                    RejectionReason.INVALID_REQUEST,
+                    "The trigger kind of '${payload.workId}' cannot be changed by an update: " +
+                        "an update keeps the schedule of the registration. REPLACE is the " +
+                        "operation that changes the trigger."
+                )
+
+                DurableSchedulerAdapter.WriteResult.CurrentlyExecuting -> BackendResult.Rejected(
+                    RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
+                    "The work item '${payload.workId}' is running right now; it was not replaced."
+                )
+
+                DurableSchedulerAdapter.WriteResult.ConcurrentModification -> BackendResult.Failure(
+                    IllegalStateException(
+                        "The registration of '${payload.workId}' changed while it was updated."
+                    ),
+                    retryable = true
+                )
+            }
+        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+            // A storage failure is a failure of the operation, never a silent success.
+            BackendResult.Failure(cause)
+        }
+    }
+
+    // ── Cancellation ───────────────────────────────────────────────────────────────
+
+    override fun cancel(id: String): BackendResult<Unit> {
+        notReady()?.let { return it }
+        val scheduler = adapter ?: return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
+        val names = store.taskNamesOf(id)
+        if (names.any { it != DurableSchedulerAdapter.WORK_TASK }) {
+            return BackendResult.Rejected(
+                RejectionReason.INVALID_REQUEST,
+                "The work id is registered under a task name this backend does not own; " +
+                    "the foreign registration was left untouched."
+            )
+        }
+        return when (val result = scheduler.cancel(id)) {
+            is DurableSchedulerAdapter.WriteResult.Written -> {
+                store.transaction { connection ->
+                    store.updateMeta(
+                        connection, id, DurableWorkState.CANCELLED, now = config.clock.millis()
+                    )
+                }
+                BackendResult.Success(Unit)
+            }
+
+            DurableSchedulerAdapter.WriteResult.NotFound -> {
+                // Nothing was registered: the cancellation is acknowledged, because the caller
+                // asked for a state that already holds.
+                BackendResult.Success(Unit)
+            }
+
+            DurableSchedulerAdapter.WriteResult.CurrentlyExecuting -> BackendResult.Rejected(
+                RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
+                "The work item '$id' is running right now; it was not cancelled."
+            )
+
+            DurableSchedulerAdapter.WriteResult.ConcurrentModification -> BackendResult.Failure(
+                IllegalStateException("The registration of '$id' changed while it was cancelled."),
+                retryable = true
+            )
+
+            DurableSchedulerAdapter.WriteResult.TriggerMismatch -> BackendResult.Success(Unit)
+        }
+    }
+
+    override fun cancelAll(): BackendResult<Unit> {
+        notReady()?.let { return it }
+        val ids = store.schedulerRows()
+            .filter { it.taskName == DurableSchedulerAdapter.WORK_TASK }
+            .map { it.taskInstance }
+        var running = 0
+        ids.forEach { id ->
+            when (cancel(id)) {
+                is BackendResult.Rejected -> running++
+                else -> Unit
+            }
+        }
+        return if (running > 0) {
+            BackendResult.Rejected(
+                RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
+                "$running of ${ids.size} work items were running and were not cancelled."
+            )
+        } else {
+            BackendResult.Success(Unit)
+        }
+    }
+
+    override fun cancelByTag(tag: String): BackendResult<Unit> {
+        notReady()?.let { return it }
+        val ids = store.workIdsByTag(tag)
+        var running = 0
+        ids.forEach { id ->
+            if (cancel(id) is BackendResult.Rejected) running++
+        }
+        return if (running > 0) {
+            BackendResult.Rejected(
+                RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
+                "$running of ${ids.size} work items with the tag '$tag' were running."
+            )
+        } else {
+            BackendResult.Success(Unit)
+        }
+    }
+
+    override fun cancelByWorkerKey(workerKey: String): BackendResult<Unit> {
+        notReady()?.let { return it }
+        val ids = store.workIdsByWorkerKey(workerKey)
+        var running = 0
+        ids.forEach { id ->
+            if (cancel(id) is BackendResult.Rejected) running++
+        }
+        return if (running > 0) {
+            BackendResult.Rejected(
+                RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
+                "$running of ${ids.size} work items of '$workerKey' were running."
+            )
+        } else {
+            BackendResult.Success(Unit)
+        }
+    }
+
+    // ── Observation ─────────────────────────────────────────────────────────────────
+
+    override fun observeTaskState(id: String): BackendResult<Flow<TaskState>> {
+        notReady()?.let { return it }
+        return BackendResult.Success(flowOf(stateOf(id)))
+    }
+
+    override suspend fun queryTasks(query: BackendTaskQuery): BackendResult<List<QueriedTask>> {
+        notReady()?.let { return it }
+        val rows = store.allMeta().filter { row ->
+            (query.tags.isEmpty() || query.tags.any { row.workId in store.workIdsByTag(it) }) &&
+                (query.workerKeys.isEmpty() || query.workerKeys.any { it == row.workerKey }) &&
+                (query.states.isEmpty() || stateKind(row.state) in query.states)
+        }
+        return BackendResult.Success(rows.map { QueriedTask(it.workId, stateOf(it)) })
+    }
+
+    override suspend fun getExecutionHistory(limit: Int): BackendResult<List<ExecutionRecord>> {
+        notReady()?.let { return it }
+        val records = store.allMeta()
+            .filter { it.lastStartedAt != null }
+            .take(limit.coerceAtLeast(0))
+            .map { row ->
+                val started = row.lastStartedAt ?: row.updatedAt
+                val ended = row.lastFinishedAt ?: row.updatedAt
+                ExecutionRecord(
+                    id = UUID.randomUUID().toString(),
+                    chainId = row.workId,
+                    status = when (row.state) {
+                        DurableWorkState.SUCCEEDED -> ExecutionStatus.SUCCESS
+                        DurableWorkState.FAILED -> ExecutionStatus.FAILURE
+                        DurableWorkState.CANCELLED -> ExecutionStatus.SKIPPED
+                        DurableWorkState.UNRESOLVED -> ExecutionStatus.ABANDONED
+                        else -> ExecutionStatus.FAILURE
+                    },
+                    startedAtMs = started,
+                    endedAtMs = ended,
+                    durationMs = (ended - started).coerceAtLeast(0),
+                    totalSteps = 1,
+                    completedSteps = if (row.state == DurableWorkState.SUCCEEDED) 1 else 0,
+                    errorMessage = row.lastError ?: row.unresolvedReason,
+                    retryCount = row.attempt,
+                    platform = PLATFORM,
+                    workerClassNames = listOf(row.workerKey)
+                )
+            }
+        return BackendResult.Success(records)
+    }
+
+    override suspend fun clearExecutionHistory(): BackendResult<Unit> {
+        notReady()?.let { return it }
+        store.transaction { connection ->
+            store.allMeta()
+                .filter { it.state.isTerminal() }
+                .forEach { store.deleteMeta(connection, it.workId) }
+        }
+        return BackendResult.Success(Unit)
+    }
+
+    // ── Lifecycle ───────────────────────────────────────────────────────────────────
+
+    /**
+     * Stops the local execution resources and leaves the persisted work alone.
+     *
+     * The scheduler is stopped, so nothing is claimed any more. The registrations, their
+     * payloads and their chain checkpoints stay in the database: a close is not a cancel, and
+     * the caller-owned `DataSource` is never closed.
+     */
+    override suspend fun close() {
+        closed = true
+        ready = false
+        bridgeJob.cancel()
+        adapter?.stop()
+        adapter = null
+        executionHost = null
+    }
+
+    // ── Diagnostics and retention ───────────────────────────────────────────────────
+
+    /**
+     * The work items this build could not resolve.
+     *
+     * A renamed worker key, an unsupported payload version or a corrupt record end up here:
+     * they are never executed blindly and never dropped. The payload bytes are preserved in the
+     * database, so that the consumer can repair the item.
+     */
+    fun unresolvedWork(): List<DurableUnresolvedWork> {
+        val quarantined = store.quarantined().map { item ->
+            DurableUnresolvedWork(item.workId, item.reason, item.quarantinedAt)
+        }
+        // The work items that are unresolved or interrupted are visible as well: a renamed
+        // worker key and an ambiguous interruption are both things the application has to
+        // decide about, and neither of them may disappear silently.
+        val ambiguous = store.allMeta()
+            .filter {
+                it.state == DurableWorkState.UNRESOLVED || it.state == DurableWorkState.INTERRUPTED
+            }
+            .map { row ->
+                DurableUnresolvedWork(
+                    workId = row.workId,
+                    reason = row.unresolvedReason ?: "Unresolved work",
+                    quarantinedAtEpochMillis = row.updatedAt
+                )
+            }
+        return (quarantined + ambiguous).distinctBy { it.workId }.sortedBy { it.workId }
+    }
+
+    /**
+     * Removes the metadata of the work items that finished before [beforeEpochMillis].
+     *
+     * The retention policy only ever prunes **terminal** work: a pending, a retrying or an
+     * unresolved registration is never touched by a purge. The scheduler rows of the pruned work
+     * are left alone - a finished one-time work item has no scheduler row any more, and a
+     * periodic one keeps its registration.
+     */
+    fun purgeTerminalHistory(beforeEpochMillis: Long): Int = store.transaction { connection ->
+        val rows = store.allMeta().filter { it.state.isTerminal() && it.updatedAt < beforeEpochMillis }
+        rows.forEach { store.deleteMeta(connection, it.workId) }
+        rows.size
+    }
+
+    /**
+     * The metadata of the persisted work, as JSON lines.
+     *
+     * The export contains the identity, the state and the timestamps - **not** the worker input:
+     * the input is the caller's data and may hold secrets. It is the tool for a backup of the
+     * library's own bookkeeping, not a dump of the payload.
+     */
+    fun exportMetadata(): String = store.allMeta().joinToString("\n") { row ->
+        buildString {
+            append('{')
+            append("\"workId\":\"").append(escape(row.workId)).append("\",")
+            append("\"workerKey\":\"").append(escape(row.workerKey)).append("\",")
+            append("\"state\":\"").append(row.state.name).append("\",")
+            append("\"attempt\":").append(row.attempt).append(',')
+            append("\"isIdempotent\":").append(row.isIdempotent).append(',')
+            append("\"createdAt\":").append(row.createdAt).append(',')
+            append("\"updatedAt\":").append(row.updatedAt)
+            append('}')
+        }
+    }
+
+    private fun escape(value: String): String = value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+
+    // ── The execution ───────────────────────────────────────────────────────────────
+
+    /**
+     * Runs one claimed registration.
+     *
+     * The policy decisions live here: the retry decision, the backoff, the terminal state and
+     * the cadence of a periodic registration. The engine is only told *when* to run the work
+     * again.
+     */
+    @Suppress("CyclomaticComplexMethod") // The execution policy has one branch per outcome.
+    private suspend fun executeWork(
+        payload: DurableWorkPayload,
+        dueAtEpochMillis: Long,
+        workerExecutor: JvmWorkExecutor
+    ): DurableExecution {
+        val now = config.clock.millis()
+        val meta = store.metaOf(payload.workId)
+        val attempt = meta?.attempt ?: payload.attempt
+
+        // Work that is past its deadline is stale: it is skipped, not failed, and it is not
+        // revived by a replay either.
+        if (payload.deadlineEpochMillis != null && now >= payload.deadlineEpochMillis) {
+            store.transaction { connection ->
+                store.updateMeta(
+                    connection, payload.workId, DurableWorkState.CANCELLED,
+                    error = "Deadline exceeded", finishedAt = now, now = now
+                )
+            }
+            return DurableExecution(removeCompletion())
+        }
+
+        // A claim that follows a failed run is a **retry**, not a missed occurrence: the
+        // retry keeps its own attempt counter and its own deadline, and it never counts as
+        // an occurrence of the periodic cadence.
+        val isRetry = meta?.nextAttemptAt != null
+        var replayOwed = 0
+
+        if (payload.isPeriodic() && !isRetry) {
+            val interval = payload.intervalMillis() ?: 0L
+            val decision = MissedRunPolicy.decide(
+                policy = payload.missedRunPolicy,
+                dueAtEpochMillis = dueAtEpochMillis,
+                nowEpochMillis = now,
+                intervalMillis = interval,
+                isIdempotent = payload.isIdempotent,
+                deadlineEpochMillis = payload.deadlineEpochMillis
+            )
+            if (decision.action == MissedRunPolicy.Action.SKIP && decision.missedOccurrences > 0) {
+                // The occurrences were missed and the policy says: skip them and wait for the
+                // next regular one. The next occurrence is derived from the occurrence that
+                // was missed, not from the moment of the recovery, so a restart does not move
+                // the schedule - and no catch-up burst is produced.
+                store.transaction { connection ->
+                    store.updateMeta(
+                        connection = connection,
+                        workId = payload.workId,
+                        state = DurableWorkState.ENQUEUED,
+                        finishedAt = now,
+                        now = now
+                    )
+                }
+                return DurableExecution(rescheduleAtCompletion(decision.nextOccurrenceEpochMillis))
+            }
+            if (decision.action == MissedRunPolicy.Action.REPLAY && decision.replayCount > 1) {
+                // This run is the first of the replayed occurrences; the rest are owed. The
+                // count survives a restart, so a crash in the middle of the replay resumes
+                // the replay instead of starting it over.
+                replayOwed = decision.replayCount - 1
+            }
+        }
+
+        store.transaction { connection ->
+            store.updateMeta(
+                connection = connection,
+                workId = payload.workId,
+                state = DurableWorkState.RUNNING,
+                startedAt = now,
+                replayRemaining = if (replayOwed > 0) replayOwed else null,
+                replayOccurrence = if (replayOwed > 0) (meta?.replayOccurrence ?: 0) + 1 else null,
+                now = now
+            )
+        }
+
+        val plan = planFor(payload, meta?.completedStepIndex ?: 0)
+        val outcome = workerExecutor.execute(plan, attempt) { completedSteps ->
+            // The chain checkpoint: the steps that completed are persisted, so that a chain
+            // that is recovered after a process death continues instead of starting over.
+            store.transaction { connection ->
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.RUNNING,
+                    now = config.clock.millis(),
+                    completedStepIndex = completedSteps
+                )
+            }
+        }
+        val finishedAt = config.clock.millis()
+
+        return when (val result = outcome.result) {
+            is WorkerResult.Success -> {
+                if (payload.isPeriodic()) {
+                    val current = store.metaOf(payload.workId)
+                    val remaining = current?.replayRemaining ?: 0
+                    if (remaining > 0) {
+                        // A replayed occurrence is still owed: it runs right after this one.
+                        // The bound of the replay comes from the policy, and the remaining
+                        // count survives a restart.
+                        store.transaction { connection ->
+                            store.updateMeta(
+                                connection = connection,
+                                workId = payload.workId,
+                                state = DurableWorkState.ENQUEUED,
+                                attempt = 0,
+                                clearError = true,
+                                clearNextAttemptAt = true,
+                                replayRemaining = remaining - 1,
+                                replayOccurrence = (current?.replayOccurrence ?: 0) + 1,
+                                finishedAt = finishedAt,
+                                now = finishedAt
+                            )
+                        }
+                        return DurableExecution(rescheduleAtCompletion(finishedAt))
+                    }
+                    store.transaction { connection ->
+                        store.updateMeta(
+                            connection = connection,
+                            workId = payload.workId,
+                            state = DurableWorkState.ENQUEUED,
+                            attempt = 0,
+                            clearError = true,
+                            clearNextAttemptAt = true,
+                            replayRemaining = 0,
+                            finishedAt = finishedAt,
+                            now = finishedAt
+                        )
+                    }
+                    DurableExecution(rescheduleCompletion(nextDelayMillis(payload)))
+                } else {
+                    store.transaction { connection ->
+                        store.updateMeta(
+                            connection = connection,
+                            workId = payload.workId,
+                            state = DurableWorkState.SUCCEEDED,
+                            clearError = true,
+                            clearNextAttemptAt = true,
+                            finishedAt = finishedAt,
+                            now = finishedAt
+                        )
+                    }
+                    DurableExecution(removeCompletion())
+                }
+            }
+
+            is WorkerResult.Failure -> finishFailed(payload, attempt, outcome, result.message, finishedAt)
+
+            is WorkerResult.Retry -> finishFailed(payload, attempt, outcome, result.reason, finishedAt)
+        }
+    }
+
+    /**
+     * The outcome of a failed run: another attempt, or the terminal failure.
+     *
+     * The retry decision is the library's, not the engine's: the engine's own retry policy is
+     * neutralised, and the attempt counter and the backoff deadline are persisted, so that they
+     * survive a restart.
+     */
+    private fun finishFailed(
+        payload: DurableWorkPayload,
+        attempt: Int,
+        outcome: dev.brewkits.kmpworkmanager.jvm.JvmExecutionOutcome,
+        message: String,
+        finishedAt: Long
+    ): DurableExecution {
+        val constraints = constraintsOf(payload.retryPolicy)
+        val attemptCap = (outcome.result as? WorkerResult.Retry)?.attemptCap
+        val executor = this.executor
+        val canRetry = executor != null && executor.canRetry(constraints, attempt, attemptCap)
+        return if (canRetry) {
+            val delay = executor.backoffDelay(constraints, attempt)
+            store.transaction { connection ->
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.ENQUEUED,
+                    attempt = attempt + 1,
+                    error = message,
+                    nextAttemptAt = finishedAt + delay,
+                    finishedAt = finishedAt,
+                    now = finishedAt
+                )
+            }
+            DurableExecution(rescheduleCompletion(delay))
+        } else {
+            store.transaction { connection ->
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.FAILED,
+                    error = message,
+                    finishedAt = finishedAt,
+                    now = finishedAt
+                )
+            }
+            DurableExecution(removeCompletion())
+        }
+    }
+
+    /** The delay until the next run of a periodic registration: a fixed delay after the run. */
+    private fun nextDelayMillis(payload: DurableWorkPayload): Long {
+        val trigger = payload.trigger as? DurableTrigger.Periodic ?: return 0L
+        val flex = trigger.flexMs ?: 0L
+        val periodDelay = trigger.intervalMs - flex / 2L
+        return periodDelay.coerceAtLeast(1L)
+    }
+
+    // ── The recovery ───────────────────────────────────────────────────────────────
+
+    /**
+     * Reconciles the persisted work with the current process.
+     *
+     * - A registration whose payload cannot be read is **quarantined**: the bytes are preserved,
+     *   the reason is recorded, and the work item is reported as unresolved.
+     * - A registration whose worker key the host cannot resolve is **quarantined** as well: it is
+     *   not executed blindly, and it is not deleted either.
+     * - A registration of a foreign writer (a task name this backend does not own) is **left
+     *   alone**: it is counted and reported, never adopted and never deleted.
+     * - A registration without metadata gets one, so that the state, the tags and the query see
+     *   the work that is really registered.
+     * - The attempt counter and the chain checkpoint are restored from the metadata.
+     * - A registration that was claimed by a dead process is left to the engine's lease: the
+     *   engine releases it after [DurableBackendConfig.missedHeartbeatsLimit] missed heartbeats.
+     */
+    @Suppress("CyclomaticComplexMethod") // One branch per state the recovery has to reconcile.
+    private fun recover(host: BackendExecutionHost) {
+        val rows = store.schedulerRows()
+        var foreign = 0
+        var unresolved = 0
+        var interrupted = 0
+        rows.forEach { row ->
+            if (row.taskName != DurableSchedulerAdapter.WORK_TASK) {
+                foreign++
+                log(
+                    Logger.Level.WARN,
+                    "A registration under the task name '${row.taskName}' was found and left " +
+                        "untouched: this backend does not own that task name."
+                )
+                return@forEach
+            }
+            val payload = try {
+                DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8))
+            } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+                val reason = when (cause) {
+                    is UnsupportedPayloadVersionException ->
+                        "Unsupported payload version ${cause.foundVersion}"
+                    else -> "The payload could not be read: ${cause.message}"
+                }
+                quarantine(row, reason)
+                unresolved++
+                return@forEach
+            }
+            if (!host.supports(payload.workerKey)) {
+                quarantine(row, "The worker key '${payload.workerKey}' is not registered any more")
+                unresolved++
+                return@forEach
+            }
+            val meta = store.metaOf(payload.workId)
+            if (meta == null) {
+                // The registration exists but the metadata does not: a crash between the two
+                // writes. The metadata is recreated from the payload - the work item is not
+                // lost, and it is not registered twice.
+                store.transaction { connection ->
+                    store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
+                }
+                return@forEach
+            }
+            if (meta.state.isTerminal()) {
+                // The work item is over - the process died between the commit of the terminal
+                // state and the removal of the registration. The registration is removed now,
+                // so that a finished work item never runs again after a restart.
+                if (!row.picked) {
+                    store.transaction { connection ->
+                        store.deleteSchedulerRow(connection, row.taskInstance)
+                    }
+                }
+                return@forEach
+            }
+            if (meta.state == DurableWorkState.RUNNING) {
+                // The execution was interrupted: the process died while the work was running.
+                // The registration is still claimed by the dead process, so the engine
+                // releases it when the lease expires - and the dead-execution handler applies
+                // the idempotency contract of issue #40.
+                interrupted++
+                return@forEach
+            }
+        }
+
+        // The work items whose state says "running" but whose registration is gone: the
+        // process died between the start of the execution and the commit of its outcome, and
+        // the registration was removed meanwhile. The payload is not part of the metadata, so
+        // the item cannot be registered again - it stays visible as interrupted work instead
+        // of being dropped.
+        store.allMeta()
+            .filter { it.state == DurableWorkState.RUNNING }
+            .filter { meta ->
+                rows.none {
+                    it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == meta.workId
+                }
+            }
+            .forEach { meta ->
+                store.transaction { connection ->
+                    store.updateMeta(
+                        connection = connection,
+                        workId = meta.workId,
+                        state = DurableWorkState.INTERRUPTED,
+                        unresolvedReason = "The registration of the interrupted work item is " +
+                            "gone; the outcome is unknown and the work was not replayed",
+                        finishedAt = meta.updatedAt,
+                        now = config.clock.millis()
+                    )
+                }
+                interrupted++
+            }
+
+        if (foreign > 0 || unresolved > 0 || interrupted > 0) {
+            log(
+                Logger.Level.WARN,
+                "The recovery found $foreign foreign registration(s), $unresolved unresolved " +
+                    "work item(s) and $interrupted interrupted execution(s). The unresolved and " +
+                    "the interrupted items are listed by unresolvedWork()."
+            )
+        }
+    }
+
+    /**
+     * The decision about an execution whose process died.
+     *
+     * The heartbeat timeout of the engine is a **failure-detection heuristic**: it says that
+     * the process stopped reporting, not that the external side effect of the worker did not
+     * happen. The idempotency assertion of the work item decides what happens next:
+     *
+     * - an **idempotent** work item may run again: this is the at-least-once path;
+     * - a **non-idempotent** work item is not replayed: it stays visible as interrupted work
+     *   until the application decides what to do with it.
+     *
+     * The attempt counter and the retry ceiling belong to the library, so an interrupted run
+     * counts as an attempt - exactly like an ordinary failure.
+     */
+    private fun onDeadExecution(payload: DurableWorkPayload): DurableSchedulerAdapter.DeadDecision {
+        val now = config.clock.millis()
+        val meta = store.metaOf(payload.workId)
+        val state = meta?.state
+        if (state == DurableWorkState.SUCCEEDED ||
+            state == DurableWorkState.FAILED ||
+            state == DurableWorkState.CANCELLED
+        ) {
+            // The work item is over: the registration is only left over from a crash between
+            // the commit of the terminal state and the removal of the row. It is removed now:
+            // a finished work item never runs again.
+            return DurableSchedulerAdapter.DeadDecision.Cancel
+        }
+        val attempt = meta?.attempt ?: payload.attempt
+        val constraints = constraintsOf(payload.retryPolicy)
+        val executor = this.executor
+        val canRetry = executor != null && executor.canRetry(constraints, attempt, null)
+        return if (payload.isIdempotent && canRetry) {
+            store.transaction { connection ->
+                if (meta == null) {
+                    store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
+                }
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.ENQUEUED,
+                    attempt = attempt + 1,
+                    error = "The execution was interrupted; the work is run again",
+                    clearNextAttemptAt = true,
+                    finishedAt = now,
+                    now = now
+                )
+            }
+            DurableSchedulerAdapter.DeadDecision.Revive(now)
+        } else if (payload.isIdempotent) {
+            // The retry ceiling is reached: the work item is terminally failed.
+            store.transaction { connection ->
+                if (meta == null) {
+                    store.upsertMetadata(connection, payload, DurableWorkState.FAILED)
+                }
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.FAILED,
+                    error = "The execution was interrupted and the retry ceiling is reached",
+                    finishedAt = now,
+                    now = now
+                )
+            }
+            DurableSchedulerAdapter.DeadDecision.Cancel
+        } else {
+            // The outcome of the interrupted execution is unknown: the work is not replayed.
+            store.transaction { connection ->
+                if (meta == null) {
+                    store.upsertMetadata(connection, payload, DurableWorkState.INTERRUPTED)
+                }
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.INTERRUPTED,
+                    unresolvedReason = "The execution was interrupted; the outcome is unknown " +
+                        "and the work was not replayed",
+                    finishedAt = now,
+                    now = now
+                )
+            }
+            DurableSchedulerAdapter.DeadDecision.Cancel
+        }
+    }
+
+    /** The payload of a registration as it is stored right now, or null when there is none. */
+    private fun currentPayloadOf(workId: String): DurableWorkPayload? {
+        val row = store.schedulerRows().firstOrNull {
+            it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == workId
+        } ?: return null
+        return runCatching { DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8)) }
+            .getOrNull()
+    }
+
+    /** Moves a registration that cannot be executed into the quarantine table. */
+    private fun quarantine(row: DurableSchedulerRow, reason: String) {
+        val now = config.clock.millis()
+        store.transaction { connection ->
+            store.quarantine(connection, row.taskInstance, reason, row.taskData, now)
+            store.upsertMetadata(
+                connection = connection,
+                payload = DurableWorkPayload(
+                    workId = row.taskInstance,
+                    workerKey = "",
+                    trigger = DurableTrigger.OneTime(0),
+                    updatedAtEpochMillis = now,
+                    createdAtEpochMillis = now
+                ),
+                state = DurableWorkState.UNRESOLVED
+            )
+            store.updateMeta(
+                connection = connection,
+                workId = row.taskInstance,
+                state = DurableWorkState.UNRESOLVED,
+                unresolvedReason = reason,
+                now = now
+            )
+        }
+        log(Logger.Level.WARN, "The work item '${row.taskInstance}' is unresolved: $reason")
+    }
+
+    // ── Payload building ────────────────────────────────────────────────────────────
+
+    private fun payloadFor(request: BackendTaskRequest): DurableWorkPayload {
+        val now = config.clock.millis()
+        val trigger = when (val spiTrigger = request.trigger) {
+            is TaskTrigger.OneTime -> DurableTrigger.OneTime(spiTrigger.initialDelayMs.coerceAtLeast(0))
+            is TaskTrigger.Exact -> DurableTrigger.Exact(spiTrigger.atEpochMillis)
+            is TaskTrigger.Windowed -> DurableTrigger.Exact(spiTrigger.earliest)
+            is TaskTrigger.Periodic -> DurableTrigger.Periodic(
+                intervalMs = spiTrigger.intervalMs,
+                flexMs = spiTrigger.flexMs,
+                initialDelayMs = spiTrigger.initialDelayMs.coerceAtLeast(0),
+                runImmediately = spiTrigger.runImmediately
+            )
+            is TaskTrigger.ContentUri -> DurableTrigger.OneTime(0)
+        }
+        return DurableWorkPayload(
+            workId = request.id,
+            workerKey = request.workerKey,
+            inputJson = request.inputJson,
+            isIdempotent = request.isIdempotent,
+            trigger = trigger,
+            retryPolicy = retryPolicyOf(request.constraints),
+            tags = request.tags.toList(),
+            deadlineEpochMillis = deadlineOf(request),
+            policy = request.policy.name,
+            anchorEpochMillis = if (request.trigger is TaskTrigger.Periodic) now else null,
+            createdAtEpochMillis = now,
+            updatedAtEpochMillis = now
+        )
+    }
+
+    private fun chainPayloadFor(request: BackendChainRequest): DurableWorkPayload {
+        val now = config.clock.millis()
+        val steps = request.steps.map { stage ->
+            stage.map { task ->
+                DurableChainStep(
+                    workerKey = task.workerClassName,
+                    inputJson = task.inputJson,
+                    deadlineEpochMillis = task.deadlineMs,
+                    mergeOutputFromPreviousStep = task.mergeOutputFromPreviousStep,
+                    isIdempotent = task.isIdempotent,
+                    retryPolicy = retryPolicyOf(task.constraints ?: Constraints())
+                )
+            }
+        }
+        return DurableWorkPayload(
+            workId = request.id,
+            workerKey = request.steps.first().first().workerClassName,
+            trigger = DurableTrigger.OneTime(0),
+            retryPolicy = retryPolicyOf(Constraints()),
+            tags = request.steps.flatten().flatMap { it.tags }.distinct(),
+            policy = request.policy.name,
+            chainSteps = steps,
+            createdAtEpochMillis = now,
+            updatedAtEpochMillis = now
+        )
+    }
+
+    /** The runtime plan of a persisted payload: the same model the in-process backend uses. */
+    private fun planFor(payload: DurableWorkPayload, completedStepIndex: Int): JvmTaskPlan {
+        val constraints = constraintsOf(payload.retryPolicy)
+        if (payload.chainSteps.isEmpty()) {
+            return JvmSinglePlan(
+                id = payload.workId,
+                workerKey = payload.workerKey,
+                inputJson = payload.inputJson,
+                schedule = JvmSchedule.OneShot(0),
+                constraints = constraints,
+                tags = payload.tags.toSet(),
+                deadlineEpochMillis = payload.deadlineEpochMillis,
+                policy = ExistingPolicy.REPLACE,
+                isIdempotent = payload.isIdempotent
+            )
+        }
+        val remaining = payload.chainSteps.drop(completedStepIndex)
+        return JvmChainPlan(
+            id = payload.workId,
+            steps = remaining.map { stage ->
+                stage.map { step ->
+                    JvmChainStep(
+                        workerKey = step.workerKey,
+                        inputJson = step.inputJson,
+                        constraints = constraintsOf(step.retryPolicy),
+                        deadlineMs = step.deadlineEpochMillis,
+                        mergeOutputFromPreviousStep = step.mergeOutputFromPreviousStep,
+                        isIdempotent = step.isIdempotent
+                    )
+                }
+            },
+            tags = payload.tags.toSet(),
+            deadlineEpochMillis = payload.deadlineEpochMillis,
+            policy = ExistingPolicy.REPLACE
+        )
+    }
+
+    private fun retryPolicyOf(constraints: Constraints): DurableRetryPolicy = DurableRetryPolicy(
+        maxRetries = constraints.maxRetries,
+        backoffPolicy = constraints.backoffPolicy.name,
+        backoffDelayMs = constraints.backoffDelayMs
+    )
+
+    private fun constraintsOf(policy: DurableRetryPolicy): Constraints = Constraints(
+        backoffPolicy = runCatching { BackoffPolicy.valueOf(policy.backoffPolicy) }
+            .getOrDefault(BackoffPolicy.EXPONENTIAL),
+        backoffDelayMs = policy.backoffDelayMs,
+        maxRetries = policy.maxRetries
+    )
+
+    private fun deadlineOf(request: BackendTaskRequest): Long? = when {
+        request.trigger is TaskTrigger.Windowed -> minOf(
+            request.deadlineEpochMillis ?: Long.MAX_VALUE,
+            (request.trigger as TaskTrigger.Windowed).latest
+        )
+        else -> request.deadlineEpochMillis
+    }
+
+    /** The instant the work is due. */
+    private fun executionTimeFor(payload: DurableWorkPayload): Instant = when (val trigger = payload.trigger) {
+        is DurableTrigger.OneTime -> Instant.ofEpochMilli(config.clock.millis() + trigger.delayMs)
+        is DurableTrigger.Exact -> Instant.ofEpochMilli(trigger.atEpochMillis)
+        is DurableTrigger.Periodic -> Instant.ofEpochMilli(config.clock.millis() + trigger.initialDelayMs)
+    }
+
+    // ── Internals ───────────────────────────────────────────────────────────────────
+
+    /**
+     * Fails fast when the `DataSource` hands out connections with autocommit disabled.
+     *
+     * The scheduler engine does not commit its own writes when autocommit is disabled, so a
+     * successful enqueue would not be durable. The backend does not commit on the caller's
+     * behalf and does not change the pool configuration: the `DataSource` belongs to the
+     * application, and the fix belongs there.
+     */
+    private fun requireAutoCommitEnabled() {
+        dataSource.connection.use { connection ->
+            require(connection.autoCommit) {
+                "The scheduler DataSource must hand out connections with autoCommit = true: the " +
+                    "scheduler engine does not commit its own writes when autocommit is disabled, " +
+                    "so a successful enqueue would not be durable. The DataSource belongs to the " +
+                    "application - fix the pool configuration."
+            }
+        }
+    }
+
+    /** Runs the blocking storage work on the IO dispatcher. */
+    private suspend fun <T> withContextSync(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+
+    private fun validateId(id: String, workerKey: String): BackendResult.Rejected? = if (id.isBlank() ||
+        workerKey.isBlank()
+    ) {
+        BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task id and worker key must not be blank")
+    } else {
+        null
+    }
+
+    private fun notReady(): BackendResult.Rejected? = if (closed || !ready) {
+        BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
+    } else {
+        null
+    }
+
+    private fun unsupportedConstraint(constraints: Constraints): BackendResult.Unsupported? = when {
+        constraints.requiresNetwork -> unsupported(BackendCapability.NETWORK_CONSTRAINTS)
+        constraints.requiresUnmeteredNetwork -> unsupported(BackendCapability.UNMETERED_NETWORK_CONSTRAINT)
+        constraints.requiresCharging -> unsupported(BackendCapability.CHARGING_CONSTRAINT)
+        constraints.allowWhileIdle -> unsupported(BackendCapability.ALLOW_WHILE_IDLE)
+        SystemConstraint.DEVICE_IDLE in constraints.systemConstraints -> unsupported(BackendCapability.DEVICE_IDLE)
+        SystemConstraint.ALLOW_LOW_BATTERY in constraints.systemConstraints ||
+            SystemConstraint.REQUIRE_BATTERY_NOT_LOW in constraints.systemConstraints ->
+            unsupported(BackendCapability.BATTERY_CONSTRAINTS)
+        SystemConstraint.ALLOW_LOW_STORAGE in constraints.systemConstraints ->
+            unsupported(BackendCapability.STORAGE_CONSTRAINTS)
+        else -> null
+    }
+
+    private fun unsupported(capability: BackendCapability): BackendResult.Unsupported =
+        BackendResult.Unsupported(
+            capability,
+            "The durable JVM backend cannot honour this constraint; no operating system is involved"
+        )
+
+    private fun invalidFlex(request: BackendTaskRequest): BackendResult.Rejected? {
+        val trigger = request.trigger as? TaskTrigger.Periodic ?: return null
+        val flexMs = trigger.flexMs ?: return null
+        if (flexMs in 1..trigger.intervalMs) return null
+        return BackendResult.Rejected(
+            RejectionReason.INVALID_REQUEST,
+            "flexMs must be between 1 and the interval (${trigger.intervalMs}ms), got ${flexMs}ms"
+        )
+    }
+
+    private fun periodicDeadline(request: BackendTaskRequest): BackendResult.Unsupported? =
+        if (request.trigger is TaskTrigger.Periodic && request.deadlineEpochMillis != null) {
+            BackendResult.Unsupported(BackendCapability.TASK_DEADLINE, "Periodic work does not support a deadline")
+        } else {
+            null
+        }
+
+    private fun stateOf(row: DurableMetaRow): TaskState = when (row.state) {
+        DurableWorkState.ENQUEUED -> TaskState.Enqueued
+        DurableWorkState.RUNNING -> TaskState.Running
+        DurableWorkState.SUCCEEDED -> TaskState.Succeeded(row.lastError)
+        DurableWorkState.FAILED -> TaskState.Failed(row.lastError)
+        DurableWorkState.CANCELLED -> TaskState.Cancelled
+        DurableWorkState.UNRESOLVED -> TaskState.Failed(row.unresolvedReason ?: "Unresolved work")
+        DurableWorkState.INTERRUPTED -> TaskState.Failed(
+            row.unresolvedReason ?: "The execution was interrupted; the outcome is unknown"
+        )
+    }
+
+    private fun stateOf(id: String): TaskState = store.metaOf(id)?.let { stateOf(it) } ?: TaskState.Unknown
+
+    /** The query filter of a persisted state. The states of the library, not of the scheduler. */
+    private fun stateKind(state: DurableWorkState): TaskState.Kind = when (state) {
+        DurableWorkState.ENQUEUED -> TaskState.Kind.ENQUEUED
+        DurableWorkState.RUNNING -> TaskState.Kind.RUNNING
+        DurableWorkState.SUCCEEDED -> TaskState.Kind.SUCCEEDED
+        DurableWorkState.FAILED -> TaskState.Kind.FAILED
+        DurableWorkState.CANCELLED -> TaskState.Kind.CANCELLED
+        DurableWorkState.UNRESOLVED -> TaskState.Kind.FAILED
+        DurableWorkState.INTERRUPTED -> TaskState.Kind.FAILED
+    }
+
+    private fun log(level: Logger.Level, message: String, cause: Throwable? = null) {
+        backendLogger.log(level, TAG, message, cause)
+    }
+
+    companion object {
+        /** The platform identifier of the records this backend writes. */
+        const val PLATFORM: String = "jvm-durable"
+        private const val TAG = "KmpWorkManagerDurable"
+    }
+}
+
+/** A work item that this build could not resolve. */
+data class DurableUnresolvedWork(
+    val workId: String,
+    val reason: String,
+    val quarantinedAtEpochMillis: Long
+)

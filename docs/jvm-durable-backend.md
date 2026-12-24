@@ -1,0 +1,367 @@
+# Durable JVM backend (`dev.brewkits:kmpworkmanager-jvm-durable`)
+
+The **opt-in** JVM backend that persists its registrations in a database the **caller** owns.
+It implements the same SPI v1 as the in-process
+[JVM backend](jvm-backend.md) and reuses the same worker execution and chain orchestration.
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm-durable:4.0.0")
+    implementation("org.xerial:sqlite-jdbc:3.55.0.0") // the consumer supplies the JDBC driver
+}
+```
+
+> **The in-process backend is still the default.** `kmpworker-jvm-durable` is a separate
+> artifact: the in-process `JvmBackend` keeps its behaviour, its capabilities and its
+> in-memory semantics. Nothing about the durable backend changes the in-process one.
+
+## What it is
+
+```kotlin
+val dataSource = /* the consumer's JDBC DataSource */
+val backend = DurableJvmBackend(
+    dataSource = dataSource,
+    config = DurableBackendConfig(
+        threads = 4,
+        pollingInterval = Duration.ofMillis(200),
+        heartbeatInterval = Duration.ofSeconds(1),
+        missedHeartbeatsLimit = 4
+    )
+)
+val runtime = BackendRuntime.create(backend = backend, workerFactory = myWorkerFactory)
+runtime.start()
+```
+
+The backend takes a JDBC `DataSource` and keeps nothing of its own: no file, no path, no
+pool, no driver. It creates the tables it needs (see [The storage contract](#the-storage-contract)),
+it migrates them, it writes the registrations into them, and it closes its scheduler - nothing
+else. **The `DataSource` and its pool belong to the caller and are never closed by the backend.**
+
+## The storage contract
+
+| Rule | Why |
+| --- | --- |
+| The caller supplies and owns the `DataSource`. | The backend does not decide where the data lives. |
+| The borrowed connections must have `autoCommit = true`. | The scheduler engine does not commit its own writes when autocommit is disabled, so a successful enqueue would not be durable. The backend **validates this at startup** and fails with a clear configuration error; it never toggles `autoCommit` on a caller's connection and never mutates pool-wide configuration. |
+| The library's own tables use the **SQLite dialect** in this release. | SQLite is the first embedded desktop use case. A consumer on another database owns the DDL of the scheduler table itself (`DurableBackendConfig.schedulerTableDdl`) **and the indexes of that table**; the library's metadata tables are not portable yet. |
+| The table name is configurable and validated. | `DurableBackendConfig.tableName` - a plain SQL identifier, letters, digits and underscore. The same name is used for the DDL, for the indexes and for the engine, so a schema and an engine that disagree cannot lose a registration silently. |
+| The engine's schema is **pinned**. | db-scheduler ships no DDL and no migrations; the backend owns the schema of its engine. See [the ADR](decisions/2026-12-24-durable-jvm-backend.md). |
+
+The tables the backend owns:
+
+| Table | Content | Owner |
+| --- | --- | --- |
+| `scheduled_tasks` | the engine's due time, claim, lease and payload blob | created by the backend (SQLite DDL), written by the engine |
+| `kmp_work_meta` | the library's metadata: state, attempt, idempotency, deadline, timestamps, chain checkpoint, unresolved reason | the library |
+| `kmp_work_tag` | the tag index, so that a tag cancellation is one query | the library |
+| `kmp_work_schema` | the schema version | the library |
+| `kmp_work_quarantine` | the work items this build could not resolve, with their payload bytes and the reason | the library |
+
+## Capability table
+
+Guarantees are `BEST_EFFORT` unless noted. An absent capability is rejected with
+`BackendResult.Unsupported(capability)`, never silently ignored.
+
+### Supported
+
+| Capability | Guarantee | Durable meaning |
+| --- | --- | --- |
+| `ONE_TIME` | `BEST_EFFORT` | Runs once; the registration is committed before the receipt is returned. |
+| `PERIODIC` | `BEST_EFFORT` | Fixed delay, like the in-process backend: the next run is one interval after the **completion** of the previous one. |
+| `EXACT_TIME` | `BEST_EFFORT` | The due time is persisted; a restart does not move it. |
+| `WINDOWED` | `BEST_EFFORT` | The window start is the due time, the window end acts as the deadline. |
+| `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
+| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | A one-time registration without a delay runs as soon as the scheduler polls it. |
+| `PERSISTENT_SCHEDULE` | `GUARANTEED` | The registration, its payload and its next run time survive a restart of the process. |
+| `PROCESS_DEATH_RECOVERY` | `BEST_EFFORT` | An interrupted registration is reconciled at startup. Idempotent work is retried; non-idempotent work is reported as interrupted instead of being replayed. |
+| `TASK_TAGS` | `GUARANTEED` | The tags are indexed in the database, so a tag cancellation survives a restart. |
+| `TASK_DEADLINE` | `BEST_EFFORT` | Work that is past its deadline is skipped instead of executed. |
+| `TASK_CANCELLATION` | `BEST_EFFORT` | Cancels the registration. A work item that is already running is reported as *currently executing*, not as stopped. |
+| `ALL_TASK_CANCELLATION` | `BEST_EFFORT` | Cancels every registration this backend owns. |
+| `TAG_CANCELLATION` | `BEST_EFFORT` | Cancels the registrations carrying the tag, through the durable tag index. |
+| `WORKER_TYPE_CANCELLATION` | `BEST_EFFORT` | Cancels the registrations running the worker key, through the durable metadata. |
+| `TASK_STATE_OBSERVATION` | `BEST_EFFORT` | A snapshot of the persisted state. The state of a running work item is persisted by the backend, not by the engine. |
+| `TASK_QUERY` | `BEST_EFFORT` | A query over the persisted metadata, not over the engine's due-time queue. |
+| `EXECUTION_HISTORY` | `BEST_EFFORT` | The persisted metadata of the finished work; it is pruned by the [retention policy](#retention). |
+| `TASK_CHAINS` | `BEST_EFFORT` | The steps run in order, the workers of one step run in parallel, and the checkpoint of a chain survives a restart. |
+
+### Not supported
+
+| Capability | Why | What a consumer gets |
+| --- | --- | --- |
+| `BOOT_RECOVERY` | Nothing starts a JVM after an operating system reboot. | No boot handling; the recovery happens when the **application** starts. |
+| `CONTENT_URI` | A content URI trigger needs an operating system content resolver. | `BackendResult.Unsupported(CONTENT_URI)`. |
+| `DEVICE_IDLE`, `ALLOW_WHILE_IDLE`, `BATTERY_CONSTRAINTS`, `STORAGE_CONSTRAINTS`, `NETWORK_CONSTRAINTS`, `UNMETERED_NETWORK_CONSTRAINT`, `CHARGING_CONSTRAINT` | No OS signal to read. | `BackendResult.Unsupported(<capability>)`. |
+| `CHAIN_PROGRESS` | Chain progress flushing is an Android-engine operation. | `BackendResult.Unsupported(CHAIN_PROGRESS)`. |
+
+Constraints are **rejected, not ignored**: a request that carries an unsupported constraint is
+refused with the capability that is missing.
+
+There is **no multi-instance capability**: the supported deployment model is one backend owner
+per database (see [The deployment model](#the-deployment-model)).
+
+## The semantics
+
+### Enqueue
+
+`enqueue()` returns `Success(ScheduleReceipt)` **only after the registration is committed**.
+A receipt is never a promise about work that was only queued in memory. A storage failure is
+reported as `BackendResult.Failure` or `BackendResult.Rejected(STORAGE_UNAVAILABLE)` - never as
+a false success.
+
+- A registration that was committed and whose **metadata** write failed is **compensated**: the
+  row is removed again, so a failed enqueue leaves nothing behind.
+- A **replacement** whose metadata write failed is **not** compensated: the previous
+  registration survives, the recovery reconciles the metadata, and the caller gets a failure.
+
+### The existing-work policies
+
+| Policy | What it does | Difference from the in-process backend |
+| --- | --- | --- |
+| `KEEP` | The existing registration keeps its payload **and** its next run time. | The same. |
+| `REPLACE` | The payload and the schedule are replaced. A **fresh** registration is created when the previous one is already gone - that is what a replacement means. | The same. |
+| `UPDATE` | The payload is replaced, the **schedule is kept**, and the attempt counter and the chain checkpoint are **not** reset. If there is no registration, the request is **rejected** - `UPDATE` is not an enqueue. | The in-process backend ignores `UPDATE` on a one-time registration and treats it as a replacement. The durable backend applies it to every trigger kind, because the payload and the schedule live in different places and both can be updated. |
+
+A `REPLACE` and an `UPDATE` across **trigger kinds** are refused with an explicit rejection:
+the trigger of a registration cannot change under the same id, because the engine's task
+identity is the work id.
+
+### Cancel
+
+| Situation | What the caller gets |
+| --- | --- |
+| The work item is registered and idle | `Success` - the registration is removed and the metadata says `CANCELLED`. |
+| The work item is **not** registered | `Success` - the caller asked for a state that already holds. |
+| The work item was already cancelled | `Success` - the same reason. |
+| The work item is **running right now** | `Rejected(WORK_ITEM_CURRENTLY_EXECUTING)` - the work was **not** stopped, and the backend does not claim that it was. |
+
+SPI v1 has one cancel operation and one result type, so "not found" and "cancelled" cannot be
+told apart. The running case is the one that matters, and it gets its own reason
+(`RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING`, added in this release) instead of a success
+that did not happen.
+
+**Cooperative cancellation** - asking a running worker to stop - is not implemented in this
+release. A cancelled registration is never picked up again; a running one runs to its end.
+
+### Recovery
+
+`PlatformBackend.start(context)` is synchronous, and the startup runs on the caller's thread:
+
+1. the `DataSource` is validated (`autoCommit`);
+2. the schema is migrated and validated;
+3. the persisted work is reconciled (see below);
+4. the worker keys are resolved against the configured execution host;
+5. **only then** does the backend accept operations. Before that, every operation is refused
+   with `Rejected(BACKEND_NOT_READY)`.
+
+The reconciliation does one of three things per registration:
+
+| State found | What the recovery does |
+| --- | --- |
+| A row without metadata (a crash between the two writes) | The metadata is recreated from the payload. The work item is not lost and not registered twice. |
+| Metadata in a terminal state (the process died before the row was removed) | The row is removed. A finished one-time item never runs again. |
+| Metadata says `RUNNING` but the row is gone | The item becomes `INTERRUPTED` with a reason. The outcome is unknown, and the item stays visible. |
+
+A registration whose payload cannot be decoded, or whose worker key the host does not support,
+is **quarantined**: the payload bytes and the reason are kept, the work item is not executed,
+and nothing is dropped silently. `DurableJvmBackend.unresolvedWork()` lists the quarantined
+items.
+
+### The worst-case recovery delay
+
+An interrupted work item is not recovered before the **lease** expires. The worst case is
+
+```text
+heartbeatInterval × missedHeartbeatsLimit + pollingInterval
+```
+
+which is **1 s × 4 + 0.2 s ≈ 4.2 s** with the default configuration. A heartbeat timeout is a
+failure-detection heuristic, not a proof that the old worker had no external side effect.
+
+### At-least-once, never exactly-once
+
+A process that dies between the external side effect of a worker and the commit of its outcome
+leaves an ambiguous state, and the work **may run again**.
+
+- `isIdempotent = true` is an explicit **caller assertion**. Interrupted idempotent work is
+  retried according to the policy above.
+- Interrupted **non-idempotent** work with an ambiguous completion is **not** replayed. It is
+  reported as `INTERRUPTED` with a reason.
+
+### Retry
+
+KMP WorkManager owns `maxRetries`, the backoff policy, the attempt counter and the terminal
+decision. The engine's own retry mechanism is only the mechanism that enacts that decision, so
+the attempt counter is never compounded by a second retry policy. The attempt count and the
+next-attempt deadline are **persisted**: a restart restores the retry state instead of
+resetting it.
+
+### Chains
+
+The steps of a chain run in order and the workers of one step run in parallel. The **checkpoint**
+- the index of the last step that completed - is persisted, so a restart continues with the next
+step instead of running the whole chain again. A chain step whose worker asks for a retry is
+retried on its own.
+
+The crash window between the side effect of a step and the commit of its checkpoint cannot be
+made atomic. A chain step that repeats there is exactly the at-least-once case above: the
+caller's idempotency assertion has to cover it.
+
+## The missed-run policy
+
+A periodic registration has an occurrence every interval. A process that was down missed some
+of them, and the durable backend decides what happens to them. The default is the **conservative**
+one, and the in-process cadence - a **fixed delay**, the next run one interval after the
+completion of the previous one - is never changed into a fixed-rate calendar.
+
+| Trigger | `SKIP` (default) | `RUN_ONCE` | `REPLAY_ALL` |
+| --- | --- | --- | --- |
+| `OneTime` | The occurrence runs once when the process starts, if it is still eligible. A one-time item has exactly one occurrence, so there is nothing to replay. | The same - one occurrence, one run. | Not applicable: a one-time item has no occurrence sequence. |
+| `Exact` | The instant runs once when the process starts, if it is still eligible. There is never a duplicate event for one timestamp. | The same. | Not applicable. |
+| `Windowed` | The window start is the due time; work past the window end is skipped, never executed late. | The same. | Not applicable. |
+| `Periodic` | The missed occurrences are discarded; the next regular occurrence is the next run. No catch-up burst. | The missed occurrences are collapsed into one run that happens right away; the cadence continues from there. | Every missed occurrence is replayed, one after the other, within the bounds. |
+| Daily / weekly recurrence | Owned by Core's `RecurrenceCalculator` (see the [calendar recurrence](jvm-backend.md#calendar-recurrence)); the durable backend applies the same policy to the occurrences it enumerates. | | |
+
+The rules that hold for every policy and every trigger:
+
+- A **retry is not a missed occurrence.** A run that failed keeps its own attempt counter and
+  its own backoff.
+- An **expired deadline is not revived** by a replay.
+- The **bounds**: `REPLAY_ALL` is bounded by a maximum number of occurrences
+  (`DurableMissedRunPolicy.maxOccurrences`) **and** by a maximum age
+  (`DurableMissedRunPolicy.maxAgeMillis`). The tighter bound wins, and the occurrences outside
+  it are skipped.
+- `REPLAY_ALL` requires `isIdempotent = true`. Replaying work that may have side effects is
+  how a payment is charged twice; non-idempotent work is never replayed blindly, and the
+  combination is refused at enqueue time.
+- One work item is never executed **concurrently with itself**, not even while it replays.
+- The cadence stays a **fixed delay** after the replay: a replay is not a catch-up burst.
+
+## Data at rest
+
+### The inventory
+
+What the backend persists, and where:
+
+| Value | Where | Notes |
+| --- | --- | --- |
+| The work id | `kmp_work_meta.work_id`, `scheduled_tasks.task_instance` | The identity of the work item. |
+| The worker key | `kmp_work_meta.worker_key`, in the payload | The key of the worker to run. |
+| The **input JSON** | `scheduled_tasks.task_data` (the versioned payload blob) | **The caller's data.** It may hold anything the caller put into it. |
+| The trigger | in the payload | The one-time delay, the exact instant or the periodic interval. |
+| The constraints and the retry policy | in the payload | The maximum retries, the backoff policy and the backoff delay. |
+| The tags | `kmp_work_tag` | The tag index. |
+| The deadline | in the payload and in the metadata | An absolute instant. |
+| The idempotency assertion | `kmp_work_meta.is_idempotent` and in the payload | The caller's assertion, never inferred. |
+| The attempt counter and the next attempt deadline | `kmp_work_meta.attempt`, `kmp_work_meta.next_attempt_at` | The retry state. |
+| The state and the timestamps | `kmp_work_meta.state`, `created_at`, `updated_at`, `last_started_at`, `last_finished_at` | The library-visible state. |
+| The chain checkpoint | `kmp_work_meta.completed_step_index` | The last step that completed. |
+| The **error message** | `kmp_work_meta.last_error` | The failure message of the last attempt - it may quote the caller's data. |
+| The chain steps and their inputs | in the payload | The per-step input JSON. |
+| The replay bookkeeping | `kmp_work_meta.replay_remaining`, `replay_occurrence` | The missed-run replay state. |
+| The unresolved reason | `kmp_work_meta.unresolved_reason`, `kmp_work_quarantine.reason` | Why a work item could not be resolved. |
+| The payload bytes of an unresolved item | `kmp_work_quarantine.payload` | The evidence, kept so the item can be repaired or exported. |
+
+### Redaction
+
+- The **raw input JSON is never logged**. The backend logs the work id, the worker key, the
+  state and the reason - never the payload, never the input, never the payload bytes.
+- The **metadata export** (`DurableJvmBackend.exportMetadata()`) contains the identity, the
+  state, the attempt counter and the timestamps - **not** the input. It is a backup of the
+  library's bookkeeping, not a dump of the payload.
+- A payload that cannot be decoded is reported by **reason**, not by its content: the
+  diagnostic says "the payload could not be read", not what was in it.
+- The **error message** of a failed attempt is the worker's own message, and a worker may put
+  anything into it. If the worker's message can hold secrets, the worker should not write them
+  into the message - the backend stores what the worker says.
+
+### Encryption
+
+**Encryption at rest is the consumer's responsibility in this release.** The Xerial SQLite JDBC
+driver does **not** encrypt the database file, and the library does not implement an encryption
+of its own: a home-grown scheme without a key management story is worse than an honest
+"not encrypted". A consumer that needs encryption at rest has to bring it - an encrypted file
+system, an encrypted volume, or a database that supports it.
+
+### File placement
+
+The backend never creates a file, so it never picks a location. A consumer that points it at a
+SQLite file has to place that file with the permissions of the application data directory:
+owner-only, **not** a world-readable directory, not a shared temp directory. A database in
+`/tmp` is readable by every user on the machine.
+
+### Retention
+
+| What | Policy |
+| --- | --- |
+| Completed, cancelled and terminally failed work | Pruned by `DurableJvmBackend.purgeTerminalHistory(beforeEpochMillis)`, which removes **terminal** rows older than the given instant and returns how many it removed. |
+| Pending, retrying and unresolved work | **Never** pruned. A retention limit never removes work that still has to run, and never removes a quarantined item - the evidence stays. |
+| The execution history | `clearExecutionHistory()` clears the history of the finished work. It is not a purge of the registrations. |
+| Old schema versions | The migrations are ordered and additive; an old version is migrated in place, never dropped and recreated. |
+| The replay metadata | It belongs to the registration and disappears with it. |
+
+`close()` is **not** a purge: closing the backend stops its local polling and execution, and
+leaves the committed schedules and the chain checkpoints intact.
+
+### Backup and restore
+
+The scheduler table and the library's metadata tables are **two separate stores**. A backup
+that keeps only one of them is not a consistent backup.
+
+For a SQLite database in WAL mode, the supported backup method is:
+
+```sql
+VACUUM INTO 'backup.db';
+```
+
+**Copying the main database file alone while the database is live is not safe** - the
+committed data may still be in the WAL file. The same applies to a copy of the WAL files alone.
+`VACUUM INTO` produces a consistent snapshot of the whole database.
+
+A restore is a file copy of that snapshot: the schema, the registrations, the metadata and the
+chain checkpoints come back together, because they were captured together. The test
+`DurableSecurityRetentionTest` restores a backup and asserts that the schedule **and** the
+chain checkpoint survived.
+
+### Corruption
+
+The backend **fails closed**:
+
+- A database file that cannot be opened, a schema that cannot be migrated and a schema version
+  that is **newer** than the one this build understands all fail the **startup**. The backend
+  does not accept work against a partially recovered registry.
+- A corrupt database is **never** silently recreated over the damaged one. There is no
+  "delete the file and start fresh" path, and no `close()` that deletes anything.
+- A single unreadable **payload** does not fail the startup: the work item is quarantined with
+  its bytes and its reason, and the rest of the backend keeps working.
+
+## The deployment model
+
+**One JVM process, one backend owner, per database.** The engine's claim protects a work item
+against a second execution, and that is what the guarantee rests on. Two backend processes
+against the same database are **not** a supported configuration:
+
+- there is no multi-instance capability in the capability table;
+- the tests that open a second backend on the same database are **characterisation** tests -
+  they document what happens, they do not promise it;
+- the recovery is written for a single owner: a second process would reconcile the rows of the
+  first.
+
+The first release does not claim **exactly-once** side effects either, and it does not claim
+**OS boot recovery**: nothing here starts a JVM after a reboot.
+
+## Diagnostics
+
+| Call | What it gives |
+| --- | --- |
+| `DurableJvmBackend.unresolvedWork()` | The quarantined work items: the id, the reason and when it was quarantined. |
+| `DurableJvmBackend.exportMetadata()` | The metadata of the persisted work as JSON lines - without the input. |
+| `DurableJvmBackend.purgeTerminalHistory(before)` | Removes the terminal history older than the instant and returns the count. |
+| `DurableJvmBackend.clearExecutionHistory()` | Clears the execution history. |
+
+## See also
+
+- [The ADR](decisions/2026-12-24-durable-jvm-backend.md) - why the substrate, the storage
+  contract, the identity model and the failure semantics are what they are.
+- [The in-process JVM backend](jvm-backend.md) - the default, and the one without a database.
+- [ADR-002](decisions/2026-12-23-db-scheduler-spike.md) - the spike that chose the engine.

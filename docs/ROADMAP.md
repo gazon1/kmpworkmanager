@@ -806,6 +806,48 @@ above for the shipped replacement (manifest-mismatch diagnostics inside
 
 ---
 
+## Durable JVM scheduling (post-4.0.0) — 🚧 in progress
+
+**Theme:** the in-process JVM backend schedules only for as long as the process lives. The
+durable backend (`kmpworker-jvm-durable`, issues #38 and #40-#46) makes the registration
+survive the process. The decision is recorded in
+[ADR-003](decisions/2026-12-24-durable-jvm-backend.md); the operational documentation is
+[docs/jvm-durable-backend.md](jvm-durable-backend.md).
+
+- ✅ **The durable backend** — persists the registrations in a caller-owned JDBC `DataSource`,
+  owns the schema and its ordered migrations, reconciles the interrupted work at startup and
+  keeps the chain checkpoints. The in-process `JvmBackend` is unchanged.
+- ✅ **The storage contract** — the caller owns the `DataSource`; the backend never closes it,
+  never toggles `autoCommit` on a caller's connection, and refuses to start when the
+  connections are not in autocommit mode.
+- ✅ **The failure semantics** — at-least-once and documented as such: an idempotent work
+  item may run again after a crash, a non-idempotent one is reported as interrupted instead
+  of being replayed, and the worst-case recovery delay is the lease
+  (`heartbeatInterval × missedHeartbeatsLimit + pollingInterval`).
+- ✅ **The missed-run policy** — `SKIP` (default), `RUN_ONCE` and a bounded, idempotency-gated
+  `REPLAY_ALL`, per trigger kind, with the fixed-delay cadence of the in-process backend
+  preserved.
+- ✅ **The data-at-rest policy** — the inventory of what is persisted, the redaction rules, the
+  retention rules (terminal history only), the backup method (`VACUUM INTO` for a SQLite
+  database in WAL mode) and the fail-closed corruption handling.
+- ⏳ **The shared conformance suite** (issues #10 / #11) — the durable suite is currently
+  module-local and does not distinguish "skipped" from "passed" the way the shared,
+  capability-aware suite is meant to. Integrating the durable backend into it, and running it
+  from the independent external consumer against the published artifact, is still open.
+- ⏳ **Multi-process** (issue #48) — deferred on purpose: one backend owner per database is the
+  supported model, and the multi-instance semantics would have to be proven together with the
+  metadata, the cancellation, the chain and the claim semantics.
+- 💭 **A portable dialect for the library's own tables** — the metadata tables are SQLite in
+  this release. A consumer on another database owns the DDL of the scheduler table; the
+  library's own tables would need a dialect parameter.
+- 💭 **Cooperative cancellation** — asking a running worker to stop. The durable backend
+  refuses the cancellation of a running work item with
+  `Rejected(WORK_ITEM_CURRENTLY_EXECUTING)`, but it does not ask the worker to stop yet.
+- 💭 **OS boot recovery** — nothing starts a JVM after a reboot, so `BOOT_RECOVERY` is not
+  advertised and no host-integration contract exists.
+
+---
+
 ## How to suggest a change
 
 1. Open an issue tagged `roadmap` with a 3-line summary.
