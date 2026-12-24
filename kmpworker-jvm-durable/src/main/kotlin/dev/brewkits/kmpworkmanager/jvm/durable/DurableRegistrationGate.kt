@@ -58,7 +58,8 @@ internal enum class DurableRegistrationEffect {
  */
 internal data class DurablePreviousRegistration(
     val payload: DurableWorkPayload,
-    val executionTimeMillis: Long
+    val executionTimeMillis: Long,
+    val canRun: Boolean
 )
 
 /** What the gate knows about the registration that wrote the row of a work item. */
@@ -66,6 +67,8 @@ internal data class DurableRegistrationState(
     val outcome: DurableRegistrationOutcome,
     /** The payload the registration wrote into the scheduler row. */
     val identity: DurableWorkPayload,
+    /** The version db-scheduler passes to the callback after claiming this row. */
+    val claimVersion: Long,
     /** The registration that has to be restored, when the failed one replaced it. */
     val previous: DurablePreviousRegistration? = null
 )
@@ -92,20 +95,10 @@ internal data class DurableRegistrationState(
  * execution waits at the gate until no registration of its work id is in flight, and it runs a
  * worker only when the registration that wrote **its own payload** committed.
  *
- * The outcome belongs to the **operation that wrote the row**, not to the work id and not to
- * the payload alone: two operations of one work id that race each other are two different
- * operations, and the failure of one of them may not decide the fate of the other. An operation
- * that changed nothing - a refused `REPLACE` of a running work item, an update of a missing
- * registration - publishes **no** outcome at all: the registration in the database is not its
- * own, and it may not overwrite the outcome of the operation that wrote it. The outcome is
- * published in the same critical section that removes the registration from the pending set, so
- * an execution can never see an empty pending set before the outcome is published.
- *
- * The outcomes of the operations of one work id are **remembered side by side**: an execution
- * that was called for a registration finds the outcome of the operation that wrote **that**
- * registration - and not the outcome of a later operation of the same work id. The information
- * about a registration that has to be given back therefore survives the operations that follow
- * it, until the execution that owns it handled it.
+ * The outcome belongs to a scheduler row and its claim version. A claimed row cannot be
+ * replaced by a registration or removed by cancellation. Once its callback completes, removal
+ * releases the outcome and rescheduling transfers ownership to the next row version.
+ * An operation that changed nothing leaves the current owner in place.
  *
  * The registrations of one work id are **serialized**: a registration waits for the previous
  * registration of the same work id, so that the compensation of a failed registration cannot
@@ -131,34 +124,20 @@ internal class DurableRegistrationGate {
         internal val settled = CompletableDeferred<Unit>()
     }
 
-    private companion object {
-        /** How many work ids are remembered at the same time. */
-        const val REMEMBERED_WORK_IDS = 64
-
-        /** How many outcomes of the operations of one work id are remembered. */
-        const val REMEMBERED_STATES_PER_WORK_ID = 8
-    }
-
     private val lock = Any()
 
     /** The registrations that are in flight, per work id. */
     private val pending = mutableMapOf<String, MutableList<Registration>>()
 
-    /**
-     * The outcomes of the operations that wrote the row of a work item, per work id.
-     *
-     * Only an operation that **wrote** the row publishes an outcome: an operation that changed
-     * nothing leaves the outcome of the operation that wrote the row alone. The outcomes of the
-     * operations of one work id are kept side by side, so that the outcome of the operation that
-     * wrote a registration survives the operations that came after it - the information about
-     * the registration that has to be given back belongs to that operation.
-     *
-     * The memory of the gate is bounded: the oldest outcomes are forgotten when there are too
-     * many of them. A forgotten outcome is not a problem - an execution that finds no outcome
-     * decides with the metadata and the row of the registration, and it fails closed when they
-     * do not describe it.
-     */
-    private val published = LinkedHashMap<String, MutableList<DurableRegistrationState>>()
+    /** One outcome per live scheduler row, including claims that still owe compensation. */
+    private val published = mutableMapOf<String, DurableRegistrationState>()
+
+    /** Only a registration that wrote the row may replace or release its owner. */
+    fun publish(registration: Registration, effect: DurableRegistrationEffect, state: DurableRegistrationState?) {
+        if (effect == DurableRegistrationEffect.COMMITTED || effect == DurableRegistrationEffect.FAILED) {
+            publish(registration.workId, state)
+        }
+    }
 
     /** The mutation locks of the work ids, and how many operations hold every one of them. */
     private class WorkLock {
@@ -199,91 +178,42 @@ internal class DurableRegistrationGate {
         }
     }
 
-    /**
-     * Closes the registration and publishes what it did.
-     *
-     * The outcome and the removal from the pending set happen in **one** critical section: an
-     * execution that finds an empty pending set therefore always finds the published outcome
-     * of the registration it waited for.
-     *
-     * @param identity the payload the registration wrote into the scheduler row. The outcome
-     * belongs to this payload: a callback of another payload is not decided by it.
-     * @param effect what the registration did to the registration of the work item. An
-     * operation that changed nothing publishes nothing.
-     * @param previous the registration that was replaced and has to be restored, when the
-     * registration of [identity] failed.
-     */
-    fun complete(
-        registration: Registration,
-        identity: DurableWorkPayload,
-        effect: DurableRegistrationEffect,
-        previous: DurablePreviousRegistration? = null
-    ) {
+    /** Publishes the row's new owner under its mutation lock, before releasing the registration. */
+    fun publish(workId: String, state: DurableRegistrationState?) {
+        synchronized(lock) {
+            if (state == null) published.remove(workId) else published[workId] = state
+        }
+    }
+
+    /** Releases all row ownership once the scheduler has stopped. */
+    fun clear() {
+        synchronized(lock) { published.clear() }
+    }
+
+    /** Closes the announcement after the operation has published any change to the row. */
+    fun complete(registration: Registration) {
         synchronized(lock) {
             val registrations = pending[registration.workId]
             registrations?.remove(registration)
             if (registrations != null && registrations.isEmpty()) {
                 pending.remove(registration.workId)
             }
-            when (effect) {
-                DurableRegistrationEffect.COMMITTED -> publish(
-                    registration.workId,
-                    DurableRegistrationState(DurableRegistrationOutcome.CONSISTENT, identity)
-                )
-
-                DurableRegistrationEffect.FAILED -> publish(
-                    registration.workId,
-                    DurableRegistrationState(DurableRegistrationOutcome.INCONSISTENT, identity, previous)
-                )
-
-                // The registration that is in the database is not this operation's: an operation
-                // that changed nothing may not publish an outcome for it.
-                DurableRegistrationEffect.UNCHANGED,
-                DurableRegistrationEffect.REJECTED -> Unit
-            }
         }
         registration.settled.complete(Unit)
     }
 
-    /** Remembers the outcome of the operation that wrote the row of a work item. */
-    private fun publish(workId: String, state: DurableRegistrationState) {
-        val states = published.getOrPut(workId) { mutableListOf() }
-        states += state
-        while (states.size > REMEMBERED_STATES_PER_WORK_ID) {
-            states.removeAt(0)
-        }
-        while (published.size > REMEMBERED_WORK_IDS) {
-            published.remove(published.keys.first())
-        }
+    /** Returns the owner of exactly this claim, even if its payload equals an earlier payload. */
+    fun owner(workId: String, claimVersion: Long): DurableRegistrationState? = synchronized(lock) {
+        published[workId]?.takeIf { it.claimVersion == claimVersion }
     }
 
-    /**
-     * Waits until no registration of [workId] is in flight and reports what the registration
-     * that wrote [payload] did.
-     *
-     * The wait covers the whole window between the write of the scheduler row and the commit of
-     * the metadata - and nothing else: the gate is released as soon as the metadata is
-     * committed, so it never serialises the execution of the worker itself.
-     *
-     * @return the state of the registration that wrote [payload], or `null` when this build did
-     * not write that payload - a registration of an earlier process, one that the recovery
-     * reconciled, or one that an operation that changed nothing left alone.
-     */
-    suspend fun await(workId: String, payload: DurableWorkPayload): DurableRegistrationState? {
+    /** Waits for the in-flight registration before looking up the claim's owner. */
+    suspend fun await(workId: String, claimVersion: Long): DurableRegistrationState? {
         while (true) {
-            var waitFor: CompletableDeferred<Unit>? = null
-            var state: DurableRegistrationState? = null
-            synchronized(lock) {
-                val registrations = pending[workId]
-                if (registrations.isNullOrEmpty()) {
-                    // The outcome of the operation that wrote **this** payload - not the outcome
-                    // of another operation of the same work id.
-                    state = published[workId]?.lastOrNull { it.identity == payload }
-                } else {
-                    waitFor = registrations.first().settled
-                }
+            val waitFor = synchronized(lock) {
+                pending[workId]?.firstOrNull()?.settled
+                    ?: return published[workId]?.takeIf { it.claimVersion == claimVersion }
             }
-            if (waitFor == null) return state
             awaitSettled(waitFor)
         }
     }

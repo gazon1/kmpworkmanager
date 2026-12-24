@@ -8,6 +8,11 @@ import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.io.File
 import java.sql.SQLException
+import java.sql.Timestamp
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -672,6 +677,31 @@ class DurableStorageFailureTest {
 
     // ── The registration and the cancellation ──────────────────────────────────────
 
+    @Test
+    fun `caller cancellation after metadata commit leaves the claim authorized`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig()).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.holdAfterCommit = true
+        gate.enabled = true
+
+        val enqueue = async(Dispatchers.IO) { backend.enqueue(oneTime("work-1")) }
+        try {
+            assertTrue(gate.awaitReached(), "the metadata commit did not reach the gate")
+            assertEquals(DurableWorkState.ENQUEUED, store.metaOf("work-1")?.state)
+            enqueue.cancel()
+        } finally {
+            gate.release()
+        }
+
+        assertFailsWith<CancellationException> { enqueue.await() }
+        awaitCondition(description = "the committed claim to finish") {
+            store.metaOf("work-1")?.state == DurableWorkState.SUCCEEDED && rowOf("work-1") == null
+        }
+        assertEquals(1, host.countOf("work-1"))
+    }
+
     /**
      * A cancellation is not a storage failure.
      *
@@ -1326,6 +1356,109 @@ class DurableStorageFailureTest {
                 "the registration after the deferred compensation belongs to another work item"
             )
         }
+    @Test
+    fun `unrelated registrations cannot evict compensation for a claimed failed replacement`() = runBlocking {
+        val claim = SchedulerClaimGate(dataSource)
+        val write = MetadataWriteGate(claim)
+        val backend = DurableJvmBackend(write, testConfig(heartbeat = Duration.ofMinutes(1))).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":1}")).value()
+        val original = assertNotNull(rowOf("work-1"))
+        val originalMeta = assertNotNull(store.metaOf("work-1"))
+        val replacementInput = "{\"v\":2}"
+        write.enabled = true
+        write.failTheWrite = true
+
+        val replacement = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", inputJson = replacementInput))
+        }
+        try {
+            assertTrue(write.awaitReached(), "replacement did not reach its metadata write")
+            assertTrue(claim.awaitClaim(), "replacement was not claimed")
+            assertTrue(assertNotNull(rowOf("work-1")).picked)
+            write.release()
+            assertIs<BackendResult.Failure>(replacement.await())
+            assertTrue(host.logs.any { it.contains("restored by the execution that claimed the row") })
+            assertEquals(replacementInput, payloadOf(assertNotNull(rowOf("work-1"))).inputJson)
+
+            repeat(65) { index ->
+                backend.enqueue(oneTime("other-$index", delayMillis = 60_000)).value()
+            }
+        } finally {
+            write.release()
+            claim.release()
+        }
+
+        awaitCondition(description = "the replacement callback to complete") {
+            rowOf("work-1")?.picked != true
+        }
+        assertEquals(0, host.countOf("work-1"), "the failed replacement ran a worker")
+        val restored = assertNotNull(rowOf("work-1"), "the replacement did not restore the original row")
+        assertEquals(payloadOf(original), payloadOf(restored))
+        assertEquals(original.executionTimeMillis, restored.executionTimeMillis)
+        assertEquals(originalMeta, store.metaOf("work-1"))
+    }
+
+    @Test
+    fun `a completed callback does not authorize an untracked row with the same payload and version`() = runBlocking {
+        val claim = SchedulerClaimGate(dataSource)
+        val backend = DurableJvmBackend(claim, testConfig(heartbeat = Duration.ofMinutes(1))).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        backend.enqueue(oneTime("work-1")).value()
+        val original = try {
+            assertTrue(claim.awaitClaim())
+            assertNotNull(rowOf("work-1"))
+        } finally {
+            claim.release()
+        }
+        awaitCondition(description = "the original callback to remove its row") { rowOf("work-1") == null }
+        assertEquals(1, host.countOf("work-1"))
+
+        // A row with the same payload, version and compatible metadata still needs its own owner.
+        store.transaction { connection ->
+            store.updateMeta(connection, "work-1", DurableWorkState.ENQUEUED, now = System.currentTimeMillis())
+            connection.prepareStatement(
+                "insert into scheduled_tasks (task_name, task_instance, task_data, execution_time, " +
+                    "picked, version) values (?, ?, ?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, original.taskName)
+                statement.setString(2, original.taskInstance)
+                statement.setBytes(3, original.taskData)
+                statement.setTimestamp(4, Timestamp(original.executionTimeMillis))
+                statement.setBoolean(5, false)
+                statement.setLong(6, original.version - 1)
+                statement.executeUpdate()
+            }
+        }
+
+        awaitCondition(description = "the untracked claim to be diagnosed and removed") {
+            rowOf("work-1") == null && backend.unresolvedWork().any {
+                it.workId == "work-1" && it.reason.contains("scheduler claim") && it.reason.contains("unknown")
+            }
+        }
+        assertEquals(1, host.countOf("work-1"), "the untracked claim ran a worker")
+    }
+
+    @Test
+    fun `recreating a row with identical payload does not reuse its claim version`(): Unit = runBlocking {
+        val clock = Clock.fixed(Instant.now(), ZoneOffset.UTC)
+        val backend = DurableJvmBackend(dataSource, testConfig().copy(clock = clock)).also { backends += it }
+        backend.start(RecordingHost())
+        val request = oneTime("work-1", delayMillis = 60_000)
+        backend.enqueue(request).value()
+        val original = assertNotNull(rowOf("work-1"))
+
+        backend.cancel("work-1").value()
+        backend.enqueue(request).value()
+
+        val recreated = assertNotNull(rowOf("work-1"))
+        assertEquals(payloadOf(original), payloadOf(recreated))
+        assertEquals(original.executionTimeMillis, recreated.executionTimeMillis)
+        assertTrue(recreated.version >= original.claimVersion)
+    }
+
     // ── The cancellation of a work item ─────────────────────────────────────────────────────
     //
     // A cancellation is **two writes**: the row of the scheduler first, the state of the work

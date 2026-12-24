@@ -4,12 +4,14 @@ package dev.brewkits.kmpworkmanager.jvm.durable
 import com.github.kagkarlsson.scheduler.Scheduler
 import com.github.kagkarlsson.scheduler.exceptions.TaskInstanceCurrentlyExecutingException
 import com.github.kagkarlsson.scheduler.exceptions.TaskInstanceNotFoundException
+import com.github.kagkarlsson.scheduler.jdbc.AutodetectJdbcCustomization
 import com.github.kagkarlsson.scheduler.serializer.Serializer
 import com.github.kagkarlsson.scheduler.task.CompletionHandler
-import com.github.kagkarlsson.scheduler.task.TaskInstance
 import com.github.kagkarlsson.scheduler.task.TaskInstanceId
 import com.github.kagkarlsson.scheduler.task.helper.Tasks
+import java.sql.SQLException
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 import javax.sql.DataSource
 
 /**
@@ -38,14 +40,15 @@ internal class DurableSchedulerAdapter(
      * hour ago and is claimed now has missed occurrences, and the policy needs to know how
      * many.
      */
-    private val handler: suspend (DurableWorkPayload, Long) -> DurableExecution,
+    private val handler: suspend (DurableWorkPayload, Long, Long) -> DurableExecution,
     /**
      * The policy decision for an execution whose process died.
      *
      * The engine detects the death through the heartbeat/lease, not through a proof that the
      * worker had no side effect - see [DeadDecision].
      */
-    private val deadHandler: (DurableWorkPayload) -> DeadDecision
+    private val deadHandler: (DurableWorkPayload, Long) -> DurableExecution,
+    private val finishClaim: (DurableWorkPayload, Long, () -> Unit) -> Unit
 ) {
 
     companion object {
@@ -84,7 +87,7 @@ internal class DurableSchedulerAdapter(
     /** The outcome of a write against the engine. */
     sealed interface WriteResult {
         /** The write happened. */
-        data class Written(val created: Boolean) : WriteResult
+        data class Written(val created: Boolean, val changed: Boolean = true) : WriteResult
 
         /** Nothing was registered under the work id. */
         data object NotFound : WriteResult
@@ -104,6 +107,9 @@ internal class DurableSchedulerAdapter(
         data object TriggerMismatch : WriteResult
     }
 
+    private val serializer = DurablePayloadSerializer()
+    private val jdbc = AutodetectJdbcCustomization(dataSource)
+    private val claimVersions = AtomicLong(store.schedulerRows().maxOfOrNull { it.claimVersion } ?: 0L)
     private val scheduler: Scheduler
 
     init {
@@ -120,10 +126,10 @@ internal class DurableSchedulerAdapter(
                 // library - not the engine - decides what happens to the work item.
                 @Suppress("UNCHECKED_CAST")
                 val payload = complete.execution.taskInstance.data as DurableWorkPayload
-                when (val decision = deadHandler(payload)) {
-                    is DeadDecision.Revive ->
-                        operations.reschedule(complete, Instant.ofEpochMilli(decision.atEpochMillis))
-                    DeadDecision.Cancel -> operations.remove()
+                val version = complete.execution.version
+                observeClaim(version)
+                finishClaim(payload, version) {
+                    deadHandler(payload, version).completion.complete(complete, operations)
                 }
             }
             .execute { instance, context ->
@@ -131,12 +137,19 @@ internal class DurableSchedulerAdapter(
                 // suspending. The bridge below is the proven bridge (see the spike): the handler
                 // runs on the engine's thread and blocks until the worker is done.
                 val dueAt = context.execution.executionTime.toEpochMilli()
-                val execution = kotlinx.coroutines.runBlocking { handler(instance.data, dueAt) }
-                execution.completion
+                val version = context.execution.version
+                observeClaim(version)
+                val execution = kotlinx.coroutines.runBlocking { handler(instance.data, dueAt, version) }
+                CompletionHandler { complete, operations ->
+                    finishClaim(instance.data, version) {
+                        execution.completion.complete(complete, operations)
+                    }
+                }
             }
 
         scheduler = Scheduler.create(dataSource, listOf(work))
-            .serializer(DurablePayloadSerializer())
+            .serializer(serializer)
+            .jdbcCustomization(jdbc)
             .tableName(config.tableName)
             .threads(config.threads)
             .pollingInterval(config.pollingInterval)
@@ -161,8 +174,36 @@ internal class DurableSchedulerAdapter(
      * The existing-work policy `KEEP` uses this directly: an existing registration is not
      * touched, not even its payload.
      */
-    fun scheduleIfAbsent(payload: DurableWorkPayload, executionTime: Instant): Boolean =
-        scheduler.scheduleIfNotExists(TaskInstance(WORK_TASK, payload.workId, payload), executionTime)
+    fun scheduleIfAbsent(payload: DurableWorkPayload, executionTime: Instant): Boolean {
+        // The engine's INSERT starts every row at version 1. Allocate the initial version in
+        // the INSERT so a late callback cannot match a row recreated after lease recovery.
+        // The engine still increments and checks this column for picks and completions.
+        val version = claimVersions.incrementAndGet()
+        return try {
+            dataSource.connection.use { connection ->
+                connection.prepareStatement(
+                    "insert into ${config.tableName} " +
+                        "(task_name, task_instance, task_data, execution_time, picked, version) " +
+                        "values (?, ?, ?, ?, ?, ?)"
+                ).use { statement ->
+                    statement.setString(1, WORK_TASK)
+                    statement.setString(2, payload.workId)
+                    jdbc.setTaskData(statement, 3, serializer.serialize(payload))
+                    jdbc.setInstant(statement, 4, executionTime)
+                    statement.setBoolean(5, false)
+                    statement.setLong(6, version)
+                    statement.executeUpdate() == 1
+                }
+            }
+        } catch (failure: SQLException) {
+            val row = store.schedulerRow(payload.workId) ?: throw failure
+            row.claimVersion == version + 1
+        }
+    }
+
+    private fun observeClaim(version: Long) {
+        claimVersions.accumulateAndGet(version, ::maxOf)
+    }
 
     /**
      * Replaces the payload and the schedule of an existing registration in one statement.
@@ -180,7 +221,7 @@ internal class DurableSchedulerAdapter(
         // The item was executed and removed between the read and the write: the replacement
         // creates a fresh registration, which is exactly what a replacement means here.
         val created = scheduleIfAbsent(payload, executionTime)
-        WriteResult.Written(created = created)
+        WriteResult.Written(created = created, changed = created)
     } catch (running: TaskInstanceCurrentlyExecutingException) {
         WriteResult.CurrentlyExecuting
     }
@@ -309,6 +350,10 @@ internal class DurableSchedulerAdapter(
     /** The rows of the scheduler table, read straight from the database. */
     fun rawRows(): List<DurableSchedulerRow> = store.schedulerRows()
 }
+
+/** db-scheduler 17.3.0 increments the row version when it claims an unpicked row. */
+internal val DurableSchedulerRow.claimVersion: Long
+    get() = if (picked) version else version + 1
 
 /**
  * The db-scheduler serializer of the durable payload.

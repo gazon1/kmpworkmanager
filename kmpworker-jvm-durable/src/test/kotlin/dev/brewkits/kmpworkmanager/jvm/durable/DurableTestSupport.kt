@@ -374,6 +374,9 @@ internal class MetadataWriteGate(
     @Volatile
     var failTheWrite: Boolean = false
 
+    /** Holds the caller only after the first metadata commit has succeeded. */
+    var holdAfterCommit: Boolean = false
+
     private val reached = CountDownLatch(1)
     private val release = CountDownLatch(1)
     private val blocked = AtomicInteger(0)
@@ -405,10 +408,7 @@ internal class MetadataWriteGate(
                         if (sql.contains(DurableSchema.META_TABLE) && sql.contains("insert into")) {
                             if (blocked.getAndIncrement() == 0) {
                                 holdsMetadata = true
-                                reached.countDown()
-                                // The write waits here: the row of the registration is visible
-                                // to the scheduler, the metadata is not written yet.
-                                release.await()
+                                if (!holdAfterCommit) waitForRelease()
                             }
                         }
                     }
@@ -416,11 +416,21 @@ internal class MetadataWriteGate(
                         if (holdsMetadata && failTheWrite) {
                             throw SQLException("injected failure at the commit of the metadata")
                         }
+                        if (holdsMetadata && holdAfterCommit) {
+                            val result = method.invoke(raw, *(args ?: emptyArray()))
+                            waitForRelease()
+                            return@newProxyInstance result
+                        }
                     }
                 }
             }
             method.invoke(raw, *(args ?: emptyArray()))
         } as Connection
+    }
+
+    private fun waitForRelease() {
+        reached.countDown()
+        release.await()
     }
 
     override fun getConnection(username: String?, password: String?): Connection = getConnection()
@@ -683,6 +693,46 @@ internal class SchedulerReadGate(
         /** The fragment of the statement that reads the rows of the scheduler table. */
         const val SCHEDULER_ROWS_READ: String =
             "task_name, task_instance, task_data, execution_time, picked, version"
+    }
+}
+
+/** Holds the first successful scheduler claim after its SQL update and before the callback. */
+internal class SchedulerClaimGate(private val delegate: DataSource) : DataSource by delegate {
+    private val picked = CountDownLatch(1)
+    private val released = CountDownLatch(1)
+    private val claims = AtomicInteger()
+
+    fun awaitClaim(): Boolean = picked.await(10, TimeUnit.SECONDS)
+
+    fun release() = released.countDown()
+
+    override fun getConnection(): Connection {
+        val connection = delegate.connection
+        return java.lang.reflect.Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java)
+        ) { _, method, args ->
+            val result = method.invoke(connection, *(args ?: emptyArray()))
+            val sql = args?.getOrNull(0) as? String
+            if (method.name == "prepareStatement" &&
+                sql?.contains("set picked = ?, picked_by = ?, last_heartbeat = ?, version = version + 1") == true
+            ) {
+                val statement = result as PreparedStatement
+                java.lang.reflect.Proxy.newProxyInstance(
+                    PreparedStatement::class.java.classLoader,
+                    arrayOf(PreparedStatement::class.java)
+                ) { _, operation, parameters ->
+                    val updated = operation.invoke(statement, *(parameters ?: emptyArray()))
+                    if (operation.name == "getUpdateCount" && updated == 1 && claims.getAndIncrement() == 0) {
+                        picked.countDown()
+                        released.await()
+                    }
+                    updated
+                }
+            } else {
+                result
+            }
+        } as Connection
     }
 }
 

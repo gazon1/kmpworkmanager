@@ -524,19 +524,32 @@ class DurableStore(
             statement.executeQuery().use { rs ->
                 val rows = mutableListOf<DurableSchedulerRow>()
                 while (rs.next()) {
-                    rows += DurableSchedulerRow(
-                        taskName = rs.getString("task_name"),
-                        taskInstance = rs.getString("task_instance"),
-                        taskData = rs.getBytes("task_data") ?: ByteArray(0),
-                        executionTimeMillis = rs.getTimestamp("execution_time")?.time ?: 0L,
-                        picked = rs.getBoolean("picked"),
-                        version = rs.getLong("version")
-                    )
+                    rows += readSchedulerRow(rs)
                 }
                 rows
             }
         }
     }
+
+    internal fun schedulerRow(workId: String): DurableSchedulerRow? = read { connection ->
+        connection.prepareStatement(
+            "select task_name, task_instance, task_data, execution_time, picked, version " +
+                "from ${schedulerTable} where task_name = ? and task_instance = ?"
+        ).use { statement ->
+            statement.setString(1, DurableSchedulerAdapter.WORK_TASK)
+            statement.setString(2, workId)
+            statement.executeQuery().use { rs -> if (rs.next()) readSchedulerRow(rs) else null }
+        }
+    }
+
+    private fun readSchedulerRow(rs: ResultSet): DurableSchedulerRow = DurableSchedulerRow(
+        taskName = rs.getString("task_name"),
+        taskInstance = rs.getString("task_instance"),
+        taskData = rs.getBytes("task_data") ?: ByteArray(0),
+        executionTimeMillis = rs.getTimestamp("execution_time")?.time ?: 0L,
+        picked = rs.getBoolean("picked"),
+        version = rs.getLong("version")
+    )
 
     /**
      * Writes the payload of a registration, but only if the row is still the one that was read.
@@ -658,7 +671,7 @@ class DurableStore(
      * registration - its heartbeat would fail, and its execution would be reported as dead
      * although the process is alive.
      */
-    internal fun deleteSchedulerRowIfNotPicked(workId: String, taskName: String = schedulerTable) {
+    internal fun deleteSchedulerRowIfNotPicked(workId: String, taskName: String = schedulerTable): Boolean =
         read { connection ->
             connection.prepareStatement(
                 "delete from ${taskName} where task_name = ? and task_instance = ? and picked = ?"
@@ -666,10 +679,9 @@ class DurableStore(
                 statement.setString(1, DurableSchedulerAdapter.WORK_TASK)
                 statement.setString(2, workId)
                 statement.setBoolean(3, false)
-                statement.executeUpdate()
+                statement.executeUpdate() == 1
             }
         }
-    }
 
     /** Removes the scheduler row of a work item. */
     fun deleteSchedulerRow(connection: Connection, workId: String, taskName: String = schedulerTable) {
