@@ -785,14 +785,10 @@ class DurableJvmBackend(
                     // so too.
                     settleCancellation(id)
 
-                DurableSchedulerAdapter.WriteResult.NotFound -> {
-                    // Nothing is registered: the cancellation is acknowledged, because the caller
-                    // asked for a state that already holds. The metadata may still claim that
-                    // the work item is queued - the process may have died between the removal
-                    // of the row and the write of the terminal state - and that claim is
-                    // settled here.
+                DurableSchedulerAdapter.WriteResult.NotFound ->
+                    // The metadata may still claim that the work item is queued if an earlier
+                    // cancellation stopped between the two writes.
                     settleAbsentRegistration(id)
-                }
 
                 DurableSchedulerAdapter.WriteResult.CurrentlyExecuting -> BackendResult.Rejected(
                     RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
@@ -873,38 +869,14 @@ class DurableJvmBackend(
     /**
      * Settles the state of a work item that is not registered any more.
      *
-     * A metadata that claims that the work item is queued, without a registration of it: the
-     * process died between the removal of the row of the scheduler and the write of the
-     * terminal state. The work item will not run, so it may not look queued - the state is
-     * written again. The write of the state may fail as well, and then the failure is reported
-     * to the caller: the state of the database is not the state it asked for.
+     * The work item may still look queued if a previous cancellation removed its scheduler row
+     * before committing the terminal state. The caller receives any metadata read failure
+     * through [cancel].
      */
     private fun settleAbsentRegistration(id: String): BackendResult<Unit> {
-        val meta = runCatching { store.metaOf(id) }.getOrNull()
-            ?: return BackendResult.Success(Unit)
+        val meta = store.metaOf(id) ?: return BackendResult.Success(Unit)
         if (meta.state != DurableWorkState.ENQUEUED) return BackendResult.Success(Unit)
-        return try {
-            writeCancelledState(id)
-            BackendResult.Success(Unit)
-        } catch (cancelled: CancellationException) {
-            logUnsettledState(id, cancelled)
-            throw cancelled
-        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
-            logUnsettledState(id, cause)
-            // The work item does not look queued any more - and the caller learns that the
-            // state of the database is not the state it asked for.
-            BackendResult.Failure(cause)
-        }
-    }
-
-    /** Reports that the state of a work item that is not registered could not be settled. */
-    private fun logUnsettledState(id: String, cause: Throwable) {
-        log(
-            Logger.Level.WARN,
-            "The work item '$id' is not registered any more, and its state could not be " +
-                "settled: ${cause.message}",
-            cause
-        )
+        return settleCancellation(id)
     }
 
     /** Writes the cancelled state of a work item. */

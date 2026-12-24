@@ -149,7 +149,7 @@ internal class FailingDataSource(
                 when (method.name) {
                     "createStatement", "prepareStatement" -> {
                         val index = counter.getAndIncrement()
-                        if (index >= failAfter && shouldFail(method.name)) {
+                        if (index >= failAfter && shouldFail(method.name, args)) {
                             throw SQLException("injected failure at statement ${index}")
                         }
                     }
@@ -165,10 +165,12 @@ internal class FailingDataSource(
         } as Connection
     }
 
-    private fun shouldFail(statement: String): Boolean = when (failOn) {
+    private fun shouldFail(statement: String, args: Array<out Any?>?): Boolean = when (failOn) {
         "statement" -> true
         "prepare" -> statement == "prepareStatement"
         "create" -> statement == "createStatement"
+        "meta-read" -> statement == "prepareStatement" &&
+            args?.getOrNull(0) == "select * from ${DurableSchema.META_TABLE} where work_id = ?"
         else -> false
     }
 

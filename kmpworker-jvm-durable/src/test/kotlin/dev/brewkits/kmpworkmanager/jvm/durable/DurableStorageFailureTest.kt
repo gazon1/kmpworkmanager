@@ -1333,6 +1333,59 @@ class DurableStorageFailureTest {
     // tests below inject the failure of the second write - and the failure of the bulk
     // operations, which have to report what really happened.
 
+    @Test
+    fun `cancelling a work item with no scheduler row or metadata succeeds`() {
+        val backend = backendWithStateGate()
+        backend.start(RecordingHost())
+
+        assertIs<BackendResult.Success<Unit>>(backend.cancel("missing"))
+        assertNull(store.metaOf("missing"))
+    }
+
+    @Test
+    fun `a metadata read failure with no scheduler row fails the cancellation`() = runBlocking {
+        val host = RecordingHost()
+        val backend = backend()
+        failing.enabled = false
+        backend.start(host)
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+        store.deleteSchedulerRowImmediately("work-1")
+        assertNull(rowOf("work-1"))
+        assertEquals(DurableWorkState.ENQUEUED, store.metaOf("work-1")?.state)
+
+        failing.failOn = "meta-read"
+        failing.enabled = true
+
+        val result = backend.cancel("work-1")
+
+        val failure = assertIs<BackendResult.Failure>(result)
+        assertIs<SQLException>(failure.cause)
+
+        failing.enabled = false
+        assertIs<BackendResult.Success<Unit>>(backend.cancel("work-1"))
+        assertEquals(DurableWorkState.CANCELLED, store.metaOf("work-1")?.state)
+        assertNull(rowOf("work-1"))
+        assertEquals(0, host.countOf("work-1"))
+    }
+
+    @Test
+    fun `a metadata write failure with no scheduler row fails the cancellation`() = runBlocking {
+        val backend = backendWithStateGate()
+        backend.start(RecordingHost())
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+        store.deleteSchedulerRowImmediately("work-1")
+        stateGate.enabled = true
+        stateGate.workId = "work-1"
+        stateGate.failure = MetadataStateGate.Failure.STATEMENT
+
+        val result = backend.cancel("work-1")
+
+        val failure = assertIs<BackendResult.Failure>(result)
+        assertIs<SQLException>(failure.cause)
+        assertNull(rowOf("work-1"))
+        assertEquals(DurableWorkState.CANCELLED, store.metaOf("work-1")?.state)
+    }
+
     /**
      * A failure of the state write after the removal of the row is a failure of the operation.
      *
