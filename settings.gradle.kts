@@ -50,6 +50,7 @@ include(":kmpworker")
 include(":kmpworker-http")
 include(":kmpworker-annotations")
 include(":kmpworker-ksp")
+include(":kmpworker-testing-android")
 include(":kmpworker-testing")
 include(":composeApp")
 

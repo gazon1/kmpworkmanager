@@ -311,14 +311,13 @@ class UnsupportedSemanticsTest {
         // Backend behaviour claims: they describe what the backend guarantees, not a request
         // field the runtime can gate. IMMEDIATE_EXECUTION in particular is not a gate: a plain
         // one-time task without a delay is not an "immediate execution" request.
+        // CALENDAR_RECURRENCE is not a gate either: recurrence is scheduled through its own
+        // request type, so it is never part of the fields of a BackendTaskRequest.
         val behaviourOnly = setOf(
             BackendCapability.PERSISTENT_SCHEDULE,
             BackendCapability.PROCESS_DEATH_RECOVERY,
             BackendCapability.BOOT_RECOVERY,
             BackendCapability.IMMEDIATE_EXECUTION,
-            // The wall-clock recurrence is requested through a backend-specific request
-            // (BackendRecurrenceRequest), not through a field of the shared request, so the
-            // shared validation cannot gate it either.
             BackendCapability.CALENDAR_RECURRENCE
         )
 

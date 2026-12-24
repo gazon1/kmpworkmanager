@@ -146,6 +146,7 @@ val expectedMavenArtifacts = listOf(
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-testing-jvm",
+    "kmpworkmanager-testing",
 )
 
 // Inspect both Maven coordinates because the root multiplatform publication
@@ -835,6 +836,7 @@ val verifyMavenStaging by tasks.registering {
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
 
     outputs.upToDateWhen { false }
 
@@ -880,6 +882,7 @@ tasks.register<Zip>("generateFullMavenZip") {
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(verifyMavenStaging)
     
     // Checksums are handled by each module or a global step

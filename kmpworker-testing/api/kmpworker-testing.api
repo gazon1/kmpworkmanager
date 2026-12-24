@@ -1,0 +1,248 @@
+public abstract class dev/brewkits/kmpworkmanager/testing/conformance/BackendConformanceTest {
+	public static final field CONFORMANCE_CLASS_RULE Lorg/junit/rules/TestRule;
+	public static final field Companion Ldev/brewkits/kmpworkmanager/testing/conformance/BackendConformanceTest$Companion;
+	public fun <init> ()V
+	public final fun a callback that arrives after the close is answered instead of crashing ()V
+	public final fun a chain runs its steps in order ()V
+	public final fun a content uri task is accepted ()V
+	public final fun a deadline that already passed is rejected ()V
+	public final fun a failed start releases the backend ()V
+	public final fun a failing worker is reported as a failure ()V
+	public final fun a one time task runs its worker ()V
+	public final fun a periodic task is accepted ()V
+	public final fun a periodic task with a flex window is accepted ()V
+	public final fun a task that asks for immediate execution runs ()V
+	public final fun a task that is cancelled before it runs never runs ()V
+	public final fun a task that is cancelled while it runs stops the worker ()V
+	public final fun a task that requires a low battery is accepted ()V
+	public final fun a task that requires a network is accepted ()V
+	public final fun a task that requires an unmetered network is accepted ()V
+	public final fun a task that requires charging is accepted ()V
+	public final fun a task that requires device idle is accepted ()V
+	public final fun a task that requires low storage is accepted ()V
+	public final fun a task that runs while the device is idle is accepted ()V
+	public final fun a task with tags is accepted ()V
+	public final fun a windowed task is accepted ()V
+	public final fun a worker is closed after it ran and reports its progress ()V
+	public final fun a worker that asks for a retry is not reported as a terminal failure ()V
+	public final fun an exact time task is accepted ()V
+	public final fun an operation that races the close does not fail with an unexpected error ()V
+	public final fun an operation the backend does not implement reports Unsupported ()V
+	public final fun closing the runtime closes the backend once and stops the operations ()V
+	protected abstract fun createBackend (Lkotlinx/coroutines/CoroutineScope;)Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;
+	public final fun every task can be cancelled at once ()V
+	protected fun options ()Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceOptions;
+	public static final fun printReport ()V
+	public final fun the backend starts and describes itself ()V
+	public final fun the capability declaration does not change during the life of a runtime ()V
+	public final fun the execution history records the work that ran ()V
+	public final fun the pending progress of a chain can be flushed ()V
+	public final fun the runtime does not cancel the scope of the caller ()V
+	public final fun the same task id can be enqueued again ()V
+	public final fun the state of a task can be observed ()V
+	public final fun the tasks of a backend can be queried ()V
+	public final fun the tasks of a tag can be cancelled ()V
+	public final fun the tasks of a worker key can be cancelled ()V
+	public final fun two runtimes do not see the work of each other ()V
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/BackendConformanceTest$Companion {
+	public final fun printReport ()V
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceBackendFactory {
+	public abstract fun createBackend (Lkotlinx/coroutines/CoroutineScope;)Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceCatalog {
+	public static final field GROUP_CAPABILITY_DECLARATION Ljava/lang/String;
+	public static final field GROUP_CLOSE Ljava/lang/String;
+	public static final field GROUP_CLOSE_RACE Ljava/lang/String;
+	public static final field GROUP_DUPLICATE_ENQUEUE Ljava/lang/String;
+	public static final field GROUP_LATE_CALLBACKS Ljava/lang/String;
+	public static final field GROUP_RUNTIME_ISOLATION Ljava/lang/String;
+	public static final field GROUP_SCOPE_OWNERSHIP Ljava/lang/String;
+	public static final field GROUP_STARTUP Ljava/lang/String;
+	public static final field GROUP_STARTUP_FAILURE Ljava/lang/String;
+	public static final field GROUP_UNSUPPORTED_OPERATION Ljava/lang/String;
+	public static final field GROUP_WORKER_FAILURE Ljava/lang/String;
+	public static final field GROUP_WORKER_PROGRESS Ljava/lang/String;
+	public static final field GROUP_WORKER_RETRY Ljava/lang/String;
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCatalog;
+	public final fun getAll ()Ljava/util/List;
+	public final fun groupIdOf (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;)Ljava/lang/String;
+	public final fun groupOf (Ldev/brewkits/kmpworkmanager/backend/BackendCapability;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroup;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage : java/lang/Enum {
+	public static final field COVERED Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+	public static final field DEFERRED Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+	public static final field TOLERANT Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroup {
+	public fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public final fun component3 ()Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroup;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroup;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/backend/BackendCapability;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroup;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCapability ()Ldev/brewkits/kmpworkmanager/backend/BackendCapability;
+	public final fun getCoverage ()Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceCoverage;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getNote ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroupResult {
+	public fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroupResult;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroupResult;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceGroupResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getGroup ()Ljava/lang/String;
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getStatus ()Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceOptions {
+	public fun <init> ()V
+	public fun <init> (Ljava/util/Set;ZJ)V
+	public synthetic fun <init> (Ljava/util/Set;ZJILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getExpectedCapabilities ()Ljava/util/Set;
+	public final fun getFutureDelayMs ()J
+	public final fun getRequireCooperativeCancellation ()Z
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceProbe {
+	public fun <init> ()V
+	public final fun awaitCancelled (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun awaitStarted (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun cancelCount (Ljava/lang/String;)I
+	public final fun closeCount (Ljava/lang/String;)I
+	public final fun finishCount (Ljava/lang/String;)I
+	public final fun onCancelled (Ljava/lang/String;)Z
+	public final fun onClosed (Ljava/lang/String;)V
+	public final fun onFinished (Ljava/lang/String;)V
+	public final fun onStarted (Ljava/lang/String;)Z
+	public final fun startCount (Ljava/lang/String;)I
+	public final fun startedOrder ()Ljava/util/List;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceReport {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Set;Ljava/util/List;)V
+	public final fun getBackendId ()Ljava/lang/String;
+	public final fun getBackendName ()Ljava/lang/String;
+	public final fun getDeclaredCapabilities ()Ljava/util/Set;
+	public final fun getFailed ()Ljava/util/List;
+	public final fun getImplementationVersion ()Ljava/lang/String;
+	public final fun getNotCovered ()Ljava/util/List;
+	public final fun getPassed ()Ljava/util/List;
+	public final fun getResults ()Ljava/util/List;
+	public final fun getSkipped ()Ljava/util/List;
+	public final fun render ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceState {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceState$Companion;
+	public final fun getBackendId ()Ljava/lang/String;
+	public final fun getBackendName ()Ljava/lang/String;
+	public final fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public final fun getClassName ()Ljava/lang/String;
+	public final fun getImplementationVersion ()Ljava/lang/String;
+	public final fun getOptions ()Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceOptions;
+	public final fun getResults ()Ljava/util/Map;
+	public final fun printAndVerify ()V
+	public final fun setBackendId (Ljava/lang/String;)V
+	public final fun setBackendName (Ljava/lang/String;)V
+	public final fun setCapabilities (Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;)V
+	public final fun setImplementationVersion (Ljava/lang/String;)V
+	public final fun setOptions (Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceOptions;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceState$Companion {
+	public final fun all ()Ljava/util/List;
+	public final fun forget (Ljava/lang/String;)V
+	public final fun of (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceState;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus : java/lang/Enum {
+	public static final field FAILED Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public static final field NOT_COVERED Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public static final field PASSED Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public static final field SKIPPED Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceStatus;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceWorkerFactory : dev/brewkits/kmpworkmanager/background/domain/WorkerFactory {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceProbe;)V
+	public fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/ConformanceWorkers {
+	public static final field BLOCKING Ljava/lang/String;
+	public static final field CHAIN_FIRST Ljava/lang/String;
+	public static final field CHAIN_SECOND Ljava/lang/String;
+	public static final field FAILURE Ljava/lang/String;
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/testing/conformance/ConformanceWorkers;
+	public static final field PROGRESS Ljava/lang/String;
+	public static final field RETRY Ljava/lang/String;
+	public static final field SUCCESS Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/FailingStartBackend : dev/brewkits/kmpworkmanager/backend/PlatformBackend {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;)V
+	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByWorkerKey (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueue (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun flushPendingProgress ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public final fun getCloseCount ()I
+	public fun getDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/conformance/RecordingBackend : dev/brewkits/kmpworkmanager/backend/PlatformBackend {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;)V
+	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByWorkerKey (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueue (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun flushPendingProgress ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public final fun getCloseCount ()I
+	public fun getDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun getExecutionHost ()Ldev/brewkits/kmpworkmanager/backend/BackendExecutionHost;
+	public final fun getStartCount ()I
+	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
+}
+
