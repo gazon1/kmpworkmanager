@@ -2,9 +2,12 @@ package dev.brewkits.kmpworkmanager.background.data
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.NetworkType
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.testing.WorkManagerTestInitHelper
+import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
@@ -21,6 +24,7 @@ import kotlinx.coroutines.yield
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 import java.util.concurrent.Executors
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -816,6 +820,239 @@ class AndroidFollowUpPolicyTest {
         assertTrue(
             works.none { it.state == WorkInfo.State.SUCCEEDED },
             "the work of the replaced generation ran: $works"
+        )
+    }
+
+    // -- A follow-up of a run-now execution --------------------------------------
+
+    @Test
+    fun `a request during a run-now execution is retained as the follow-up of that execution`() = runTest {
+        val id = "follow-up-android-immediate"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "first"
+        )
+
+        // A run-now request starts an immediate execution of the task.
+        val started = assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+        val executionId = requireNotNull(started.executionId).value
+
+        // A request that arrives while that execution runs is retained as its follow-up.
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "second",
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+        val reserved = assertNotNull(
+            coordinator().store.followUp(id),
+            "the request during the run-now execution was not retained as a follow-up"
+        )
+        assertEquals(
+            executionId,
+            reserved.waitsFor,
+            "the follow-up does not wait for the execution it follows"
+        )
+
+        // A second request is coalesced into it: the payload of the first one wins.
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "third",
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+        val coalesced = assertNotNull(coordinator().store.followUp(id))
+        assertEquals(reserved.executionId, coalesced.executionId, "the request produced a second follow-up")
+        assertEquals("second", coalesced.task.inputJson, "the coalesced request merged its payload in")
+
+        // The follow-up does not run next to the execution it waits for.
+        assertTrue(
+            executionWorks(id).none { it.id.toString() == reserved.executionId },
+            "the follow-up started before the execution it waits for was over"
+        )
+
+        // The execution is over: the follow-up starts now, under its own identity.
+        coordinator().onExecutionFinished(id, executionId, ExecutionOutcome.Succeeded("done"))
+        val works = executionWorks(id)
+        assertTrue(
+            works.any { it.id.toString() == reserved.executionId },
+            "the follow-up did not start under the identity it handed out: $works"
+        )
+    }
+
+    @Test
+    fun `a cancel drops the follow-up of a run-now execution`() = runTest {
+        val id = "follow-up-android-immediate-cancel"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "first"
+        )
+        // A run-now request starts an immediate execution of the task.
+        assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "second",
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+        val reserved = assertNotNull(coordinator().store.followUp(id))
+
+        // A caller waits for the outcome of the execution the follow-up handed out.
+        val waiter = async { scheduler.awaitExecution(ExecutionId(reserved.executionId)) }
+        yield()
+
+        scheduler.cancel(id)
+
+        assertEquals(
+            ExecutionOutcome.Cancelled,
+            withTimeout(AWAIT_TIMEOUT_MS) { waiter.await() },
+            "the cancelled reservation left its waiter without an outcome"
+        )
+        assertNull(coordinator().store.followUp(id), "the cancelled reservation was kept")
+    }
+
+    // -- The parameters of an execution -----------------------------------------
+
+    @Test
+    fun `a run-now execution runs under the constraints of its task`() = runTest {
+        val id = "follow-up-android-constraints"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            constraints = Constraints(
+                requiresNetwork = true,
+                requiresUnmeteredNetwork = true,
+                requiresCharging = true
+            )
+        )
+
+        assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+
+        val work = executionWorks(id).single()
+        assertEquals(
+            NetworkType.UNMETERED,
+            work.constraints.requiredNetworkType,
+            "the execution ran without the network constraint of its task"
+        )
+        assertTrue(work.constraints.requiresCharging(), "the execution ran without the charging constraint")
+    }
+
+    @Test
+    fun `a follow-up execution runs under the constraints of the accepted request`() = runTest {
+        val id = "follow-up-android-follow-up-constraints"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            constraints = Constraints(requiresNetwork = true)
+        )
+        val started = assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+        val executionId = requireNotNull(started.executionId).value
+
+        // The request that is accepted as the follow-up carries its own constraints.
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            constraints = Constraints(requiresCharging = true),
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+        val reserved = assertNotNull(coordinator().store.followUp(id))
+
+        coordinator().onExecutionFinished(id, executionId, ExecutionOutcome.Succeeded("done"))
+
+        val followUp = executionWorks(id).first { it.id.toString() == reserved.executionId }
+        assertTrue(
+            followUp.constraints.requiresCharging(),
+            "the follow-up ran without the constraints of the request it carries"
+        )
+        assertEquals(
+            NetworkType.NOT_REQUIRED,
+            followUp.constraints.requiredNetworkType,
+            "the follow-up ran under the constraints of the registration it belongs to"
+        )
+    }
+
+    @Test
+    fun `a run-now request with a payload that does not fit into WorkManager starts an execution`() = runTest {
+        val id = "follow-up-android-big-payload"
+        val payload = "x".repeat(20_000)
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = payload
+        )
+
+        // The payload does not fit into the data of a WorkManager request: it has to be
+        // spilled to a file, exactly as it is for a scheduled task.
+        assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+        assertEquals(1, executionWorks(id).size, "the run-now request did not start exactly one execution")
+    }
+
+    @Test
+    fun `the payload of an execution is spilled to a file`() = runTest {
+        val id = "follow-up-android-spill"
+        val payload = "x".repeat(20_000)
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = payload
+        )
+        val registration = requireNotNull(coordinator().store.registration(id))
+
+        val request = coordinator().work.buildRequest(
+            id,
+            registration,
+            "19191919-1919-1919-1919-191919191919",
+            FollowUpOrigin.RUN_NOW
+        )
+
+        val path = request.workSpec.input.getString(NativeTaskScheduler.KEY_INPUT_JSON_FILE)
+        assertNotNull(path, "the payload of the execution was not spilled to a file")
+        assertEquals(payload, File(path).readText(), "the spilled file does not hold the payload")
+        assertNull(
+            request.workSpec.input.getString("inputJson"),
+            "the payload was put into the data of the request as well"
+        )
+    }
+
+    @Test
+    fun `an execution keeps the backoff of its task`() = runTest {
+        val id = "follow-up-android-backoff"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            constraints = Constraints(backoffPolicy = BackoffPolicy.LINEAR, backoffDelayMs = 60_000)
+        )
+        val registration = requireNotNull(coordinator().store.registration(id))
+
+        val request = coordinator().work.buildRequest(
+            id,
+            registration,
+            "20202020-2020-2020-2020-202020202020",
+            FollowUpOrigin.RUN_NOW
+        )
+
+        assertEquals(
+            androidx.work.BackoffPolicy.LINEAR,
+            request.workSpec.backoffPolicy,
+            "the execution lost the backoff policy of its task"
+        )
+        val delay = request.workSpec.backoffDelayDuration
+        assertTrue(
+            delay in 30_000L..60_000L,
+            "the execution lost the backoff delay of its task: $delay"
         )
     }
 }

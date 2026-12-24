@@ -37,7 +37,9 @@ internal class NativeWorkDataBuilder(private val context: Context) {
         totalSteps: Int? = null,
         deadlineMs: Long? = null,
         mergeOutputFromPreviousStep: Boolean = false,
-        executionId: String? = null
+        executionId: String? = null,
+        runNow: Boolean = false,
+        overflowKey: String = taskId
     ): Data {
         val builder = Data.Builder().putString("workerClassName", workerClassName)
         builder.putString(NativeTaskScheduler.KEY_TASK_ID, taskId)
@@ -51,6 +53,9 @@ internal class NativeWorkDataBuilder(private val context: Context) {
         if (deadlineMs != null) builder.putLong(NativeTaskScheduler.KEY_DEADLINE_MS, deadlineMs)
         // Stamp InputMerger flag so BaseKmpWorker merges the previous step's output.
         if (mergeOutputFromPreviousStep) builder.putBoolean(NativeTaskScheduler.KEY_MERGE_PREVIOUS_OUTPUT, true)
+        // Stamp the run-now flag: the worker of an execution that a caller waits for reports
+        // its outcome under the id of the execution.
+        if (runNow) builder.putBoolean(NativeTaskScheduler.KEY_RUN_NOW, true)
         if (inputJson == null) return builder.build()
 
         val bytes = inputJson.encodeToByteArray()
@@ -66,7 +71,7 @@ internal class NativeWorkDataBuilder(private val context: Context) {
         return if (bytes.size <= spillThreshold) {
             builder.putString("inputJson", inputJson).build()
         } else {
-            spillToDisk(taskId, inputJson, builder)
+            spillToDisk(overflowKey, inputJson, builder)
         }
     }
 
@@ -203,13 +208,22 @@ internal class NativeWorkDataBuilder(private val context: Context) {
             BackoffPolicy.EXPONENTIAL -> androidx.work.BackoffPolicy.EXPONENTIAL
         }
 
-    private fun spillToDisk(taskId: String, inputJson: String, builder: Data.Builder): Data {
+    /**
+     * Writes the payload to a file in the cache directory and points the data at it.
+     *
+     * [overflowKey] is the registry key the file is filed under: the owner of the file has
+     * to be able to find it again. A scheduled task is filed under its own id, an execution
+     * under the key of its task and its execution - see [OverflowFileRegistry.executionKey] -
+     * so that the payload of an execution does not replace the payload of the scheduled work
+     * of the same task.
+     */
+    private fun spillToDisk(overflowKey: String, inputJson: String, builder: Data.Builder): Data {
         val tempFile = java.io.File(context.cacheDir, "kmp_input_" + UUID.randomUUID() + ".json")
         try {
             tempFile.bufferedWriter().use { it.write(inputJson) }
             // Register so cancel(taskId) can find and delete this file. v2.5 QA fix -
             // previously the file leaked until the 24 h sweep ran.
-            OverflowFileRegistry.register(context, taskId, tempFile.absolutePath)
+            OverflowFileRegistry.register(context, overflowKey, tempFile.absolutePath)
             return builder.putString(NativeTaskScheduler.KEY_INPUT_JSON_FILE, tempFile.absolutePath).build()
         } catch (e: IOException) {
             Logger.e(LogTags.SCHEDULER, "Failed to spill overflow JSON to cacheDir", e)

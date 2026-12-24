@@ -1,7 +1,7 @@
 package dev.brewkits.kmpworkmanager.background.data
 
-import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -11,6 +11,7 @@ import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 /**
  * The WorkManager side of the executions: the work that runs them, the watcher that follows
@@ -20,7 +21,8 @@ internal class NativeExecutionWork(
     private val workManager: WorkManager,
     private val outcomes: NativeOutcomeRegistry,
     private val slots: NativeExecutionSlots,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val workData: NativeWorkDataBuilder
 ) {
     /**
      * Enqueues the one-time work that runs an execution.
@@ -29,6 +31,28 @@ internal class NativeExecutionWork(
      * report the outcome under it and release the slot it occupies.
      */
     fun enqueue(taskId: String, task: RegisteredTask, executionId: String, origin: FollowUpOrigin) {
+        workManager.enqueueUniqueWork(
+            executionWorkName(taskId),
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            buildRequest(taskId, task, executionId, origin)
+        )
+    }
+
+    /**
+     * The work request of an execution.
+     *
+     * An execution is a work of the same kind as a scheduled task, and it is built the same
+     * way: the payload of the task, its constraints and its backoff are the ones the task
+     * was registered with. A run-now request and the follow-up of a task therefore run under
+     * the same conditions as the task itself - and a payload that does not fit into the
+     * WorkManager budget is spilled to a file, exactly as it is for a scheduled task.
+     */
+    internal fun buildRequest(
+        taskId: String,
+        task: RegisteredTask,
+        executionId: String,
+        origin: FollowUpOrigin
+    ): OneTimeWorkRequest {
         val workId = UUID.fromString(executionId)
         val builder = if (task.constraints.isHeavyTask) {
             OneTimeWorkRequestBuilder<KmpHeavyWorker>()
@@ -37,30 +61,32 @@ internal class NativeExecutionWork(
         }
         builder.setId(workId)
             .setInputData(
-                Data.Builder()
-                    .putString("workerClassName", task.workerClassName)
-                    .putString(NativeTaskScheduler.KEY_TASK_ID, taskId)
-                    .putString(NativeTaskScheduler.KEY_EXECUTION_ID, executionId)
-                    .putBoolean(NativeTaskScheduler.KEY_RUN_NOW, origin == FollowUpOrigin.RUN_NOW)
-                    .apply {
-                        task.inputJson?.let { putString("inputJson", it) }
-                        task.deadlineMs?.let { putLong(NativeTaskScheduler.KEY_DEADLINE_MS, it) }
-                        if (task.constraints.maxRetries >= 0) {
-                            putInt(NativeTaskScheduler.KEY_MAX_RETRIES, task.constraints.maxRetries)
-                        }
-                    }
-                    .build()
+                workData.build(
+                    taskId = taskId,
+                    workerClassName = task.workerClassName,
+                    inputJson = task.inputJson,
+                    maxRetries = task.constraints.maxRetries,
+                    deadlineMs = task.deadlineMs,
+                    executionId = executionId,
+                    runNow = origin == FollowUpOrigin.RUN_NOW,
+                    // The overflow file of an execution is filed under its own key: it must
+                    // not replace the overflow file of the scheduled work of the same task.
+                    // The key starts with the id of the task, so that a cancel of the task
+                    // deletes it together with the other overflow files of that task.
+                    overflowKey = taskId + OverflowFileRegistry.KEY_SEPARATOR + executionId
+                )
             )
-            .setConstraints(androidx.work.Constraints.Builder().build())
+            .setConstraints(workData.buildConstraints(task.constraints))
+            .setBackoffCriteria(
+                workData.backoffPolicy(task.constraints),
+                workData.backoffDelayMs(task.constraints),
+                TimeUnit.MILLISECONDS
+            )
             .addTag(NativeTaskScheduler.TAG_KMP_TASK)
             .addTag("id-" + taskId)
             .addTag("worker-" + task.workerClassName)
         task.tags.forEach { builder.addTag("user-" + it) }
-        workManager.enqueueUniqueWork(
-            executionWorkName(taskId),
-            ExistingWorkPolicy.APPEND_OR_REPLACE,
-            builder.build()
-        )
+        return builder.build()
     }
 
     /** Follows the WorkManager work of an execution and publishes its outcome. */

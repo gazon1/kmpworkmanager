@@ -57,7 +57,7 @@ internal class NativeExecutionCoordinator(
     internal val store = NativeExecutionStore(context, lock)
     private val outcomes = NativeOutcomeRegistry(lock)
     private val slots = NativeExecutionSlots(lock)
-    private val work = NativeExecutionWork(workManager, outcomes, slots, scope)
+    internal val work = NativeExecutionWork(workManager, outcomes, slots, scope, NativeWorkDataBuilder(context))
 
     /**
      * The follow-ups that were started and are running or waiting for WorkManager.
@@ -299,9 +299,9 @@ internal class NativeExecutionCoordinator(
      * [dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy.QUEUE_ONE_FOLLOW_UP]
      * has to do with the work that already exists, and applies it.
      *
-     * - a running execution of the task: exactly one follow-up is retained, and the request
-     *   that created it defines its payload - a request that arrives while that follow-up
-     *   is pending is coalesced into it;
+     * - a running execution of the task - a scheduled one or an immediate one: exactly one
+     *   follow-up is retained, and the request that created it defines its payload - a
+     *   request that arrives while that follow-up is pending is coalesced into it;
      * - a pending execution that has not started: the request is coalesced into it, and the
      *   payload of the first registration wins;
      * - nothing of that identity is active: the request is enqueued normally.
@@ -334,7 +334,12 @@ internal class NativeExecutionCoordinator(
                 return FollowUpDecision.Stale
             }
             val slot = slots.current(taskId)
-            if (runningInfo != null || (slot != null && !slot.immediate)) {
+            // Any occupied slot is an active execution of the task - a scheduled one and an
+            // immediate one alike. A request that collides with it is retained as the one
+            // pending follow-up of the task; the immediate execution is not an exception,
+            // or a request that arrives during a run-now would escape the follow-up
+            // mechanism of the backend and become an ordinary work of WorkManager.
+            if (runningInfo != null || slot != null) {
                 if (store.followUp(taskId) == null) {
                     // The follow-up belongs to the generation that is registered now: a
                     // registration that replaces this one drops it again.
