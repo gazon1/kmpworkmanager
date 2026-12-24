@@ -55,6 +55,18 @@ class DurableBackendTest {
         }
     }
 
+    /** Removes the scheduler row of a work item - the way an executed work item disappears. */
+    private fun deleteSchedulerRow(workId: String) {
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "delete from scheduled_tasks where task_instance = ?"
+            ).use { statement ->
+                statement.setString(1, workId)
+                statement.executeUpdate()
+            }
+        }
+    }
+
     /** The payload of a registration, read straight from the database. */
     private fun payloadOf(workId: String): DurableWorkPayload? = schedulerRows()
         .firstOrNull { it.taskInstance == workId }
@@ -364,6 +376,39 @@ class DurableBackendTest {
         } finally {
             custom.close()
         }
+    }
+
+    @Test
+    fun `a replacement of a registration that disappeared creates a new one`() = runBlocking {
+        backend.start(host)
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+        // The registration disappeared between the lookup and the operation: the work item was
+        // executed and its row was removed.
+        deleteSchedulerRow("work-1")
+
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+
+        assertEquals(
+            1,
+            schedulerRows().size,
+            "the replacement did not create a fresh registration"
+        )
+        assertEquals("work-1", schedulerRows().single().taskInstance)
+    }
+
+    @Test
+    fun `an update of a registration that disappeared creates nothing`() = runBlocking {
+        backend.start(host)
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+        deleteSchedulerRow("work-1")
+
+        val result = backend.enqueue(
+            oneTime("work-1", delayMillis = 60_000, policy = ExistingPolicy.UPDATE)
+        )
+
+        assertIs<BackendResult.Rejected>(result)
+        assertEquals(RejectionReason.INVALID_REQUEST, result.reason)
+        assertTrue(schedulerRows().isEmpty(), "the update created a registration")
     }
 
     @Test
