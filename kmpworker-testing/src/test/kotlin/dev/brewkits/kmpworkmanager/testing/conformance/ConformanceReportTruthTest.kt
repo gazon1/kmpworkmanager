@@ -7,6 +7,9 @@ import dev.brewkits.kmpworkmanager.backend.Guarantee
 import dev.brewkits.kmpworkmanager.backend.PlatformBackend
 import dev.brewkits.kmpworkmanager.jvm.JvmBackend
 import kotlinx.coroutines.CoroutineScope
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -185,11 +188,117 @@ class ConformanceReportTruthTest {
         }
     }
 
+    @Test
+    fun `concurrent scenarios of one group never lose the failure`() {
+        // The scenarios of a group are recorded from the test threads of a suite. A group that
+        // is recorded concurrently must end up with the outcome of its worst scenario: the
+        // aggregate of a group is written from the scenarios that are known at that moment, so
+        // a thread that aggregated a stale snapshot must not be able to write it over the
+        // failure another thread recorded in the meantime.
+        val threads = THREADS
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            repeat(ROUNDS) { round ->
+                val state = state("truth.Concurrent.$round")
+                try {
+                    val barrier = CyclicBarrier(threads)
+                    val recordings = (0 until threads).map { index ->
+                        pool.submit {
+                            // Every thread starts at the same moment, so the recordings of the
+                            // group really overlap.
+                            barrier.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                            state.record(
+                                "group",
+                                "scenario-$index",
+                                if (index == 0) ConformanceStatus.FAILED else ConformanceStatus.PASSED,
+                                if (index == 0) "the worker kept running" else null
+                            )
+                        }
+                    }
+                    recordings.forEach { it.get(TIMEOUT_SECONDS * 2, TimeUnit.SECONDS) }
+
+                    val scenarios = state.scenariosOf("group")
+                    assertEquals(
+                        threads,
+                        scenarios.size,
+                        "every recorded scenario of the group must be kept"
+                    )
+                    assertEquals(
+                        ConformanceStatus.FAILED,
+                        state.results["group"]?.status,
+                        "the failure of the group must not be overwritten by an older aggregate"
+                    )
+                    assertEquals(
+                        ConformanceGroups.aggregate("group", scenarios),
+                        state.results["group"],
+                        "the result of the group must be the aggregate of all of its scenarios"
+                    )
+                } finally {
+                    ConformanceState.forget("truth.Concurrent.$round")
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `concurrent scenarios of different groups keep every result`() {
+        // The groups of a run are recorded independently of each other, so a recording of one
+        // group must not swallow the result of another one.
+        val threads = THREADS
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            repeat(ROUNDS) { round ->
+                val state = state("truth.ConcurrentGroups.$round")
+                try {
+                    val barrier = CyclicBarrier(threads)
+                    val recordings = (0 until threads).map { index ->
+                        pool.submit {
+                            barrier.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                            state.record(
+                                "group-$index",
+                                "scenario-$index",
+                                if (index % 2 == 0) ConformanceStatus.PASSED else ConformanceStatus.FAILED,
+                                null
+                            )
+                        }
+                    }
+                    recordings.forEach { it.get(TIMEOUT_SECONDS * 2, TimeUnit.SECONDS) }
+
+                    assertEquals(threads, state.results.size, "the result of every group must be kept")
+                    (0 until threads).forEach { index ->
+                        val group = "group-$index"
+                        assertEquals(1, state.scenariosOf(group).size, "the scenario of $group must be kept")
+                        assertEquals(
+                            if (index % 2 == 0) ConformanceStatus.PASSED else ConformanceStatus.FAILED,
+                            state.results[group]?.status,
+                            "the result of $group must be the outcome of its own scenario"
+                        )
+                    }
+                } finally {
+                    ConformanceState.forget("truth.ConcurrentGroups.$round")
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     /** A state of a run that is not bound to a suite class. */
     private fun state(className: String): ConformanceState = ConformanceState.of(className)
 
     private companion object {
         /** The group of the cancellation capability. */
         val CANCELLATION: String = ConformanceCatalog.groupIdOf(BackendCapability.TASK_CANCELLATION)!!
+
+        /** The threads that record the scenarios of one group at the same time. */
+        const val THREADS: Int = 8
+
+        /** The rounds of concurrent recording. One round is not enough to expose a race. */
+        const val ROUNDS: Int = 200
+
+        /** The timeout of the synchronisation of the recording threads. */
+        const val TIMEOUT_SECONDS: Long = 30
     }
 }

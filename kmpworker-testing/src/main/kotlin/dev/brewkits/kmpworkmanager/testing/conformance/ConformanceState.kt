@@ -67,13 +67,18 @@ class ConformanceState internal constructor(val className: String) {
      *
      * The group is aggregated again: a failed scenario is never overwritten by a passed one,
      * and a skipped scenario never becomes a passed one.
+     *
+     * Adding the scenario, aggregating the group and writing the result of the group are one
+     * atomic operation: they all happen under the same lock. A thread that aggregated a
+     * snapshot of the group would otherwise be able to write that stale aggregate over the
+     * failure another thread recorded in the meantime - the report would then show a group as
+     * passed although one of its scenarios failed.
      */
     internal fun record(group: String, scenario: String, status: ConformanceStatus, reason: String?) {
-        val groupScenarios = synchronized(scenarios) {
+        synchronized(scenarios) {
             scenarios.add(ConformanceScenarioResult(group, scenario, status, reason))
-            scenarios.filter { it.group == group }
+            results[group] = ConformanceGroups.aggregate(group, scenarios.filter { it.group == group })
         }
-        results[group] = ConformanceGroups.aggregate(group, groupScenarios)
     }
 
     /** The scenarios of a group, in the order they ran. */
