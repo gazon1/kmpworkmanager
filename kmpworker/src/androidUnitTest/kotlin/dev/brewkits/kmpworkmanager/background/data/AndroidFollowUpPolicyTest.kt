@@ -1055,4 +1055,34 @@ class AndroidFollowUpPolicyTest {
             "the execution lost the backoff delay of its task: $delay"
         )
     }
+
+    @Test
+    fun `a cancel deletes the overflow file of an execution`() = runTest {
+        val id = "follow-up-android-spill-cancel"
+        val payload = "x".repeat(20_000)
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = payload
+        )
+        assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+
+        // The payload of the task and the payload of its execution are spilled to files.
+        val spilled = registeredOverflowFiles()
+        assertTrue(spilled.isNotEmpty(), "the payload was not spilled to a file at all")
+
+        scheduler.cancel(id)
+
+        assertTrue(
+            spilled.none { File(it).exists() },
+            "the cancel did not delete the overflow files of the task: $spilled"
+        )
+    }
+
+    /** The overflow files the registry knows about, by their path. */
+    private fun registeredOverflowFiles(): List<String> {
+        val registry = File(context.cacheDir, "overflow_registry")
+        return registry.listFiles()?.map { it.readText() } ?: emptyList()
+    }
 }
