@@ -91,6 +91,7 @@ class ConformanceReport(
     val backendName: String,
     val implementationVersion: String?,
     val declaredCapabilities: Set<BackendCapability>,
+    val profile: ConformanceProfile = ConformanceProfile.IN_PROCESS,
     val results: List<ConformanceGroupResult>
 ) {
     /** The groups that passed. */
@@ -109,6 +110,7 @@ class ConformanceReport(
     fun render(): String = buildString {
         appendLine("KMP WorkManager backend conformance report")
         appendLine("  backend: $backendId ($backendName), implementation version: ${implementationVersion ?: UNKNOWN}")
+        appendLine("  profile: ${profile.name}")
         appendLine(
             "  declared capabilities (${declaredCapabilities.size}): " +
                 declaredCapabilities.sortedBy { it.name }

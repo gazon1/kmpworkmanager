@@ -25,7 +25,18 @@ data class ConformanceGroup(
     val id: String,
     val capability: BackendCapability,
     val coverage: ConformanceCoverage,
-    val note: String? = null
+    val note: String? = null,
+    /**
+     * The coverage in the durable profile, when it differs from the in-process one.
+     *
+     * A durable backend can be checked against a guarantee an in-process backend cannot be
+     * checked against - the persistence of a registration, for example - and the other way
+     * round: a guarantee that only an in-process backend can express is not checked in the
+     * durable profile.
+     */
+    val durableCoverage: ConformanceCoverage? = null,
+    /** The note in the durable profile, when it differs from the in-process one. */
+    val durableNote: String? = null
 )
 
 /**
@@ -99,17 +110,26 @@ object ConformanceCatalog {
                 "the backends expose outside the enqueue contract of the SPI"
         ),
         ConformanceGroup(
-            "persistent-schedule",
-            BackendCapability.PERSISTENT_SCHEDULE,
-            ConformanceCoverage.DEFERRED,
-            "a durable schedule needs a closed and reopened backend; the durable profile of the " +
-                "suite is not part of this artifact yet"
+            id = "persistent-schedule",
+            capability = BackendCapability.PERSISTENT_SCHEDULE,
+            coverage = ConformanceCoverage.DEFERRED,
+            note = "a durable schedule needs a closed and reopened backend; this run is not a " +
+                "durable run",
+            // In the durable profile the suite closes the backend and opens a second one against
+            // the same storage - the guarantee is checked, not reported.
+            durableCoverage = ConformanceCoverage.COVERED
         ),
         ConformanceGroup(
-            "process-death-recovery",
-            BackendCapability.PROCESS_DEATH_RECOVERY,
-            ConformanceCoverage.DEFERRED,
-            "process death cannot be simulated by closing a runtime: it needs a child process"
+            id = "process-death-recovery",
+            capability = BackendCapability.PROCESS_DEATH_RECOVERY,
+            coverage = ConformanceCoverage.DEFERRED,
+            note = "process death cannot be simulated by closing a runtime: it needs a child process",
+            // Even in the durable profile the suite does not kill a process: the crash suite of
+            // the durable backend covers that guarantee, and the report says so instead of
+            // pretending that the group ran.
+            durableCoverage = ConformanceCoverage.DEFERRED,
+            durableNote = "process death needs a child process: the crash suite of the durable " +
+                "backend proves that guarantee, this suite only closes a runtime"
         ),
         ConformanceGroup(
             "boot-recovery",
@@ -129,4 +149,20 @@ object ConformanceCatalog {
 
     /** The identifier of the group that exercises [capability]. */
     fun groupIdOf(capability: BackendCapability): String? = byCapability[capability]?.id
+
+    /** The coverage of a group in the given profile. */
+    fun coverageOf(group: ConformanceGroup, profile: ConformanceProfile): ConformanceCoverage =
+        if (profile == ConformanceProfile.DURABLE) group.durableCoverage ?: group.coverage else group.coverage
+
+    /** The coverage of the group of a capability in the given profile. */
+    fun coverageOf(capability: BackendCapability, profile: ConformanceProfile): ConformanceCoverage? =
+        groupOf(capability)?.let { coverageOf(it, profile) }
+
+    /** The note of a group in the given profile. */
+    fun noteOf(group: ConformanceGroup, profile: ConformanceProfile): String? =
+        if (profile == ConformanceProfile.DURABLE) group.durableNote ?: group.note else group.note
+
+    /** The note of the group of a capability in the given profile. */
+    fun noteOf(capability: BackendCapability, profile: ConformanceProfile): String? =
+        groupOf(capability)?.let { noteOf(it, profile) }
 }

@@ -830,10 +830,14 @@ survive the process. The decision is recorded in
 - ✅ **The data-at-rest policy** — the inventory of what is persisted, the redaction rules, the
   retention rules (terminal history only), the backup method (`VACUUM INTO` for a SQLite
   database in WAL mode) and the fail-closed corruption handling.
-- ⏳ **The shared conformance suite** (issues #10 / #11) — the durable suite is currently
-  module-local and does not distinguish "skipped" from "passed" the way the shared,
-  capability-aware suite is meant to. Integrating the durable backend into it, and running it
-  from the independent external consumer against the published artifact, is still open.
+- ✅ **The shared conformance suite** (issues #10 / #11) — the durable backend runs the
+  published, capability-aware suite in the *durable profile*: the profile adds the guarantee
+  an in-process backend cannot express (a registration that survives the close of the
+  backend) and keeps the process-death guarantee in the crash suite, where a child JVM is
+  really killed. The suite tells "passed", "failed", "skipped" and "advertised but not
+  covered" apart, so a skipped group is never counted as a pass. The same suite runs from the
+  independent external consumer against the published artifact
+  (`samples/jvm-durable-backend`, `scripts/test-jvm-durable-backend-consumer.sh`).
 - ⏳ **Multi-process** (issue #48) — deferred on purpose: one backend owner per database is the
   supported model, and the multi-instance semantics would have to be proven together with the
   metadata, the cancellation, the chain and the claim semantics.

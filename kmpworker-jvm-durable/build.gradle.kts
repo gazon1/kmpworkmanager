@@ -34,6 +34,9 @@ dependencies {
 
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.junit)
+    // The shared conformance suite of the backend SPI: the durable backend is proven against
+    // the very same suite as the in-process backend.
+    testImplementation(project(":kmpworker-testing"))
     // The SQLite driver is a *test* convenience: the consumer supplies the JDBC driver of the
     // database it uses (see docs/jvm-backend.md).
     testImplementation("org.xerial:sqlite-jdbc:3.55.0.0")

@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build guards: `verifyDurableBackendPublication` (coordinates, runtime-only engine dependency,
   no shaded engine classes) and the `kmpworker-jvm-durable` entry in the platform-boundary
   guard.
+- The **shared conformance suite** (`dev.brewkits:kmpworkmanager-testing`) grew a *durable
+  profile*: the durable backend runs the published suite - the same suite the in-process
+  backend is proven against - and the profile adds the guarantee an in-process backend cannot
+  express, a registration that survives the close of the backend. The report of the suite tells
+  "passed", "failed", "skipped" and "advertised but not covered" apart, so a skipped group is
+  never counted as a pass, and the process-death guarantee stays in the crash suite of the
+  durable module, where a child JVM is really killed.
+- The independent consumer (`samples/jvm-durable-backend`,
+  `scripts/test-jvm-durable-backend-consumer.sh`) runs the published suite against the published
+  durable artifact, from a standalone Gradle build that resolves both from Maven.
 
 ### Fixed
 

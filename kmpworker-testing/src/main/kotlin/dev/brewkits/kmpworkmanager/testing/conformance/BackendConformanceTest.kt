@@ -30,6 +30,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -76,6 +78,28 @@ abstract class BackendConformanceTest {
 
     /** The knobs of this run. */
     protected open fun options(): ConformanceOptions = ConformanceOptions()
+
+    /**
+     * The durable seam of this run, when the backend is a durable one.
+     *
+     * `null` means "this run is not a durable run": the durable groups of the suite are then
+     * skipped with that reason, and the report says that they were not covered.
+     */
+    protected open fun durableProfile(): DurableConformanceProfile? = null
+
+    /**
+     * The groups this run exercises.
+     *
+     * `null` means "every group of the suite". A backend that cannot express a guarantee the
+     * suite checks - a durable backend has no in-memory progress channel, for example - names
+     * the groups it leaves out here. A group that is left out is reported as skipped with that
+     * reason; it is never counted as a pass.
+     */
+    protected open fun enabledGroups(): Set<String>? = null
+
+    /** The profile of this run: a run with a durable seam is a durable run. */
+    protected val profile: ConformanceProfile
+        get() = if (durableProfile() != null) ConformanceProfile.DURABLE else ConformanceProfile.IN_PROCESS
 
     /** The wall clock of the machine, in Unix epoch milliseconds. */
     private fun now(): Long = System.currentTimeMillis()
@@ -618,7 +642,21 @@ abstract class BackendConformanceTest {
                     request(id, ConformanceWorkers.BLOCKING)
                 )
                 fixture.probe.awaitStarted(id)
-                assertEquals(BackendResult.Success(Unit), fixture.runtime.operations.cancel(id))
+                val outcome = fixture.runtime.operations.cancel(id)
+                if (profile == ConformanceProfile.DURABLE) {
+                    // A durable backend owns the claim of the work item: it cannot promise that a
+                    // running worker stopped, so it refuses the cancellation explicitly instead
+                    // of reporting a stopped worker. Both outcomes are explicit - what is not
+                    // allowed is a silent success.
+                    assertTrue(
+                        outcome == BackendResult.Success(Unit) ||
+                            (outcome is BackendResult.Rejected &&
+                                outcome.reason == RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING),
+                        "the cancellation of a running work item is reported explicitly, got $outcome"
+                    )
+                } else {
+                    assertEquals(BackendResult.Success(Unit), outcome)
+                }
                 val guaranteed = fixture.capabilities.supportFor(BackendCapability.TASK_CANCELLATION)
                     ?.guarantee == Guarantee.GUARANTEED
                 if (guaranteed || options().requireCooperativeCancellation) {
@@ -963,6 +1001,56 @@ abstract class BackendConformanceTest {
         }
     }
 
+    /**
+     * The durable group: a registration survives the close of the backend.
+     *
+     * This is the only group of the suite that works on the wall clock: the guarantee is
+     * checked by closing the backend and opening a second one against the *same* storage. The
+     * work item is armed in the future, so it is still pending when the first backend is
+     * closed, and the second backend runs it.
+     */
+    @Test
+    fun `a durable registration survives the close of the backend`() {
+        runDurableGroup(ConformanceCatalog.groupIdOf(BackendCapability.PERSISTENT_SCHEDULE)!!) {
+            val durable = durableProfile() ?: throw AssumptionViolatedException(
+                "this run is not a durable run: there is no storage that outlives the backend"
+            )
+            val scope = CoroutineScope(Job() + Dispatchers.Default)
+            try {
+                val probe = ConformanceProbe()
+                val backend = durable.open(scope)
+                val runtime = BackendRuntime.create(backend, ConformanceWorkerFactory(probe), scope = scope)
+                try {
+                    assumeTrue(
+                        "the backend does not advertise PERSISTENT_SCHEDULE",
+                        backend.capabilities.supports(BackendCapability.PERSISTENT_SCHEDULE)
+                    )
+                    val result = runtime.operations.enqueue(
+                        request("durable", trigger = TaskTrigger.OneTime(durable.dueDelayMs))
+                    )
+                    assertIs<BackendResult.Success<ScheduleReceipt>>(result)
+                    assertEquals("durable", result.value.taskId)
+                } finally {
+                    runtime.close()
+                }
+                // The work item was still pending when the backend was closed: the second
+                // backend finds it in the storage and runs it.
+                val reopened = durable.reopen(scope)
+                val reopenedRuntime = BackendRuntime.create(reopened, ConformanceWorkerFactory(probe), scope = scope)
+                try {
+                    val event = withTimeout(DURABLE_TIMEOUT) {
+                        reopenedRuntime.completionEvents.first { it.message == "done:durable" }
+                    }
+                    assertTrue(event.success, "the pending work item runs after the restart")
+                } finally {
+                    reopenedRuntime.close()
+                }
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
     // ── The report ────────────────────────────────────────────────────────────
 
     /**
@@ -977,7 +1065,12 @@ abstract class BackendConformanceTest {
         scenario: String = id,
         body: suspend TestScope.() -> Unit
     ) {
+        val enabled = enabledGroups()
         try {
+            assumeTrue(
+                "the group '$id' is not part of this run",
+                enabled == null || id in enabled
+            )
             body()
             record(id, scenario, ConformanceStatus.PASSED, null)
         } catch (skip: AssumptionViolatedException) {
@@ -997,6 +1090,27 @@ abstract class BackendConformanceTest {
         state.implementationVersion = backend.descriptor.implementationVersion
         state.capabilities = backend.capabilities
         state.options = options()
+        state.profile = profile
+    }
+
+    /**
+     * Runs one scenario of a group outside of the virtual clock of a test.
+     *
+     * The durable groups work on the wall clock - a durable backend owns a storage that
+     * outlives the process - so they cannot be driven by the virtual time of `runTest`.
+     */
+    @Suppress("TooGenericExceptionCaught") // A durable group may fail with any exception.
+    private fun runDurableGroup(id: String, body: suspend CoroutineScope.() -> Unit) {
+        try {
+            runBlocking { body() }
+            record(id, id, ConformanceStatus.PASSED, null)
+        } catch (skip: AssumptionViolatedException) {
+            record(id, id, ConformanceStatus.SKIPPED, skip.message)
+            throw skip
+        } catch (failure: Throwable) {
+            record(id, id, ConformanceStatus.FAILED, failure.message ?: failure.toString())
+            throw failure
+        }
     }
 
     /** Records the outcome of a scenario of a group. */
@@ -1010,6 +1124,9 @@ abstract class BackendConformanceTest {
     companion object {
         /** How long a group may take before the suite gives up on it. */
         private val TEST_TIMEOUT = 30.seconds
+
+        /** How long a durable group may take before the suite gives up on it. */
+        private val DURABLE_TIMEOUT = 60.seconds
 
         /**
          * The rule that gives every suite class its own conformance state.

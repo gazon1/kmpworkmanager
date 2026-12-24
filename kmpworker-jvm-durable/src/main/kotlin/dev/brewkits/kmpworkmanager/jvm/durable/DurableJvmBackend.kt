@@ -42,8 +42,9 @@ import java.time.Instant
 import java.util.UUID
 import javax.sql.DataSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 
 /**
@@ -547,9 +548,37 @@ class DurableJvmBackend(
 
     // ── Observation ─────────────────────────────────────────────────────────────────
 
+    /**
+     * The state of a work item, as a flow of its changes.
+     *
+     * The state of a durable work item lives in the database, so the observation reads it again
+     * and again: it emits the state it read and then every change of it, until the state is
+     * terminal. The poll is bounded, so a collector never waits for a state that never comes.
+     *
+     * The flow is live for the same reason the in-process backend's one is live: the state of a
+     * work item is observed while it runs, not only after it finished.
+     */
     override fun observeTaskState(id: String): BackendResult<Flow<TaskState>> {
         notReady()?.let { return it }
-        return BackendResult.Success(flowOf(stateOf(id)))
+        return BackendResult.Success(observeState(id))
+    }
+
+    /** The persisted state of a work item, as a flow of its changes. */
+    private fun observeState(id: String): Flow<TaskState> = flow {
+        val deadline = System.currentTimeMillis() + OBSERVATION_TIMEOUT_MILLIS
+        var last: TaskState? = null
+        while (true) {
+            val state = stateOf(id)
+            if (state != last) {
+                emit(state)
+                last = state
+            }
+            if (state.kind.isTerminalState()) return@flow
+            if (System.currentTimeMillis() >= deadline) return@flow
+            // The wait happens off the collector's dispatcher: the state lives in a database,
+            // so the poll follows the wall clock and not the clock of a test.
+            withContext(Dispatchers.IO) { delay(OBSERVATION_POLL_MILLIS) }
+        }
     }
 
     override suspend fun queryTasks(query: BackendTaskQuery): BackendResult<List<QueriedTask>> {
@@ -1376,6 +1405,12 @@ class DurableJvmBackend(
     companion object {
         /** The platform identifier of the records this backend writes. */
         const val PLATFORM: String = "jvm-durable"
+
+        /** How often the observation of a work item reads the persisted state again. */
+        private const val OBSERVATION_POLL_MILLIS: Long = 50L
+
+        /** How long the observation of a work item follows it at most. */
+        private const val OBSERVATION_TIMEOUT_MILLIS: Long = 10_000L
         private const val TAG = "KmpWorkManagerDurable"
     }
 }
@@ -1386,3 +1421,7 @@ data class DurableUnresolvedWork(
     val reason: String,
     val quarantinedAtEpochMillis: Long
 )
+
+/** Whether a state is a state a work item does not leave any more. */
+private fun TaskState.Kind.isTerminalState(): Boolean =
+    this == TaskState.Kind.SUCCEEDED || this == TaskState.Kind.FAILED || this == TaskState.Kind.CANCELLED

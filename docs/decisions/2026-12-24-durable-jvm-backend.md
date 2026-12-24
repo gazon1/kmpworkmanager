@@ -180,10 +180,18 @@ this release starts a JVM after an operating system reboot, and the durable back
 pretend that a desktop JVM has such a hook.
 
 Every advertised capability has a behavioural test behind it, in the durable module's own test
-suite. The **shared** capability-aware conformance suite (issue #10) and the external consumer
-run (issue #11) are not part of this release: the durable suite is a module-local one, and it
-does not distinguish "skipped" from "passed" the way the shared suite is meant to. Integrating
-the durable backend into the shared suite is an open item - see the roadmap.
+suite **and** in the shared capability-aware conformance suite (issue #10): the durable backend
+runs the published suite, in the *durable profile* of that suite. The profile adds the one
+guarantee an in-process backend cannot express - a registration that survives the close of the
+backend - and it keeps the process-death guarantee in the crash suite, where a child JVM is
+really killed. The report of the shared suite tells the four outcomes apart: passed, failed,
+skipped (the capability is not advertised) and advertised but not covered (the process death,
+which this suite does not check). A skipped group is never counted as a pass.
+
+The suite is run a second time from the independent consumer (issue #11): the published
+artifact `dev.brewkits:kmpworkmanager-jvm-durable` is proven against the published artifact
+`dev.brewkits:kmpworkmanager-testing`, from a standalone Gradle build that resolves both from
+Maven - see `samples/jvm-durable-backend` and `scripts/test-jvm-durable-backend-consumer.sh`.
 
 ## Consequences
 

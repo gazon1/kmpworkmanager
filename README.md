@@ -469,6 +469,7 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Platform Setup](docs/platform-setup.md) | Android & JVM Desktop configuration |
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
+| [Durable JVM Backend](docs/jvm-durable-backend.md) | Opt-in durable JVM backend: [capability table](docs/jvm-durable-backend.md) and [sample](samples/jvm-durable-backend/README.md) |
 | [Backend Developer Guide](docs/backend-developer-guide.md) | How to implement, test and publish your own backend: artifacts, SPI, capability semantics, conformance suite, troubleshooting |
 | [CI](docs/ci.md) | The CI matrix, the required status checks and their local equivalents |
 | [KSP Consumer Sample](samples/ksp-consumer/README.md) | Published KSP processor against a standalone consumer (JVM + Android) |

@@ -51,6 +51,14 @@ class ConformanceState internal constructor(val className: String) {
     var options: ConformanceOptions? = null
 
     /**
+     * The profile of the run.
+     *
+     * The profile decides which guarantees the suite is able to check in this run - the
+     * coverage of a group depends on it.
+     */
+    var profile: ConformanceProfile = ConformanceProfile.IN_PROCESS
+
+    /**
      * The aggregated outcome of every group that ran.
      *
      * A group with more than one scenario has one entry here - the worst outcome of its
@@ -110,6 +118,7 @@ class ConformanceState internal constructor(val className: String) {
             backendName = backendName,
             implementationVersion = implementationVersion,
             declaredCapabilities = declared,
+            profile = profile,
             results = results.values.toList() + deferredResults(declared)
         )
     }
@@ -124,14 +133,16 @@ class ConformanceState internal constructor(val className: String) {
     ): List<ConformanceGroupResult> =
         declared.mapNotNull { capability ->
             val group = ConformanceCatalog.groupOf(capability) ?: return@mapNotNull null
-            if (group.coverage != ConformanceCoverage.DEFERRED) return@mapNotNull null
-            ConformanceGroupResult(group.id, ConformanceStatus.NOT_COVERED, group.note)
+            if (ConformanceCatalog.coverageOf(group, profile) != ConformanceCoverage.DEFERRED) {
+                return@mapNotNull null
+            }
+            ConformanceGroupResult(group.id, ConformanceStatus.NOT_COVERED, ConformanceCatalog.noteOf(group, profile))
         }
 
     /** Whether every capability the backend advertises was exercised by this run. */
     internal fun isComplete(): Boolean = declaredCapabilities().all { capability ->
         val group = ConformanceCatalog.groupOf(capability) ?: return@all false
-        if (group.coverage == ConformanceCoverage.DEFERRED) return@all true
+        if (ConformanceCatalog.coverageOf(group, profile) == ConformanceCoverage.DEFERRED) return@all true
         scenariosOf(group.id).size >= ConformanceScenarios.expectedCountOf(group.id)
     }
 
@@ -149,7 +160,7 @@ class ConformanceState internal constructor(val className: String) {
                 problems += "the suite does not know the capability $capability"
                 return@forEach
             }
-            if (group.coverage == ConformanceCoverage.DEFERRED) return@forEach
+            if (ConformanceCatalog.coverageOf(group, profile) == ConformanceCoverage.DEFERRED) return@forEach
             val result = results[group.id]
             when {
                 result == null ->

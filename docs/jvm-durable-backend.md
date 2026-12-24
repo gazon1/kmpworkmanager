@@ -359,6 +359,42 @@ The first release does not claim **exactly-once** side effects either, and it do
 | `DurableJvmBackend.purgeTerminalHistory(before)` | Removes the terminal history older than the instant and returns the count. |
 | `DurableJvmBackend.clearExecutionHistory()` | Clears the execution history. |
 
+## Conformance
+
+The durable backend is proven against the **shared** conformance suite of the backend SPI
+(`dev.brewkits:kmpworkmanager-testing`) - the same suite the in-process backend is proven
+against. It runs in the *durable profile* of that suite:
+
+```kotlin
+class DurableBackendConformanceTest : BackendConformanceTest() {
+    override fun createBackend(scope: CoroutineScope): PlatformBackend = DurableJvmBackend(dataSource)
+
+    // The durable seam: the same storage, opened twice.
+    override fun durableProfile(): DurableConformanceProfile = object : DurableConformanceProfile {
+        override fun open(scope: CoroutineScope): PlatformBackend = DurableJvmBackend(dataSource)
+        override fun reopen(scope: CoroutineScope): PlatformBackend = DurableJvmBackend(dataSource)
+    }
+}
+```
+
+The profile adds the one guarantee an in-process backend cannot express: the suite closes the
+backend and opens a second one against the same storage, and the pending work item runs. The
+process-death guarantee stays in the crash suite of this module, where a child JVM is really
+killed - the shared suite reports it as *advertised but not covered* instead of pretending
+that it ran.
+
+The report of the suite tells the four outcomes apart - **passed**, **failed**, **skipped**
+(the capability is not advertised) and **advertised but not covered** - and the run fails when
+the backend advertises a capability whose group was skipped, failed or never ran. A skipped
+group is never counted as a pass.
+
+The suite is run a second time from the independent consumer, against the *published*
+artifacts:
+
+```sh
+scripts/test-jvm-durable-backend-consumer.sh
+```
+
 ## See also
 
 - [The ADR](decisions/2026-12-24-durable-jvm-backend.md) - why the substrate, the storage
