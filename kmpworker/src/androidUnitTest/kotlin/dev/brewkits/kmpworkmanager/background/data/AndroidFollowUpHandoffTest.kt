@@ -1,23 +1,34 @@
 package dev.brewkits.kmpworkmanager.background.data
 
 import android.content.Context
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.MutableLiveData
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.google.common.util.concurrent.ListenableFuture
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.guava.asListenableFuture
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.runner.RunWith
@@ -31,6 +42,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -57,6 +69,7 @@ import kotlin.test.assertTrue
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
+@OptIn(ExperimentalCoroutinesApi::class)
 class AndroidFollowUpHandoffTest {
 
     private lateinit var context: Context
@@ -73,6 +86,9 @@ class AndroidFollowUpHandoffTest {
     /** A coordinator of a process - the same persisted state, a fresh set of records. */
     private fun newCoordinator(): NativeExecutionCoordinator =
         NativeExecutionCoordinator(context, workManager)
+
+    private fun TestScope.controlledCoordinator(): NativeExecutionCoordinator =
+        NativeExecutionCoordinator(context, workManager, StandardTestDispatcher(testScheduler))
 
     /**
      * The death of the process that made the reservation.
@@ -100,8 +116,198 @@ class AndroidFollowUpHandoffTest {
     )
 
     @Test
+    fun `startup lookup failure is reported and retries without holding up other reservations`() = runTest {
+        val otherTask = "independent-handoff"
+        val otherExecution = "77777777-7777-7777-7777-777777777777"
+        val store = NativeExecutionStore(context)
+        try {
+            for ((task, execution) in listOf(TASK_ID to FOLLOW_UP_ID, otherTask to otherExecution)) {
+                store.register(task, registration().copy(generation = 1))
+                assertTrue(store.reserveFollowUp(task, followUp(execution, GONE_ID, 1, FollowUpState.RESERVED)))
+            }
+        } finally {
+            store.close()
+        }
+        val coordinator = controlledCoordinator()
+        val lookupFailure = IllegalStateException("WorkManager lookup temporarily unavailable")
+        try {
+            var failed = false
+            coordinator.work.refuseLookup = { id ->
+                if (id.toString() == FOLLOW_UP_ID && !failed) {
+                    failed = true
+                    throw lookupFailure
+                }
+            }
+            val recoveryFailure = assertFailsWith<IllegalStateException> { coordinator.recovery.await() }
+            assertEquals(lookupFailure.message, recoveryFailure.message)
+            assertEquals(otherExecution, executionWorks(otherTask).single().id.toString())
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+            assertEquals(FOLLOW_UP_ID, coordinator.store.followUp(TASK_ID)?.executionId)
+
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertEquals(FOLLOW_UP_ID, executionWorks(TASK_ID).single().id.toString())
+            assertNull(coordinator.store.followUp(TASK_ID))
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `an invalid persisted execution identity is skipped without retrying WorkManager`() = runTest {
+        val invalidId = "invalid-execution-id"
+        val store = NativeExecutionStore(context)
+        try {
+            store.register(TASK_ID, registration().copy(generation = 1))
+            assertTrue(store.reserveFollowUp(TASK_ID, followUp(invalidId, GONE_ID, 1, FollowUpState.RESERVED)))
+        } finally {
+            store.close()
+        }
+        val coordinator = controlledCoordinator()
+        try {
+            coordinator.work.refuseLookup = { error("Invalid execution IDs must not be looked up") }
+            coordinator.recovery.await()
+            assertIs<ExecutionOutcome.Skipped>(coordinator.awaitExecution(ExecutionId(invalidId)))
+            assertNull(coordinator.store.followUp(TASK_ID))
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `an enqueue refusal retries the same reservation in this process`() = runTest {
+        val coordinator = controlledCoordinator()
+        try {
+            val queued = reserveRunNowFollowUp(coordinator)
+            var attempts = 0
+            coordinator.work.refuseWork = {
+                if (++attempts == 1) error("WorkManager temporarily refused the work")
+            }
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+            assertEquals(queued.value, coordinator.store.followUp(TASK_ID)?.executionId)
+
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertEquals(listOf(queued.value), executionWorks(TASK_ID).map { it.id.toString() })
+            assertEquals(2, attempts)
+            assertNull(coordinator.store.followUp(TASK_ID))
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `retry cleans up an accepted handoff without enqueuing it again`() = runTest {
+        val coordinator = controlledCoordinator()
+        try {
+            val queued = reserveRunNowFollowUp(coordinator)
+            var enqueues = 0
+            coordinator.work.refuseWork = {
+                enqueues++
+                coordinator.store.durableWrite = { false }
+            }
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            assertEquals(listOf(queued.value), executionWorks(TASK_ID).map { it.id.toString() })
+            assertEquals(queued.value, coordinator.store.followUp(TASK_ID)?.executionId)
+
+            coordinator.store.durableWrite = null
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertNull(coordinator.store.followUp(TASK_ID))
+            assertEquals(1, enqueues)
+            assertEquals(listOf(queued.value), executionWorks(TASK_ID).map { it.id.toString() })
+        } finally {
+            coordinator.store.durableWrite = null
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `an asynchronous enqueue failure checks WorkManager before retrying`() = runTest {
+        val coordinator = controlledCoordinator()
+        val acknowledgement = CompletableDeferred<Operation.State.SUCCESS>()
+        try {
+            val queued = reserveRunNowFollowUp(coordinator)
+            val submitted = CompletableDeferred<Operation>()
+            var enqueues = 0
+            coordinator.work.enqueueWork = { name, request ->
+                enqueues++
+                submitted.complete(workManager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, request))
+                object : Operation {
+                    override fun getState(): LiveData<Operation.State> = MutableLiveData()
+                    override fun getResult(): ListenableFuture<Operation.State.SUCCESS> = acknowledgement.asListenableFuture()
+                }
+            }
+            val handoff = async {
+                coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            }
+            submitted.await().result.await()
+            assertEquals(queued.value, coordinator.store.followUp(TASK_ID)?.executionId)
+            acknowledgement.completeExceptionally(IllegalStateException("WorkManager lost the acknowledgement"))
+            handoff.await()
+
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertNull(coordinator.store.followUp(TASK_ID))
+            assertEquals(1, enqueues)
+            assertEquals(listOf(queued.value), executionWorks(TASK_ID).map { it.id.toString() })
+        } finally {
+            acknowledgement.cancel()
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `persistent refusal backs off and replacement stops the old retry`() = runTest {
+        val coordinator = controlledCoordinator()
+        try {
+            val queued = reserveRunNowFollowUp(coordinator)
+            var attempts = 0
+            coordinator.work.refuseWork = {
+                attempts++
+                error("WorkManager refused the work")
+            }
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            runCurrent()
+            assertEquals(1, attempts)
+            advanceTimeBy(999)
+            runCurrent()
+            assertEquals(1, attempts)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(2, attempts)
+            advanceTimeBy(1_999)
+            runCurrent()
+            assertEquals(2, attempts)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(3, attempts)
+
+            coordinator.work.refuseWork = { attempts++ }
+            assertTrue(coordinator.register(TASK_ID, registration().copy(inputJson = "replacement"), ExistingPolicy.REPLACE))
+            advanceTimeBy(30_000)
+            runCurrent()
+            assertEquals(3, attempts)
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+            assertEquals(ExecutionOutcome.Cancelled, coordinator.awaitExecution(queued))
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    private suspend fun reserveRunNowFollowUp(coordinator: NativeExecutionCoordinator): ExecutionId {
+        coordinator.recovery.await()
+        val task = registration().copy(constraints = Constraints(requiresCharging = true))
+        assertTrue(coordinator.register(TASK_ID, task, ExistingPolicy.REPLACE))
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        return assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+    }
+
+    @Test
     fun `an immediate successor survives a failed predecessor and duplicate completion`() = runTest {
-        val coordinator = newCoordinator()
+        val coordinator = controlledCoordinator()
         try {
             coordinator.recovery.await()
             val registration = registration().copy(constraints = Constraints(requiresCharging = true))
@@ -115,6 +321,9 @@ class AndroidFollowUpHandoffTest {
             // A worker reports before WorkManager records its terminal state. Appending here
             // would make the successor inherit a failed or cancelled prerequisite.
             val failure = ExecutionOutcome.Failed("predecessor failed")
+            coordinator.work.refuseLookup = { id ->
+                if (id.toString() == first.value) error("WorkManager temporarily refused the predecessor lookup")
+            }
             coordinator.onExecutionFinished(TASK_ID, first.value, failure)
             coordinator.onExecutionFinished(TASK_ID, first.value, failure)
             assertEquals(failure, coordinator.awaitExecution(first))
@@ -122,8 +331,8 @@ class AndroidFollowUpHandoffTest {
             assertEquals(RunNowOutcome.Queued(successor), coordinator.runNow(TASK_ID))
 
             workManager.cancelWorkById(UUID.fromString(first.value)).result.await()
-            val works = workManager.getWorkInfosForUniqueWorkFlow(NativeExecutionWork.executionWorkName(TASK_ID))
-                .first { infos -> infos.any { it.id.toString() == successor.value } }
+            runCurrent()
+            val works = executionWorks(TASK_ID)
             assertEquals(1, works.count { it.id.toString() == successor.value })
             assertEquals(WorkInfo.State.ENQUEUED, works.single { it.id.toString() == successor.value }.state)
         } finally {

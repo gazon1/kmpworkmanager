@@ -247,9 +247,8 @@ internal class NativeExecutionStore(context: Context) {
      * over". It is what keeps two callbacks - or a callback and the recovery of a process
      * that died - from handing the same reservation over twice: only the first claim wins.
      *
-     * [takeOver] claims a reservation whose transfer was already started. Only the
-     * recovery of a process that died does that - a transfer of this process is never
-     * taken over.
+     * [takeOver] claims a previously started transfer. The coordinator uses it only
+     * after checking WorkManager for the execution ID and excluding overlapping attempts.
      */
     fun claimTransfer(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean = false): TransferClaim =
         inTransition {
@@ -266,8 +265,7 @@ internal class NativeExecutionStore(context: Context) {
                     )
                     if (claimed) TransferClaim.CLAIMED else TransferClaim.FAILED
                 }
-                // The transfer of this reservation was started by a process that died: the
-                // recovery takes it over. A transfer of this process is never taken over.
+                // Recovery checked WorkManager and found no accepted request for this ID.
                 current.state == FollowUpState.TRANSFERRING && takeOver ->
                     if (confirmSnapshot()) TransferClaim.CLAIMED else TransferClaim.FAILED
                 else -> TransferClaim.REFUSED

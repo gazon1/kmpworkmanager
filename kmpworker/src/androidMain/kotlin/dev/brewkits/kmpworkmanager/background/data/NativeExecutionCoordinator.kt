@@ -14,16 +14,24 @@ import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.asDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
@@ -56,10 +64,11 @@ import java.util.UUID
 @Suppress("TooManyFunctions") // The coordinator owns the entry points and the handoff protocol.
 internal class NativeExecutionCoordinator(
     context: Context,
-    private val workManager: WorkManager
+    private val workManager: WorkManager,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default
 ) {
     private val lock = Any()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     internal val store = NativeExecutionStore(context)
     internal val outcomes = NativeOutcomeRegistry(lock)
     private val slots = NativeExecutionSlots(lock)
@@ -86,19 +95,15 @@ internal class NativeExecutionCoordinator(
      */
     private val startedFollowUps = LinkedHashMap<String, MutableSet<String>>()
 
-    /**
-     * The transfers of follow-ups that this process is handing to WorkManager right now.
-     *
-     * A transfer in flight belongs to this process: the recovery of an interrupted process
-     * must not take it over and hand the same follow-up over a second time.
-     */
-    private val transfersInFlight = LinkedHashSet<String>()
+    /** One owner for lookup, claim and enqueue of a given reservation. */
+    private val followUpAttempts = mutableMapOf<String, CompletableDeferred<Unit>>()
+
+    /** A retry coroutine per execution ID, recording whether its predecessor reported completion. */
+    private val followUpRetries = mutableMapOf<String, Boolean>()
 
     /**
-     * Completes when the recovery of the interrupted transfers is over.
-     *
-     * A process that was recreated can find a follow-up whose transfer was interrupted: it
-     * is handed to WorkManager again. The seam lets a test wait for that recovery.
+     * Result of the initial recovery pass. A failed attempt is reported here even when a
+     * retry is scheduled. Independent scheduler operations do not wait for this pass.
      */
     internal val recovery = CompletableDeferred<Unit>()
 
@@ -117,13 +122,9 @@ internal class NativeExecutionCoordinator(
         // the work it belongs to may or may not have reached WorkManager. The recovery hands
         // it over again - or removes the reservation, when WorkManager already has the work.
         scope.launch {
-            runCatching { recoverFollowUps() }.onFailure { cause ->
-                Logger.w(
-                    LogTags.SCHEDULER,
-                    "The recovery of the pending follow-ups failed: " + cause.message
-                )
-            }
-            recovery.complete(Unit)
+            recoverFollowUps()
+        }.invokeOnCompletion { cause ->
+            if (cause != null) recovery.completeExceptionally(cause)
         }
     }
 
@@ -214,7 +215,9 @@ internal class NativeExecutionCoordinator(
     /** Publishes the outcome of this exact reservation after its removal is confirmed. */
     private fun discardFollowUp(taskId: String, followUp: PersistedFollowUp, outcome: ExecutionOutcome) = transition {
         if (!synchronized(lock) { canHandleReservation(taskId, followUp) }) return
-        val removed = store.dropFollowUps(listOf(taskId), followUp.executionId) ?: return
+        val removed = checkNotNull(store.dropFollowUps(listOf(taskId), followUp.executionId)) {
+            "Could not persist removal of the follow-up for '$taskId'"
+        }
         removed.forEach {
             if (outcome == ExecutionOutcome.Cancelled) {
                 cancelExecution(it.executionId)
@@ -561,7 +564,7 @@ internal class NativeExecutionCoordinator(
             if (slot?.finished == true) return
             if (slot == null && outcomes.outcomeOf(executionId) != null) return
             val executionWork = slot?.executionWork == true ||
-                executionId in transfersInFlight || executionId in startedFollowUps[taskId].orEmpty()
+                executionId in followUpAttempts || executionId in startedFollowUps[taskId].orEmpty()
             val failedExecutionWork = executionWork && outcome !is ExecutionOutcome.Succeeded &&
                 outcome !is ExecutionOutcome.Skipped
             val workId = if (failedExecutionWork && slot != null) {
@@ -579,19 +582,34 @@ internal class NativeExecutionCoordinator(
         if (workManagerPredecessor != null) {
             finishAfterWorkManager(taskId, workManagerPredecessor)
         } else if (reserved != null) {
-            transferFollowUp(taskId, reserved, takeOver = false)
+            handleFollowUp(taskId, reserved, predecessorFinished = true)
         }
     }
 
+    @Suppress("TooGenericExceptionCaught") // WorkManager forwards failures from its database executor.
     private suspend fun finishAfterWorkManager(taskId: String, workId: UUID) {
         // The worker reports before WorkManager records the result. Wait outside the
         // worker so APPEND_OR_REPLACE sees a failed prerequisite and can drop it.
-        val info = workManager.getWorkInfoById(workId).await()
-        if (info == null || info.state.isFinished) {
+        val finished = try {
+            work.findFollowUpWork(workId)?.state?.isFinished != false
+        } catch (cause: Exception) {
+            currentCoroutineContext().ensureActive()
+            Logger.w(LogTags.SCHEDULER, "Could not inspect predecessor $workId: " + cause.message)
+            false
+        }
+        if (finished) {
             finishWorkManagerExecution(taskId, workId.toString())
         } else {
             scope.launch {
-                workManager.getWorkInfoByIdFlow(workId).first { it == null || it.state.isFinished }
+                var waitMillis = INITIAL_FOLLOW_UP_RETRY_MS
+                workManager.getWorkInfoByIdFlow(workId)
+                    .retryWhen { cause, _ ->
+                        if (cause !is Exception || cause is CancellationException) return@retryWhen false
+                        delay(waitMillis)
+                        waitMillis = nextRetryDelay(waitMillis)
+                        true
+                    }
+                    .first { it == null || it.state.isFinished }
                 finishWorkManagerExecution(taskId, workId.toString())
             }
         }
@@ -599,224 +617,241 @@ internal class NativeExecutionCoordinator(
 
     private suspend fun finishWorkManagerExecution(taskId: String, executionId: String) {
         val pending = synchronized(lock) { releaseFinishedExecution(taskId, executionId) }
-        if (pending != null) transferFollowUp(taskId, pending, takeOver = false)
+        if (pending != null) handleFollowUp(taskId, pending, predecessorFinished = true)
     }
 
     /** Releases the known predecessor and reads the reservation that was made behind it. */
     private fun releaseFinishedExecution(taskId: String, executionId: String): PersistedFollowUp? {
         slots.release(taskId, executionId)
-        startedFollowUps[taskId]?.let { started ->
-            started.remove(executionId)
-            if (started.isEmpty()) startedFollowUps.remove(taskId)
-        }
-        val pending = store.followUp(taskId) ?: preparingReservation?.takeIf { it.first == taskId }?.second
+        val persisted = store.followUp(taskId)
+        if (persisted?.executionId != executionId) forgetStartedFollowUp(taskId, executionId)
+        val pending = persisted ?: preparingReservation?.takeIf { it.first == taskId }?.second
         return pending?.takeIf { it.waitsFor == executionId }
     }
 
+    private suspend fun recoverFollowUps() {
+        var firstFailure: Exception? = null
+        for ((taskId, followUp) in store.followUps()) {
+            val failure = handleFollowUp(taskId, followUp, predecessorFinished = false)
+            if (firstFailure == null) firstFailure = failure
+        }
+        if (firstFailure == null) recovery.complete(Unit) else recovery.completeExceptionally(firstFailure)
+    }
+
+    private suspend fun handleFollowUp(
+        taskId: String,
+        followUp: PersistedFollowUp,
+        predecessorFinished: Boolean
+    ): Exception? {
+        val failure = attemptFollowUp(taskId, followUp, predecessorFinished)
+        if (failure != null) retryFollowUp(taskId, followUp, predecessorFinished)
+        return failure
+    }
+
     /**
-     * Hands the follow-up of a task to WorkManager and waits for the acceptance.
-     *
-     * The handoff has three durable steps, and a crash between two of them never loses the
-     * follow-up:
-     *
-     * 1. the reservation is claimed - the durable transition that says "this reservation is
-     *    being handed over", and that keeps a second callback from handing it over again;
-     * 2. WorkManager is asked to take the work inside the transition so that cancellation
-     *    and replacement are ordered with the enqueue. Acceptance is awaited outside it;
-     * 3. the reservation is removed - durably - once WorkManager has confirmed that it has
-     *    taken the work.
-     *
-     * A refused handoff leaves the reservation recoverable. Waiters keep observing it until
-     * the execution ends or this coordinator closes.
-     *
-     * [takeOver] is for the recovery of a process that died: the reservation of such a
-     * process is already in the transferring state, and the recovery takes it over.
+     * Serializes lookup and handoff for the same execution ID. A predecessor callback can
+     * arrive during startup's lookup, so it awaits the owner and rechecks the reservation.
      */
-    private suspend fun transferFollowUp(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean) {
-        val operation = transition {
-            val canClaim = synchronized(lock) {
-                canHandleReservation(taskId, followUp) &&
-                    followUp.executionId !in transfersInFlight &&
-                    followUp.executionId !in startedFollowUps[taskId].orEmpty() &&
-                    outcomes.outcomeOf(followUp.executionId) == null
-            }
-            if (!canClaim) return
-            if (store.generation(taskId) != followUp.generation) {
-                discardFollowUp(taskId, followUp, ExecutionOutcome.Cancelled)
-                return
-            }
-            // The claim: only the first one hands a reservation over.
-            when (store.claimTransfer(taskId, followUp, takeOver)) {
-                TransferClaim.CLAIMED -> Unit
-                // Another hand-over owns the reservation: this one creates nothing.
-                TransferClaim.REFUSED -> return
-                TransferClaim.FAILED -> {
-                    Logger.w(LogTags.SCHEDULER, "Could not commit the follow-up transfer claim for '$taskId'")
-                    return
-                }
-            }
-            enqueueClaimedFollowUp(taskId, followUp) ?: return
+    // Both WorkManager and the durable store can fail before this attempt settles.
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun attemptFollowUp(
+        taskId: String,
+        followUp: PersistedFollowUp,
+        predecessorFinished: Boolean
+    ): Exception? {
+        val id = followUp.executionId
+        val attempt = CompletableDeferred<Unit>()
+        while (true) {
+            val previous = synchronized(lock) { followUpAttempts.putIfAbsent(id, attempt) } ?: break
+            previous.await()
         }
         try {
-            // Waiting for WorkManager acceptance leaves the transition free for cancellation.
-            val confirmed = runCatching {
-                operation.result.await()
-                true
-            }.getOrElse { cause ->
-                Logger.w(LogTags.SCHEDULER, "WorkManager did not take the work of the follow-up: " + cause.message)
-                false
-            }
-            if (!confirmed) {
-                synchronized(lock) { slots.release(taskId, followUp.executionId) }
-                return
-            }
-            transition {
-                if (synchronized(lock) { closed } || store.generation(taskId) != followUp.generation) return
-                completeHandoff(taskId, followUp)
-                synchronized(lock) {
-                    if (outcomes.outcomeOf(followUp.executionId) == null) {
-                        startedFollowUps.getOrPut(taskId) { mutableSetOf() } += followUp.executionId
+            // Wait for any in-progress reservation commit and read its latest durable phase.
+            val current = transition {
+                synchronized(lock) { store.followUp(taskId)?.takeIf { canHandleReservation(taskId, followUp) } }
+            } ?: return null
+            reconcileFollowUp(taskId, current, predecessorFinished)
+            return null
+        } catch (cause: Exception) {
+            currentCoroutineContext().ensureActive()
+            Logger.w(LogTags.SCHEDULER, "Could not recover the follow-up for '$taskId': " + cause.message)
+            return cause
+        } finally {
+            synchronized(lock) { followUpAttempts.remove(id) }
+            attempt.complete(Unit)
+        }
+    }
+
+    private fun retryFollowUp(taskId: String, followUp: PersistedFollowUp, predecessorFinished: Boolean) {
+        val id = followUp.executionId
+        synchronized(lock) {
+            if (!canHandleReservation(taskId, followUp)) return
+            val previous = followUpRetries[id]
+            followUpRetries[id] = previous == true || predecessorFinished
+            if (previous != null) return
+        }
+        scope.launch { retryFollowUpWithBackoff(taskId, followUp) }
+    }
+
+    private suspend fun retryFollowUpWithBackoff(taskId: String, followUp: PersistedFollowUp) {
+        val id = followUp.executionId
+        var waitMillis = INITIAL_FOLLOW_UP_RETRY_MS
+        try {
+            while (true) {
+                delay(waitMillis)
+                val predecessorFinished = synchronized(lock) { followUpRetries.getValue(id) }
+                if (attemptFollowUp(taskId, followUp, predecessorFinished) == null) {
+                    synchronized(lock) {
+                        // A callback may have reported completion during a retry that found
+                        // the predecessor active. Keep that signal for the next attempt.
+                        if (predecessorFinished || followUpRetries[id] == false) {
+                            followUpRetries.remove(id)
+                            return
+                        }
                     }
                 }
+                waitMillis = nextRetryDelay(waitMillis)
             }
-        } finally {
-            synchronized(lock) { transfersInFlight -= followUp.executionId }
+        } catch (cancelled: CancellationException) {
+            synchronized(lock) { followUpRetries.remove(id) }
+            throw cancelled
         }
     }
 
-    /** Called within the claim transition, so cancellation and replacement cannot overtake the enqueue. */
-    private fun enqueueClaimedFollowUp(taskId: String, followUp: PersistedFollowUp): Operation? {
-        val task = followUp.task.toRegisteredTask()
-        val deadline = task.deadlineMs
-        if (deadline != null && deadline < System.currentTimeMillis()) {
-            discardFollowUp(taskId, followUp, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
-            return null
-        }
-        if (!store.confirmSnapshot()) {
-            Logger.w(LogTags.SCHEDULER, "Could not confirm the follow-up snapshot for '$taskId'")
-            return null
-        }
-        synchronized(lock) {
-            transfersInFlight += followUp.executionId
-            // Another scheduled worker can have started during the claim. Keep its slot;
-            // WorkManager will retry the follow-up until the running worker releases it.
-            if (slots.current(taskId) == null) {
-                slots.occupy(taskId, followUp.executionId, followUp.generation, executionWork = true)
-            }
-        }
-        return runCatching {
-            work.enqueue(taskId, task, followUp.executionId, followUp.origin)
-        }.getOrElse { cause ->
-            Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
-            synchronized(lock) {
-                transfersInFlight -= followUp.executionId
-                slots.release(taskId, followUp.executionId)
-            }
-            null
-        }
-    }
-
-    /** WorkManager owns the execution. If cleanup fails, recovery can retry it by execution ID. */
-    private fun completeHandoff(taskId: String, followUp: PersistedFollowUp) {
-        if (!store.completeTransfer(taskId, followUp.executionId)) {
-            Logger.w(LogTags.SCHEDULER, "The reservation of the follow-up of '" + taskId + "' could not be removed")
-        }
-    }
+    private fun nextRetryDelay(waitMillis: Long): Long =
+        (waitMillis * 2).coerceAtMost(MAX_FOLLOW_UP_RETRY_MS)
 
     /**
-     * Hands the follow-ups of an interrupted process to WorkManager.
-     *
-     * A process that died can leave a follow-up in two states:
-     *
-     * - the reservation of a follow-up whose execution was already over: the follow-up never
-     *   started, because the process died between the end of that execution and the hand-over;
-     * - a reservation whose hand-over was interrupted: the work may or may not have reached
-     *   WorkManager.
-     *
-     * The id of an execution is the id of its work, so the recovery can tell the two apart:
-     * a work that WorkManager knows is the work that was handed over, and the reservation is
-     * simply removed. A work that WorkManager does not know is handed over again - and the
-     * claim of the reservation keeps the hand-over unique.
-     *
-     * **A predecessor that WorkManager does not know any more is over.** WorkManager keeps
-     * the record of a finished work for a limited time only: a process that died after the
-     * end of the predecessor and before the hand-over finds a reservation whose predecessor
-     * is gone. Such a predecessor cannot be running any more - it cannot hold the slot of
-     * the task - so the follow-up is handed over. A predecessor that WorkManager still knows
-     * and that is not finished keeps the follow-up waiting.
-     *
-     * A follow-up of a generation that is gone is dropped: a registration that was replaced
-     * or cancelled must not get its work started after the fact.
+     * Reconciles startup and runtime attempts by WorkManager ID. A TRANSFERRING reservation
+     * may already have been accepted. Look it up before trying the same ID again.
      */
-    private suspend fun recoverFollowUps() {
-        for ((taskId, followUp) in store.followUps()) {
-            recoverFollowUp(taskId, followUp)
-        }
-    }
-
-    /** Hands a single follow-up of an interrupted process over to WorkManager. */
-    private suspend fun recoverFollowUp(taskId: String, followUp: PersistedFollowUp) {
-        if (!synchronized(lock) { canHandleReservation(taskId, followUp) }) return
+    private suspend fun reconcileFollowUp(
+        taskId: String,
+        followUp: PersistedFollowUp,
+        predecessorFinished: Boolean
+    ) {
         if (store.generation(taskId) != followUp.generation) {
             discardFollowUp(taskId, followUp, ExecutionOutcome.Cancelled)
             return
         }
-
-        // The work of the follow-up itself: WorkManager may have taken it before the
-        // process died. The id of an execution is the id of its work, so a work that
-        // WorkManager knows is the work that was handed over - the reservation is then
-        // simply removed, and a second work is never created.
-        val ownId = runCatching { UUID.fromString(followUp.executionId) }.getOrNull()
-        if (ownId != null && workManager.getWorkInfoById(ownId).await() != null) {
-            transition {
-                if (!synchronized(lock) { canHandleReservation(taskId, followUp) }) return
-                completeHandoff(taskId, followUp)
+        val workId = followUp.executionId.toWorkId()
+        if (workId == null) {
+            discardFollowUp(taskId, followUp, ExecutionOutcome.Skipped("The follow-up has an invalid execution ID"))
+            return
+        }
+        val accepted = work.findFollowUpWork(workId)
+        if (accepted != null) {
+            confirmHandoff(taskId, followUp, finished = accepted.state.isFinished)
+            return
+        }
+        if (followUp.state == FollowUpState.RESERVED && !predecessorFinished) {
+            val predecessor = followUp.waitsFor?.toWorkId()
+            if (predecessor == null) {
+                discardFollowUp(
+                    taskId, followUp, ExecutionOutcome.Skipped("The execution the follow-up waited for is unknown")
+                )
+                return
             }
-            return
+            // A missing WorkManager record is an ended predecessor. An occupied local
+            // slot still takes precedence over a terminal WorkManager record.
+            if (synchronized(lock) { slots.current(taskId)?.executionId == followUp.waitsFor }) return
+            if (work.findFollowUpWork(predecessor)?.state?.isFinished == false) return
         }
+        transferFollowUp(taskId, followUp)
+    }
 
-        if (followUp.state == FollowUpState.TRANSFERRING) {
-            // The hand-over of this reservation was interrupted and the work never
-            // reached WorkManager: it is handed over again, under the same execution
-            // id. A transfer that this process is running right now is not interrupted.
-            transferFollowUp(taskId, followUp, takeOver = true)
-            return
-        }
+    private fun String.toWorkId(): UUID? = try {
+        UUID.fromString(this)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 
-        // The reservation waits for an execution: the follow-up starts when that
-        // execution is over. The process may have died between the end of the execution
-        // and the hand-over, and the work of that execution is over in WorkManager.
-        val waitedId = followUp.waitsFor?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-        if (waitedId == null) {
-            // The predecessor of the follow-up cannot be identified: the reservation
-            // waits for an execution that cannot be found. It must not stay behind
-            // forever - the waiter of the follow-up gets a terminal outcome and the
-            // reservation goes.
-            Logger.w(
-                LogTags.SCHEDULER,
-                "The follow-up of the task '" + taskId + "' waits for an unknown execution - it is skipped"
-            )
-            discardFollowUp(
-                taskId, followUp,
-                ExecutionOutcome.Skipped("The execution the follow-up waited for is unknown")
-            )
-            return
+    private suspend fun transferFollowUp(taskId: String, followUp: PersistedFollowUp) {
+        val operation = transition {
+            if (!synchronized(lock) { canHandleReservation(taskId, followUp) }) return
+            if (store.generation(taskId) != followUp.generation) return
+            if (synchronized(lock) {
+                    followUp.executionId in startedFollowUps[taskId].orEmpty() ||
+                        outcomes.outcomeOf(followUp.executionId) != null
+                }
+            ) {
+                // This runtime already confirmed the handoff, even if WorkManager pruned its record.
+                confirmHandoff(taskId, followUp, finished = true)
+                return
+            }
+            val deadline = followUp.task.deadlineMs
+            if (deadline != null && deadline < System.currentTimeMillis()) {
+                discardFollowUp(taskId, followUp, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
+                return
+            }
+            when (store.claimTransfer(taskId, followUp, takeOver = true)) {
+                TransferClaim.CLAIMED -> enqueueClaimedFollowUp(taskId, followUp)
+                TransferClaim.REFUSED -> return
+                TransferClaim.FAILED -> error("Could not commit the follow-up transfer claim for '$taskId'")
+            }
         }
-        val waited = workManager.getWorkInfoById(waitedId).await()
-        if (waited == null || waited.state.isFinished) {
-            // The predecessor is over - or WorkManager does not know it any more: its
-            // record was removed after it was over. A predecessor that WorkManager does
-            // not know cannot be running any more, and it cannot hold the slot of the
-            // task: the follow-up is handed over.
-            transferFollowUp(taskId, followUp, takeOver = false)
+        var confirmed = false
+        try {
+            // Cancellation of an await cannot prove that WorkManager stopped enqueuing.
+            // Hold the attempt until the Operation settles, with no transition lock held.
+            withContext(NonCancellable) { operation.result.await() }
+            confirmed = true
+        } finally {
+            if (!confirmed) releaseUnstartedFollowUp(taskId, followUp)
         }
-        // A predecessor that is still running keeps the follow-up waiting: the worker
-        // of that execution reports its end and hands the follow-up over then.
+        confirmHandoff(taskId, followUp)
+    }
+
+    /** Called within the claim transition, so cancellation and replacement cannot overtake the enqueue. */
+    private fun enqueueClaimedFollowUp(taskId: String, followUp: PersistedFollowUp): Operation {
+        synchronized(lock) {
+            if (slots.current(taskId) == null) {
+                slots.occupy(taskId, followUp.executionId, followUp.generation, executionWork = true)
+            }
+        }
+        var submitted = false
+        try {
+            return work.enqueue(taskId, followUp.task.toRegisteredTask(), followUp.executionId, followUp.origin)
+                .also { submitted = true }
+        } finally {
+            if (!submitted) releaseUnstartedFollowUp(taskId, followUp)
+        }
+    }
+
+    private fun releaseUnstartedFollowUp(taskId: String, followUp: PersistedFollowUp) {
+        synchronized(lock) {
+            if (slots.current(taskId)?.started == false) slots.release(taskId, followUp.executionId)
+        }
+    }
+
+    /** WorkManager owns the execution. Keep tracking it even if durable cleanup needs a retry. */
+    private fun confirmHandoff(taskId: String, followUp: PersistedFollowUp, finished: Boolean = false) = transition {
+        synchronized(lock) {
+            if (closed || store.generation(taskId) != followUp.generation) return
+            startedFollowUps.getOrPut(taskId) { mutableSetOf() } += followUp.executionId
+        }
+        check(store.completeTransfer(taskId, followUp.executionId)) {
+            "Could not persist cleanup of the accepted follow-up for '$taskId'"
+        }
+        synchronized(lock) {
+            if (finished || outcomes.outcomeOf(followUp.executionId) != null) {
+                forgetStartedFollowUp(taskId, followUp.executionId)
+            }
+        }
+    }
+
+    private fun forgetStartedFollowUp(taskId: String, executionId: String) {
+        startedFollowUps[taskId]?.let { started ->
+            started.remove(executionId)
+            if (started.isEmpty()) startedFollowUps.remove(taskId)
+        }
     }
 
     companion object {
         /** How often a run-now request starts over when its registration changed. */
         private const val RUN_NOW_ATTEMPTS = 3
+        private const val INITIAL_FOLLOW_UP_RETRY_MS = 1_000L
+        private const val MAX_FOLLOW_UP_RETRY_MS = 30_000L
     }
 
     /** Releases every reservation: the backend is closing and starts no new work. */

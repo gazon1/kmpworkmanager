@@ -11,6 +11,7 @@ import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -37,11 +38,12 @@ internal class NativeExecutionWork(
     fun enqueue(taskId: String, task: RegisteredTask, executionId: String, origin: FollowUpOrigin): Operation {
         // The seam the tests use to make WorkManager refuse the work.
         refuseWork?.invoke()
-        return workManager.enqueueUniqueWork(
-            executionWorkName(taskId),
-            ExistingWorkPolicy.APPEND_OR_REPLACE,
-            buildRequest(taskId, task, executionId, origin)
-        )
+        return enqueueWork(executionWorkName(taskId), buildRequest(taskId, task, executionId, origin))
+    }
+
+    /** Allows testing an ambiguous WorkManager acknowledgement for a submitted request. */
+    internal var enqueueWork: (String, OneTimeWorkRequest) -> Operation = { name, request ->
+        workManager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
     }
 
     /**
@@ -51,6 +53,14 @@ internal class NativeExecutionWork(
      * full disk would.
      */
     internal var refuseWork: (() -> Unit)? = null
+
+    /** Allows testing a failed WorkManager lookup before the recovery attempt completes. */
+    internal var refuseLookup: ((UUID) -> Unit)? = null
+
+    suspend fun findFollowUpWork(executionId: UUID): WorkInfo? {
+        refuseLookup?.invoke(executionId)
+        return workManager.getWorkInfoById(executionId).await()
+    }
 
     /**
      * The work request of an execution.

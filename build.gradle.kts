@@ -671,58 +671,173 @@ val verifyJvmBackendConsumer by tasks.registering(GradleBuild::class) {
 // The Koin integration is optional, and optional has to mean optional: Koin may appear in
 // the publication of the integration artifact and in nothing else. Core, the Android facade
 // and the JVM backend must stay usable by an application that has no DI container at all.
-val verifyKoinPublication by tasks.registering {
-    group = "publishing"
-    description = "Verify the staged Koin integration and that Koin appears in no other publication."
-    dependsOn(":kmpworker-koin:publishAllPublicationsToMavenCentralLocalRepository")
-    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
-        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
-    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
-    doLast {
-        val koinArtifacts = listOf(
-            "kmpworkmanager-koin",
-            "kmpworkmanager-koin-jvm",
-            "kmpworkmanager-koin-android"
-        )
-        koinArtifacts.forEach { artifact ->
-            val directory = staging.get().dir("$artifact/$versionName").asFile
-            check(directory.isDirectory) { "Missing staged publication for " + artifact }
-            val pom = directory.resolve("$artifact-$versionName.pom")
-            check(pom.isFile) { "Missing POM for " + artifact }
-            val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-                .newDocumentBuilder().parse(pom)
-            val root = xml.documentElement
-            check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
-                "Wrong groupId in the POM of " + artifact
+val koinArtifacts = setOf("kmpworkmanager-koin", "kmpworkmanager-koin-jvm", "kmpworkmanager-koin-android")
+val stagedPublicationProjects = listOf(
+    ":kmpworker-core", ":kmpworker", ":kmpworker-jvm", ":kmpworker-http", ":kmpworker-annotations",
+    ":kmpworker-ksp", ":kmpworker-testing", ":kmpworker-koin"
+)
+val koinVerificationVersion = (rootProject.findProperty("VERSION_NAME") as? String)
+    ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+val koinVerificationStaging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+
+// Remove the files the verifier requires before the existing publishers run. A publisher
+// that stops producing module metadata must fail verification even with a warm staging tree.
+val cleanKoinVerificationMetadata by tasks.registering(Delete::class) {
+    delete(koinVerificationStaging.map { repository ->
+        expectedMavenArtifacts.flatMap { artifact ->
+            listOf("pom", "module").map { extension ->
+                repository.file("$artifact/$koinVerificationVersion/$artifact-$koinVerificationVersion.$extension")
             }
-            check(root.getElementsByTagName("artifactId").item(0).textContent == artifact) {
-                "Wrong artifactId in the POM of " + artifact
+        }
+    })
+}
+
+subprojects {
+    tasks.withType<org.gradle.api.publish.maven.tasks.AbstractPublishToMaven>()
+        .configureEach { mustRunAfter(cleanKoinVerificationMetadata) }
+}
+
+fun verifyKoinArtifacts(repository: File, versionName: String) {
+    val koinCore = "io.insert-koin" to "koin-core"
+    fun leaksKoin(dependency: Pair<String, String>): Boolean =
+        dependency.first == koinCore.first || (dependency.first == "dev.brewkits" && dependency.second in koinArtifacts)
+
+    fun checkIsolation(location: String, dependencies: List<Pair<String, String>>) {
+        check(dependencies.none(::leaksKoin)) { "Koin leaked into $location: $dependencies" }
+    }
+
+    expectedMavenArtifacts.forEach { artifact ->
+        val base = File(repository, "$artifact/$versionName/$artifact-$versionName")
+        val pom = File(base.path + ".pom")
+        val metadata = File(base.path + ".module")
+        check(pom.isFile) { "Missing POM for $artifact at $pom" }
+        check(metadata.isFile) { "Missing Gradle module metadata for $artifact at $metadata" }
+        val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pom)
+        val root = xml.documentElement
+        check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
+            "Wrong groupId in the POM of $artifact"
+        }
+        check(root.getElementsByTagName("artifactId").item(0).textContent == artifact) {
+            "Wrong artifactId in the POM of $artifact"
+        }
+        val deps = root.getElementsByTagName("dependency")
+        val declared = (0 until deps.length).map { index ->
+            val dep = deps.item(index) as org.w3c.dom.Element
+            dep.getElementsByTagName("groupId").item(0).textContent to
+                dep.getElementsByTagName("artifactId").item(0).textContent
+        }
+        val optional = artifact in koinArtifacts
+        if (optional) {
+            val koinCoreJvm = koinCore.first to "koin-core-jvm"
+            check(koinCore in declared || koinCoreJvm in declared) {
+                "The POM of $artifact must depend on Koin, found $declared"
             }
-            val deps = root.getElementsByTagName("dependency")
-            val declared = (0 until deps.length).map { index ->
-                val dep = deps.item(index) as org.w3c.dom.Element
-                dep.getElementsByTagName("groupId").item(0).textContent to
-                    dep.getElementsByTagName("artifactId").item(0).textContent
+            check(declared.all { it.first in setOf(koinCore.first, "dev.brewkits", "org.jetbrains.kotlin") }) {
+                "$artifact must depend on Koin, Core and the Kotlin runtime only, found $declared"
             }
-            check(declared.any { it.first == "io.insert-koin" }) {
-                artifact + " must depend on Koin, found " + declared
-            }
-            check(declared.all { it.first in setOf("io.insert-koin", "dev.brewkits", "org.jetbrains.kotlin") }) {
-                artifact + " must depend on Koin, Core and the Kotlin runtime only - found " + declared
-            }
+        } else {
+            checkIsolation(pom.name, declared)
         }
 
-        // Koin appears only in the integration artifact: no other publication of this
-        // library may pull a DI container into an application that did not ask for one.
-        staging.get().asFile.listFiles()?.forEach { moduleDirectory ->
-            if (!moduleDirectory.isDirectory || moduleDirectory.name in koinArtifacts) return@forEach
-            val versionDirectory = File(moduleDirectory, versionName)
-            versionDirectory.listFiles { file -> file.name.endsWith(".pom") }?.forEach { pom ->
-                check(!pom.readText().contains("io.insert-koin")) {
-                    "Koin leaked into the publication " + pom.name
+        val model = groovy.json.JsonSlurper().parse(metadata) as Map<*, *>
+        val variants = model["variants"] as? List<*>
+        check(!variants.isNullOrEmpty()) { "No published variants in $metadata" }
+        var koinLibraries = 0
+        for (entry in variants) {
+            val variant = entry as Map<*, *>
+            val location = "${metadata.name} variant ${variant["name"]}"
+            fun coordinates(value: Any?): Pair<String, String> {
+                val reference = value as Map<*, *>
+                return reference["group"].toString() to reference["module"].toString()
+            }
+            val dependencies = (variant["dependencies"] as? List<*>).orEmpty().map(::coordinates)
+            val constraints = (variant["dependencyConstraints"] as? List<*>).orEmpty().map(::coordinates)
+            val redirect = variant["available-at"]?.let(::coordinates)
+            if (!optional) {
+                checkIsolation(location, dependencies + constraints + listOfNotNull(redirect))
+            } else if (redirect != null) {
+                check(redirect.first == "dev.brewkits" && redirect.second in koinArtifacts) {
+                    "$location must redirect to a Koin integration artifact, found $redirect"
                 }
+            } else if ((variant["attributes"] as? Map<*, *>)?.get("org.gradle.category") == "library") {
+                check(koinCore in dependencies) { "$location must depend on Koin, found $dependencies" }
+                koinLibraries++
             }
         }
+        check(!optional || koinLibraries > 0) { "No library variant in ${metadata.name} declares Koin" }
+    }
+}
+
+val verifyKoinPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify Koin isolation in the staged POMs and Gradle module metadata."
+    dependsOn(cleanKoinVerificationMetadata)
+    dependsOn(stagedPublicationProjects.map { "$it:publishAllPublicationsToMavenCentralLocalRepository" })
+    doLast {
+        verifyKoinArtifacts(koinVerificationStaging.get().asFile, koinVerificationVersion)
+    }
+}
+
+val verifyKoinPublicationSelfTest by tasks.registering {
+    group = "verification"
+    description = "Exercise Koin publication verification on isolated metadata fixtures."
+    dependsOn(verifyKoinPublication)
+    val versionName = koinVerificationVersion
+
+    doLast {
+        val pristine = koinVerificationStaging.get().asFile
+        verifyKoinArtifacts(pristine, versionName)
+        logger.lifecycle("Accepted the healthy optional Koin publication")
+
+        data class Scenario(val artifact: String, val message: String, val corrupt: (File) -> Unit)
+
+        val scenarios = listOf(
+            Scenario("kmpworkmanager-jvm-jvm", "Koin leaked") { metadata ->
+                val model = groovy.json.JsonSlurper().parse(metadata) as Map<*, *>
+                @Suppress("UNCHECKED_CAST")
+                val variants = model["variants"] as List<MutableMap<String, Any?>>
+                val runtime = variants.first { it["name"] == "jvmRuntimeElements-published" }
+                val dependencies = runtime["dependencies"] as List<*>
+                runtime["dependencies"] = dependencies + mapOf(
+                    "group" to "io.insert-koin",
+                    "module" to "koin-core",
+                    "version" to mapOf("requires" to "4.0.0")
+                )
+                metadata.writeText(groovy.json.JsonOutput.toJson(model))
+            },
+            Scenario("kmpworkmanager-koin-android", "must depend on Koin") { metadata ->
+                val model = groovy.json.JsonSlurper().parse(metadata) as Map<*, *>
+                @Suppress("UNCHECKED_CAST")
+                val variants = model["variants"] as List<MutableMap<String, Any?>>
+                variants.forEach { variant ->
+                    val dependencies = variant["dependencies"] as? List<*> ?: return@forEach
+                    variant["dependencies"] = dependencies.filterNot { (it as Map<*, *>)["group"] == "io.insert-koin" }
+                }
+                metadata.writeText(groovy.json.JsonOutput.toJson(model))
+            },
+            Scenario("kmpworkmanager-core-jvm", "Missing Gradle module metadata") { metadata ->
+                check(metadata.delete()) { "Could not prepare the missing metadata fixture" }
+            }
+        )
+        val missed = mutableListOf<String>()
+        scenarios.forEach { scenario ->
+            val fixture = temporaryDir.resolve(scenario.artifact)
+            fixture.deleteRecursively()
+            pristine.walkTopDown().filter { it.isFile && it.extension in setOf("pom", "module") }
+                .forEach { it.copyTo(File(fixture, it.relativeTo(pristine).path)) }
+            scenario.corrupt(File(fixture, "${scenario.artifact}/$versionName/${scenario.artifact}-$versionName.module"))
+            val failure = runCatching { verifyKoinArtifacts(fixture, versionName) }.exceptionOrNull()
+            if (failure == null) {
+                missed += scenario.artifact
+                logger.lifecycle("Incorrectly accepted broken metadata for " + scenario.artifact)
+            } else {
+                check(failure is IllegalStateException && failure.message.orEmpty().contains(scenario.message)) {
+                    "Rejected ${scenario.artifact} for the wrong reason: " + failure.message
+                }
+                logger.lifecycle("Rejected broken metadata for " + scenario.artifact + ": " + failure.message)
+            }
+        }
+        check(missed.isEmpty()) { "Koin publication check accepted broken metadata: " + missed.joinToString() }
     }
 }
 
@@ -743,15 +858,8 @@ val verifyMavenStaging by tasks.registering {
     dependsOn(verifyCorePublication)
     dependsOn(verifyJvmBackendPublication)
     dependsOn(verifyJvmBackendConsumer)
-    dependsOn(verifyKoinPublication)
+    dependsOn(verifyKoinPublicationSelfTest)
     dependsOn("testAndroidFacadePublicationVerification")
-    dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-koin:publishAllPublicationsToMavenCentralLocalRepository")
 
     outputs.upToDateWhen { false }
 
