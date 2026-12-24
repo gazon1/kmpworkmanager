@@ -1,7 +1,9 @@
 package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
@@ -25,6 +27,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -264,10 +267,45 @@ class UnsupportedSemanticsTest {
         val backend = TestBackend()
         val runtime = BackendRuntime.create(backend, emptyFactory)
         try {
-            val result = runtime.operations.enqueueChain(
-                BackendChainRequest("chain", listOf(listOf(dev.brewkits.kmpworkmanager.background.domain.TaskRequest("worker"))))
-            )
-            assertEquals(BackendResult.Unsupported(TASK_CHAINS), result)
+            val request = BackendChainRequest("chain", listOf(listOf(TaskRequest("worker"))))
+            assertEquals(BackendResult.Unsupported(TASK_CHAINS), runtime.operations.enqueueChain(request))
+            val invalid = runtime.operations.enqueueChain(request.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP))
+            assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(invalid).reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aFollowUpPolicyOnAChainIsRejectedBeforeDispatch() = runTest {
+        var dispatched = 0
+        val backend = object : TestBackend(setOf(TASK_CHAINS)) {
+            override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
+                dispatched++
+                return BackendResult.Success(ScheduleReceipt(request.id))
+            }
+        }
+        val runtime = BackendRuntime.create(backend, emptyFactory)
+        try {
+            val request = BackendChainRequest("chain", listOf(listOf(TaskRequest("worker"))))
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueueChain(request))
+
+            val result = runtime.operations.enqueueChain(request.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP))
+            assertEquals(1, dispatched, "The chain's follow-up policy reached the backend")
+            assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(result).reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aStandaloneFollowUpRequiresTheFollowUpCapability() = runTest {
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(backend, emptyFactory)
+        try {
+            val followUp = request().copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+            assertEquals(BackendResult.Unsupported(BackendCapability.FOLLOW_UP_SCHEDULING), runtime.operations.enqueue(followUp))
+            assertEquals(0, backend.enqueues)
         } finally {
             runtime.close()
         }

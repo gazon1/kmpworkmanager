@@ -171,6 +171,43 @@ class AndroidFollowUpPolicyTest {
     }
 
     @Test
+    fun `a periodic enqueue retains one follow-up and preserves the WorkManager schedule`() = runTest {
+        val id = "follow-up-android-periodic"
+        val trigger = TaskTrigger.Periodic(intervalMs = PERIODIC_INTERVAL_MS, runImmediately = false)
+        val workManager = WorkManager.getInstance(context)
+        assertEquals(
+            ScheduleResult.ACCEPTED,
+            scheduler.enqueue(id, trigger, "Sync", inputJson = "original")
+        )
+        val original = workManager.getWorkInfosForUniqueWorkFlow(id).first().single()
+        val running = original.id.toString()
+        assertTrue(coordinator().onExecutionStarted(id, running, immediate = false))
+
+        val changedCadence = trigger.copy(intervalMs = PERIODIC_INTERVAL_MS * 2)
+        assertEquals(
+            ScheduleResult.ACCEPTED,
+            scheduler.enqueue(id, changedCadence, "Sync", inputJson = "first", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+        )
+        val reserved = assertNotNull(coordinator().store.followUp(id))
+        assertEquals(
+            ScheduleResult.ACCEPTED,
+            scheduler.enqueue(id, trigger, "Sync", inputJson = "second", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+        )
+        assertEquals(reserved, coordinator().store.followUp(id))
+        assertEquals("first", reserved.task.inputJson)
+        assertTrue(executionWorks(id).isEmpty())
+
+        coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
+        assertEquals(reserved.executionId, executionWorks(id).single().id.toString())
+        assertNull(coordinator().store.followUp(id))
+        assertEquals("original", coordinator().store.registration(id)?.inputJson)
+        val scheduled = workManager.getWorkInfosForUniqueWorkFlow(id).first().single()
+        assertEquals(original.id, scheduled.id)
+        assertEquals(original.periodicityInfo, scheduled.periodicityInfo)
+        assertEquals(original.nextScheduleTimeMillis, scheduled.nextScheduleTimeMillis)
+    }
+
+    @Test
     fun `an enqueue against a task that is only waiting is coalesced into the pending execution`() = runTest {
         val id = "follow-up-android-2"
 

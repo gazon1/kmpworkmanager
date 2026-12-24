@@ -1,10 +1,14 @@
 package dev.brewkits.kmpworkmanager.jvm
 
+import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
+import dev.brewkits.kmpworkmanager.backend.BackendRejectedException
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
@@ -13,11 +17,13 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
@@ -90,24 +96,64 @@ class JvmFollowUpPolicyTest {
     )
 
     @Test
-    fun `an enqueue against a running task retains exactly one follow-up`() = runTest {
+    fun `follow up policy is rejected for a chain without changing its work`() = runTest {
+        val worker = ParkingWorker()
+        val backend = JvmBackend(scope = backgroundScope)
+        val runtime = BackendRuntime.create(backend, factoryOf(worker))
+        try {
+            val original = BackendChainRequest(
+                "chain", listOf(listOf(TaskRequest("Sync", "original")), listOf(TaskRequest("Sync", "next")))
+            )
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueueChain(original))
+            runCurrent()
+            assertTrue(worker.started.isCompleted)
+            val invalid = original.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+            val runtimeResult = runtime.operations.enqueueChain(invalid)
+            val directResult = backend.enqueueChain(invalid)
+            val legacyResult = assertFailsWith<BackendRejectedException> {
+                JvmTaskScheduler(runtime).beginWith(TaskRequest("Sync", "replacement"))
+                    .enqueue(original.id, invalid.policy)
+            }
+
+            worker.release.complete(Unit)
+            runCurrent()
+            assertEquals(listOf<String?>("original", "next"), worker.inputs)
+            assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(runtimeResult).reason)
+            assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(directResult).reason)
+            assertEquals(RejectionReason.INVALID_REQUEST, legacyResult.reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `an enqueue against a running periodic task retains exactly one follow-up`() = runTest {
+        checkSingleFollowUp(recurring())
+    }
+
+    @Test
+    fun `an enqueue against a running one-time task retains exactly one follow-up`() = runTest {
+        checkSingleFollowUp(recurring().copy(trigger = TaskTrigger.OneTime()))
+    }
+
+    private suspend fun TestScope.checkSingleFollowUp(request: BackendTaskRequest) {
         val worker = ParkingWorker()
         val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
         try {
-            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(recurring()))
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(request))
             runCurrent()
-            assertTrue(worker.started.isCompleted, "the recurring run did not start")
+            assertTrue(worker.started.isCompleted, "the original run did not start")
 
             // The task is running: the request is retained as the one follow-up.
             assertIs<BackendResult.Success<ScheduleReceipt>>(
                 runtime.operations.enqueue(
-                    recurring(input = "first", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+                    request.copy(inputJson = "first", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
                 )
             )
             // A second request while the follow-up is pending is coalesced into it.
             assertIs<BackendResult.Success<ScheduleReceipt>>(
                 runtime.operations.enqueue(
-                    recurring(input = "second", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+                    request.copy(inputJson = "second", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
                 )
             )
 
@@ -174,6 +220,50 @@ class JvmFollowUpPolicyTest {
             runCurrent()
 
             assertEquals(1, worker.inputs.size, "a cancelled task still ran its follow-up")
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a replacement drops the pending follow-up of the original task`() = runTest {
+        val worker = ParkingWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(recurring(input = "original")))
+            runCurrent()
+            assertTrue(worker.started.isCompleted)
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(recurring(input = "queued", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP))
+            )
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(recurring(input = "replacement")))
+            worker.release.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf<String?>("original", "replacement"), worker.inputs)
+            assertEquals(1, worker.peakConcurrency.get())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `closing the backend drops the pending follow-up`() = runTest {
+        val worker = ParkingWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(recurring(input = "original")))
+            runCurrent()
+            assertTrue(worker.started.isCompleted)
+            assertIs<BackendResult.Success<ScheduleReceipt>>(
+                runtime.operations.enqueue(recurring(input = "queued", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP))
+            )
+
+            runtime.close()
+            worker.release.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf<String?>("original"), worker.inputs)
         } finally {
             runtime.close()
         }

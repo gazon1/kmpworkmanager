@@ -1,5 +1,6 @@
 package dev.brewkits.kmpworkmanager.backend
 
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.ALLOW_WHILE_IDLE
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.BATTERY_CONSTRAINTS
@@ -28,6 +29,8 @@ import dev.brewkits.kmpworkmanager.backend.BackendCapability.TASK_TAGS
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.UNMETERED_NETWORK_CONSTRAINT
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.WINDOWED
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.WORKER_TYPE_CANCELLATION
+
+internal const val EXACT_FOLLOW_UP_UNSUPPORTED = "QUEUE_ONE_FOLLOW_UP is not supported for exact alarms"
 
 internal val androidBackendCapabilities = BackendCapabilities(setOf(
     CapabilitySupport(ONE_TIME, Guarantee.BEST_EFFORT, "WorkManager controls execution timing"),
@@ -88,8 +91,8 @@ internal val androidBackendCapabilities = BackendCapabilities(setOf(
     ),
     CapabilitySupport(
         FOLLOW_UP_SCHEDULING, Guarantee.GUARANTEED,
-        "Exactly one follow-up execution per task identity, started only after the running " +
-            "execution has physically exited"
+        "Standalone WorkManager tasks can retain one follow-up per identity, started only after " +
+            "the running execution has physically exited"
     )
 ))
 
@@ -98,6 +101,9 @@ internal fun androidTaskLimitation(request: BackendTaskRequest): BackendResult.U
         return if (request.constraints.allowWhileIdle) {
             BackendResult.Unsupported(ALLOW_WHILE_IDLE, "Only exact alarms support allowWhileIdle")
         } else null
+    }
+    if (request.policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP) {
+        return BackendResult.Unsupported(FOLLOW_UP_SCHEDULING, EXACT_FOLLOW_UP_UNSUPPORTED)
     }
     val unsupported = (request.requiredCapabilities() - setOf(EXACT_TIME, ALLOW_WHILE_IDLE)).firstOrNull()
         ?: return null

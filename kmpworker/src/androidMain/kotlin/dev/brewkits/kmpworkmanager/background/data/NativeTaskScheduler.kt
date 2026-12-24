@@ -12,6 +12,9 @@ import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
+import dev.brewkits.kmpworkmanager.backend.EXACT_FOLLOW_UP_UNSUPPORTED
+import dev.brewkits.kmpworkmanager.backend.validateChainPolicy
+import dev.brewkits.kmpworkmanager.backend.valueOrThrow
 import dev.brewkits.kmpworkmanager.background.domain.*
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
@@ -249,6 +252,11 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         tags: Set<String>,
         deadlineMs: Long?
     ): ScheduleResult {
+        if (trigger is TaskTrigger.Exact && policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP) {
+            Logger.w(LogTags.SCHEDULER, "Task '$id': $EXACT_FOLLOW_UP_UNSUPPORTED")
+            return ScheduleResult.REJECTED_OS_POLICY
+        }
+
         // Carries the standalone task's tags/deadline down the same path chain steps use,
         // so `enqueue(tags = ...)` and `TaskRequest(tags = ...)` are stamped identically.
         val taskMeta = TaskRequest(
@@ -301,7 +309,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // task, and a request that collides with a pending execution is coalesced into it.
         // The payload of the request that reserved the follow-up wins; a request that arrives
         // while that follow-up is pending is coalesced into it and changes nothing.
-        if (policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP && trigger !is TaskTrigger.Exact) {
+        if (policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP) {
             when (coordinator.handleEnqueueFollowUp(id, registered)) {
                 // The request is fully handled by the coordinator: it is the one pending
                 // follow-up of the task, or it is coalesced into a pending execution.
@@ -920,8 +928,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             ExistingPolicy.REPLACE,
             ExistingPolicy.UPDATE -> ExistingWorkPolicy.REPLACE
             ExistingPolicy.KEEP -> ExistingWorkPolicy.KEEP
-            // A chain is never run as a whole, so there is no follow-up to retain.
-            ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> ExistingWorkPolicy.REPLACE
+            ExistingPolicy.QUEUE_ONE_FOLLOW_UP -> checkNotNull(validateChainPolicy(policy)).valueOrThrow()
         }
 
         // Same KEEP pre-check as enqueue() — and it matters more here, because a chain builds

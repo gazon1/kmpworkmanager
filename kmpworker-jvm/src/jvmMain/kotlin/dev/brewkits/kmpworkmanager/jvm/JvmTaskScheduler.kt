@@ -10,6 +10,8 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.UnsupportedBackendCapabilityException
 import dev.brewkits.kmpworkmanager.backend.toRunNowOutcome
+import dev.brewkits.kmpworkmanager.backend.validateChainPolicy
+import dev.brewkits.kmpworkmanager.backend.valueOrThrow
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
@@ -146,6 +148,7 @@ class JvmTaskScheduler(
     override fun beginWith(tasks: List<TaskRequest>): TaskChain = TaskChain(this, tasks)
 
     override suspend fun enqueueChain(chain: TaskChain, id: String?, policy: ExistingPolicy) {
+        validateChainPolicy(policy)?.valueOrThrow()
         val steps = chain.getSteps()
         val chainId = id ?: steps.firstOrNull()?.firstOrNull()?.let { "chain-${it.workerClassName}" } ?: "chain"
         report(

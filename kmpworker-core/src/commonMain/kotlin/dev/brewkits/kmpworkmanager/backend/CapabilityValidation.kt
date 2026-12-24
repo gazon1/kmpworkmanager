@@ -68,7 +68,17 @@ fun BackendChainRequest.requiredCapabilities(): Set<BackendCapability> = buildSe
 }
 
 @InternalKmpWorkManagerApi
+fun validateChainPolicy(policy: ExistingPolicy): BackendResult.Rejected? =
+    if (policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP) {
+        BackendResult.Rejected(
+            RejectionReason.INVALID_REQUEST,
+            "QUEUE_ONE_FOLLOW_UP applies only to standalone tasks"
+        )
+    } else null
+
+@InternalKmpWorkManagerApi
 fun validateChainRequest(request: BackendChainRequest): BackendResult.Rejected? {
+    validateChainPolicy(request.policy)?.let { return it }
     if (request.id.isBlank() || request.steps.isEmpty() || request.steps.any { it.isEmpty() }) {
         return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Chain must have an id and non-empty steps")
     }

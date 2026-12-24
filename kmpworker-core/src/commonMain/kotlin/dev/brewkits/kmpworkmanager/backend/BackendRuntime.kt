@@ -616,8 +616,12 @@ internal class RuntimeImpl(
             backend.enqueue(request)
         }
 
-        override suspend fun enqueueChain(request: BackendChainRequest) = asyncCall(request.requiredCapabilities()) {
-            validateChainRequest(request) ?: backend.enqueueChain(request)
+        override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
+            val policyRejection = validateChainPolicy(request.policy)
+            val required = if (policyRejection == null) request.requiredCapabilities() else emptySet()
+            return asyncCall(required) {
+                policyRejection ?: validateChainRequest(request) ?: backend.enqueueChain(request)
+            }
         }
 
         override fun cancel(id: String) = syncCall(setOf(BackendCapability.TASK_CANCELLATION)) { backend.cancel(id) }

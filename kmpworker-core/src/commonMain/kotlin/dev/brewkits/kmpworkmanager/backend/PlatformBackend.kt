@@ -3,6 +3,8 @@ package dev.brewkits.kmpworkmanager.backend
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
@@ -36,8 +38,11 @@ data class BackendContext(
 @Suppress("TooManyFunctions") // The SPI/facade exposes independent operations on one interface.
 interface BackendOperations {
     suspend fun enqueue(request: BackendTaskRequest): BackendResult<ScheduleReceipt>
+
+    /** Schedules a chain. [ExistingPolicy.QUEUE_ONE_FOLLOW_UP] applies only to standalone tasks. */
+    @OptIn(InternalKmpWorkManagerApi::class)
     suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> =
-        BackendResult.Unsupported(BackendCapability.TASK_CHAINS)
+        validateChainPolicy(request.policy) ?: BackendResult.Unsupported(BackendCapability.TASK_CHAINS)
     fun cancel(id: String): BackendResult<Unit> = BackendResult.Unsupported(BackendCapability.TASK_CANCELLATION)
     fun cancelAll(): BackendResult<Unit> = BackendResult.Unsupported(BackendCapability.ALL_TASK_CANCELLATION)
     fun cancelByTag(tag: String): BackendResult<Unit> = BackendResult.Unsupported(BackendCapability.TAG_CANCELLATION)

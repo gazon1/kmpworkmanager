@@ -22,10 +22,12 @@ import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.RunNowDisposition
 import dev.brewkits.kmpworkmanager.backend.RunNowReceipt
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
+import dev.brewkits.kmpworkmanager.backend.validateChainPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
+import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
@@ -277,8 +279,10 @@ class JvmBackend(
         return BackendResult.Success(ScheduleReceipt(request.id))
     }
 
+    @OptIn(InternalKmpWorkManagerApi::class)
     override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
         notReady()?.let { return it }
+        validateChainPolicy(request.policy)?.let { return it }
         if (request.id.isBlank() || request.steps.isEmpty() || request.steps.any { it.isEmpty() }) {
             return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Chain must have an id and non-empty steps")
         }

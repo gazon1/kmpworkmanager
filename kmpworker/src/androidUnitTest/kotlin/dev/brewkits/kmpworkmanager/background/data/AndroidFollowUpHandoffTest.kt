@@ -499,6 +499,7 @@ class AndroidFollowUpHandoffTest {
             assertEquals(listOf(reservation.value, null), committed)
             assertEquals(ExecutionOutcome.Cancelled, coordinator.awaitExecution(reservation))
             assertNull(NativeExecutionStore(context).followUp(TASK_ID))
+            assertTrue(executionWorks(TASK_ID).isEmpty())
         } finally {
             releaseWrite.countDown()
             request.join()
