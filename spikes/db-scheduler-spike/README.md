@@ -15,7 +15,12 @@ any release artifact, and no shipped module depends on it or on db-scheduler.
 - Whether db-scheduler 17.x can run on **SQLite** (`fetch` polling strategy, no
   `select … for update`).
 - How the shipped Core SPI maps onto the engine: `BackendTaskRequest`, `TaskTrigger`,
-  `ExistingPolicy.KEEP / REPLACE / UPDATE`, and the suspending `BackendExecutionHost`.
+  `ExistingPolicy.KEEP / REPLACE / UPDATE / QUEUE_ONE_FOLLOW_UP`, and the suspending
+  `BackendExecutionHost`.
+- What the engine cannot express: `QUEUE_ONE_FOLLOW_UP` retains **one** additional execution
+  after the running one exits, but the engine has exactly one row per id and its primary key
+  forbids a second one. The spike therefore keeps the registration (the policy is KEEP at the
+  registration level) and does not model the retained follow-up.
 - What the engine does **not** provide: constraints, deadlines, tags, queries, task state,
   chains, history and the attempt counter.
 - Durability: committed work survives a real `kill -9`, and a handler killed mid-flight is
