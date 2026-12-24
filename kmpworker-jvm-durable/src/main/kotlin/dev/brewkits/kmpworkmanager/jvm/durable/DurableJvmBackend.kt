@@ -1,5 +1,6 @@
 package dev.brewkits.kmpworkmanager.jvm.durable
 
+import com.github.kagkarlsson.scheduler.task.CompletionHandler
 import dev.brewkits.kmpworkmanager.backend.BACKEND_SPI_MAJOR
 import dev.brewkits.kmpworkmanager.backend.BackendCapability
 import dev.brewkits.kmpworkmanager.backend.BackendCapabilities
@@ -290,6 +291,23 @@ class DurableJvmBackend(
 
     // ── Registration ───────────────────────────────────────────────────────────────
 
+    /**
+     * What a registration settled with.
+     *
+     * The outcome of a registration belongs to the **payload it wrote**: the coordination uses
+     * it to decide whether the execution of that payload may run. Two registrations of one work
+     * id that race each other are two different registrations, and the failure of one of them
+     * may not decide the fate of the other.
+     */
+    private class RegistrationSettlement(
+        /** The payload the scheduler row holds after the registration. */
+        var identity: DurableWorkPayload,
+        /** The registration that was replaced and has to be restored when this one failed. */
+        var previous: DurablePreviousRegistration? = null,
+        /** Whether the registration left the database in a consistent state. */
+        var outcome: DurableRegistrationOutcome = DurableRegistrationOutcome.INCONSISTENT
+    )
+
     override suspend fun enqueue(request: BackendTaskRequest): BackendResult<ScheduleReceipt> {
         notReady()?.let { return it }
         validateId(request.id, request.workerKey)?.let { return it }
@@ -334,22 +352,24 @@ class DurableJvmBackend(
         executionTime: Instant
     ): BackendResult<ScheduleReceipt> {
         val registration = registrationGate.begin(payload.workId)
-        var consistent = false
+        val settlement = RegistrationSettlement(payload)
         return try {
-            val result = registerNow(payload, executionTime)
+            val result = registerNow(payload, executionTime, settlement)
             // A rejected registration changed nothing: the registration that is in the database
             // is still the one its metadata describes. Only a failed registration leaves the
             // work item without the metadata that describes it.
-            consistent = result !is BackendResult.Failure
+            settlement.outcome = if (result is BackendResult.Failure) {
+                DurableRegistrationOutcome.INCONSISTENT
+            } else {
+                DurableRegistrationOutcome.CONSISTENT
+            }
             result
         } finally {
             registrationGate.complete(
                 registration,
-                if (consistent) {
-                    DurableRegistrationOutcome.CONSISTENT
-                } else {
-                    DurableRegistrationOutcome.INCONSISTENT
-                }
+                settlement.identity,
+                settlement.outcome,
+                settlement.previous
             )
         }
     }
@@ -358,7 +378,8 @@ class DurableJvmBackend(
     @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // One branch per existing-work policy.
     private suspend fun registerNow(
         payload: DurableWorkPayload,
-        executionTime: Instant
+        executionTime: Instant,
+        settlement: RegistrationSettlement
     ): BackendResult<ScheduleReceipt> {
         val scheduler = adapter ?: return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
         return try {
@@ -373,9 +394,12 @@ class DurableJvmBackend(
                         "which this backend does not own. The foreign registration was left untouched."
                 )
             }
-            val existing = store.schedulerRows().any {
+            // The row as it is right now: it is the snapshot the compensation of a failed
+            // registration gives back - its payload and its next run.
+            val previousRow = store.schedulerRows().firstOrNull {
                 it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == payload.workId
             }
+            val existing = previousRow != null
             // The write and the metadata update are two steps. The scheduler row is written
             // first - it is the authoritative queue - and the metadata follows in its own
             // transaction. A crash between the two leaves a registration without metadata, and
@@ -437,6 +461,10 @@ class DurableJvmBackend(
                     }
                 }
             }
+            // The identity of the registration is the payload the row really holds: the
+            // outcome of the registration belongs to it, and not to the intention of the
+            // caller.
+            settlement.identity = registeredPayload(payload)
             when (write) {
                 is DurableSchedulerAdapter.WriteResult.Written -> {
                     if (!keepMetadata) {
@@ -456,7 +484,25 @@ class DurableJvmBackend(
                                 // a claimed row belongs to the execution that is running, and
                                 // that execution removes it when it is done. The execution
                                 // does not run a worker: the registration did not commit.
-                                runCatching { store.deleteSchedulerRowIfNotPicked(payload.workId) }
+                                val current = currentPayloadOf(payload.workId)
+                                if (current != null && current != settlement.identity) {
+                                    // The row belongs to another registration: it is not
+                                    // removed, and the registration that owns it survives.
+                                    log(
+                                        Logger.Level.WARN,
+                                        "The registration of '${payload.workId}' failed and its " +
+                                            "row belongs to another registration; the row was left alone"
+                                    )
+                                } else if (current != null) {
+                                    runCatching { store.deleteSchedulerRowIfNotPicked(payload.workId) }
+                                }
+                            } else {
+                                // The registration replaced an existing one: the previous
+                                // registration has to survive the failure. It is given back -
+                                // its payload and its next run - unless the scheduler claimed the
+                                // row in the meantime: then the execution restores it when it
+                                // is done, and it runs no worker in the meantime.
+                                restorePreviousRegistration(payload, previousRow, settlement)
                             }
                             return BackendResult.Failure(cause)
                         }
@@ -512,6 +558,67 @@ class DurableJvmBackend(
         } ?: return requested
         return runCatching { DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8)) }
             .getOrDefault(requested)
+    }
+
+    /**
+     * Gives the previous registration back after a failed replacement.
+     *
+     * A failed replacement keeps the previous registration (ADR-003): its payload **and** its
+     * next run are the truth about what was registered before - a periodic registration that
+     * was restored with a recomputed schedule would move its cadence. The metadata of the work
+     * item still describes the previous registration - the failed write was rolled back - so
+     * the restored row and the metadata describe the same registration again.
+     *
+     * The row may not be written while the scheduler runs it: the engine refuses the write of a
+     * claimed row, and the row belongs to the execution that is running. That execution gives
+     * the previous registration back in its completion, and it runs no worker in the meantime.
+     */
+    private fun restorePreviousRegistration(
+        payload: DurableWorkPayload,
+        previousRow: DurableSchedulerRow?,
+        settlement: RegistrationSettlement
+    ) {
+        if (previousRow == null) return
+        val previousPayload = runCatching {
+            DurablePayloadCodec.decode(String(previousRow.taskData, Charsets.UTF_8))
+        }.getOrNull() ?: return
+        // The compensation is **conditional**: the previous registration is given back while
+        // the row still holds the registration that failed. A row that another registration
+        // owns in the meantime is not overwritten - that registration is the one that is in
+        // the database, and its metadata is the one that describes it.
+        val current = currentPayloadOf(payload.workId)
+        if (current != null && current != settlement.identity) {
+            log(
+                Logger.Level.WARN,
+                "The registration of '${payload.workId}' failed and its row belongs to another " +
+                    "registration; the previous registration was not written over it"
+            )
+            return
+        }
+        // The previous registration is the one that has to be given back: the execution of the
+        // failed registration restores it when the row belongs to that execution.
+        settlement.previous = DurablePreviousRegistration(
+            payload = previousPayload,
+            executionTimeMillis = previousRow.executionTimeMillis
+        )
+        val scheduler = adapter ?: return
+        when (scheduler.restoreRegistration(previousPayload, previousRow.executionTimeMillis)) {
+            DurableSchedulerAdapter.RestoreOutcome.Restored -> log(
+                Logger.Level.WARN,
+                "The registration of '${payload.workId}' failed; the previous registration " +
+                    "was given back"
+            )
+            DurableSchedulerAdapter.RestoreOutcome.CurrentlyExecuting -> log(
+                Logger.Level.WARN,
+                "The registration of '${payload.workId}' failed; the previous registration is " +
+                    "restored by the execution that claimed the row"
+            )
+            DurableSchedulerAdapter.RestoreOutcome.NotFound -> log(
+                Logger.Level.WARN,
+                "The registration of '${payload.workId}' failed and the previous registration " +
+                    "is gone: the work item was not registered again"
+            )
+        }
     }
 
     /**
@@ -821,6 +928,104 @@ class DurableJvmBackend(
     // ── The execution ───────────────────────────────────────────────────────────────
 
     /**
+     * Refuses to run a work item whose registration is not committed.
+     *
+     * A worker that runs without the bookkeeping that describes it has a side effect nobody
+     * asked for - and a registration that failed may even have been compensated away while the
+     * worker was already running. The work item is therefore reported as unresolved with its
+     * diagnostic, and the row of the registration is not left behind: a registration that may
+     * not run must not be claimed again.
+     *
+     * The bookkeeping of **another** registration is not touched: the diagnostic of this work
+     * item belongs to this work item, and the metadata of a work item that another registration
+     * owns is not this one's to write. The row of another registration is not removed either -
+     * it belongs to that registration.
+     */
+    private fun refuseToRun(
+        payload: DurableWorkPayload,
+        meta: DurableMetaRow?,
+        row: DurableSchedulerRow?,
+        rowPayload: DurableWorkPayload?,
+        registration: DurableRegistrationState?,
+        failed: Boolean
+    ): DurableExecution {
+        val reason = refusalReason(payload, meta, rowPayload, failed)
+        markUnresolved(
+            payload = payload,
+            meta = meta,
+            reason = reason,
+            removeRegistration = false,
+            updateMetadata = ownsMetadata(payload, meta, rowPayload, registration)
+        )
+        return DurableExecution(completionAfterRefusal(payload, row, rowPayload, registration))
+    }
+
+    /** Why the work item was not run. */
+    private fun refusalReason(
+        payload: DurableWorkPayload,
+        meta: DurableMetaRow?,
+        rowPayload: DurableWorkPayload?,
+        failed: Boolean
+    ): String = when {
+        failed ->
+            "The registration of '${payload.workId}' did not commit its metadata; " +
+                "the work was not run"
+        meta == null ->
+            "The registration of '${payload.workId}' has no metadata; the work was not run"
+        rowPayload != null && rowPayload != payload ->
+            "The registration of '${payload.workId}' was replaced by another one; " +
+                "the work was not run"
+        else ->
+            "The metadata of '${payload.workId}' describes another registration; " +
+                "the work was not run"
+    }
+
+    /**
+     * Whether the metadata of the work item belongs to this registration.
+     *
+     * The metadata of a work item that another registration owns is not this one's to write -
+     * it belongs to that registration.
+     */
+    private fun ownsMetadata(
+        payload: DurableWorkPayload,
+        meta: DurableMetaRow?,
+        rowPayload: DurableWorkPayload?,
+        registration: DurableRegistrationState?
+    ): Boolean {
+        val foreign = rowPayload != null && rowPayload != payload
+        val restored = registration?.previous != null
+        val describes = meta == null || meta.workerKey == payload.workerKey
+        return !restored && !foreign && describes
+    }
+
+    /**
+     * What the engine is told after the work item was refused.
+     *
+     * The row of a registration that may not run is removed, so that it is not claimed again.
+     * The row of **another** registration is left alone: it belongs to that registration.
+     */
+    private fun completionAfterRefusal(
+        payload: DurableWorkPayload,
+        row: DurableSchedulerRow?,
+        rowPayload: DurableWorkPayload?,
+        registration: DurableRegistrationState?
+    ): CompletionHandler<DurableWorkPayload> {
+        val previous = registration?.previous
+        if (previous != null) {
+            // The previous registration is given back: the row keeps the work id, and the
+            // registration that was there before is in the database again.
+            return rescheduleWithCompletion(previous.payload, previous.executionTimeMillis)
+        }
+        if (row == null || rowPayload == null || rowPayload == payload) {
+            // The row belongs to this registration: it is removed, so that it is not claimed
+            // again.
+            return removeCompletion()
+        }
+        // The row belongs to another registration: it is left alone.
+        return rescheduleWithCompletion(rowPayload, row.executionTimeMillis)
+    }
+
+    /**
      * Runs one claimed registration.
      *
      * The policy decisions live here: the retry decision, the backoff, the terminal state and
@@ -839,21 +1044,28 @@ class DurableJvmBackend(
         // registration here: a worker that runs in that window has its side effect without the
         // bookkeeping that describes it - and a registration that failed may even be compensated
         // away while the worker is already running.
-        val registration = registrationGate.await(payload.workId)
+        val registration = registrationGate.await(payload.workId, payload)
         val meta = store.metaOf(payload.workId)
-        if (registration == DurableRegistrationOutcome.INCONSISTENT || meta == null) {
-            // The work item may not run: the metadata that describes it is missing, or the
-            // registration that wrote it did not commit. The work item is reported as unresolved
-            // with its diagnostic, and the registration is removed - a registration that may not
-            // run must not be claimed again.
-            val reason = if (registration == DurableRegistrationOutcome.INCONSISTENT) {
-                "The registration of '${payload.workId}' did not commit its metadata; " +
-                    "the work was not run"
-            } else {
-                "The registration of '${payload.workId}' has no metadata; the work was not run"
-            }
-            markUnresolved(payload, meta, reason, removeRegistration = false)
-            return DurableExecution(removeCompletion())
+        // The row as it is right now: the execution belongs to the registration the row holds.
+        val row = store.schedulerRows().firstOrNull {
+            it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == payload.workId
+        }
+        val rowPayload = row?.let { registered ->
+            runCatching { DurablePayloadCodec.decode(String(registered.taskData, Charsets.UTF_8)) }
+                .getOrNull()
+        }
+        // The work item may not run when the registration of this payload did not commit, when
+        // the metadata does not describe it, or when the row belongs to another registration.
+        // The worker would run with a bookkeeping that is not its own.
+        val failed = registration?.outcome == DurableRegistrationOutcome.INCONSISTENT
+        val describes = meta != null &&
+            meta.workerKey == payload.workerKey &&
+            meta.payloadVersion == payload.schemaVersion
+        val foreign = rowPayload != null && rowPayload != payload
+        val unexplained = meta == null || !describes
+        val refused = failed || unexplained || foreign
+        if (refused) {
+            return refuseToRun(payload, meta, row, rowPayload, registration, failed)
         }
         val now = config.clock.millis()
         val attempt = meta.attempt
@@ -1565,7 +1777,8 @@ class DurableJvmBackend(
         payload: DurableWorkPayload,
         meta: DurableMetaRow?,
         reason: String,
-        removeRegistration: Boolean
+        removeRegistration: Boolean,
+        updateMetadata: Boolean = true
     ) {
         val now = config.clock.millis()
         store.transaction { connection ->
@@ -1579,17 +1792,19 @@ class DurableJvmBackend(
             if (removeRegistration) {
                 store.deleteSchedulerRow(connection, payload.workId)
             }
-            if (meta == null) {
-                store.upsertMetadata(connection, payload, DurableWorkState.UNRESOLVED)
+            if (updateMetadata) {
+                if (meta == null) {
+                    store.upsertMetadata(connection, payload, DurableWorkState.UNRESOLVED)
+                }
+                store.updateMeta(
+                    connection = connection,
+                    workId = payload.workId,
+                    state = DurableWorkState.UNRESOLVED,
+                    unresolvedReason = reason,
+                    finishedAt = now,
+                    now = now
+                )
             }
-            store.updateMeta(
-                connection = connection,
-                workId = payload.workId,
-                state = DurableWorkState.UNRESOLVED,
-                unresolvedReason = reason,
-                finishedAt = now,
-                now = now
-            )
         }
         log(Logger.Level.WARN, "The work item '${payload.workId}' is unresolved: $reason")
     }

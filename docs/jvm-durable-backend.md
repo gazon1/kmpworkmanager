@@ -114,11 +114,14 @@ a false success.
   claimed in the meantime is not removed by the compensation - it belongs to the execution that
   is running, and that execution removes it when it is done. That execution runs **no** worker:
   the registration did not commit its metadata.
-- A **replacement** whose metadata write failed is **not** compensated: the previous
-  registration survives, the recovery reconciles the metadata, and the caller gets a failure.
-  A replacement that the scheduler claimed in the meantime runs **no** worker either: its
-  metadata does not describe the registration any more, so the work item is reported as
-  unresolved.
+- A **replacement** whose metadata write failed is **compensated** too: the previous
+  registration is given back - its payload **and** its next run time, because a periodic
+  registration that came back with a recomputed schedule would move its cadence - and the
+  caller gets a failure. The compensation is conditional: a row that another registration
+  owns in the meantime is not written over, that registration survives instead.
+  A replacement that the scheduler claimed in the meantime runs **no** worker either: the row
+  belongs to the execution that is running, and that execution gives the previous
+  registration back in its completion. The work item is reported as unresolved.
 
 ### The existing-work policies
 
@@ -199,7 +202,10 @@ The window between them is real, and the consequences are bounded like this:
   whose metadata is not written yet. The execution of such a claim **waits** for the
   registration of its work id: the worker runs only after the metadata of that registration was
   committed, and a registration that failed commits no worker at all - its work item is reported
-  as unresolved. The window that is left is the death of the process between the two writes: the
+  as unresolved. The registrations of one work id are **serialized**, and the outcome of a
+  registration belongs to the **payload** it wrote: a registration that failed never decides the
+  fate of another registration of the same work id, and the registrations of different work ids
+  never wait for each other. The window that is left is the death of the process between the two writes: the
   row survives without its metadata, and the bookkeeping of a run that was never started - the
   state, the attempt counter and the chain checkpoint - is lost. The registration is not lost:
   the payload of the row is the whole truth about what was registered.

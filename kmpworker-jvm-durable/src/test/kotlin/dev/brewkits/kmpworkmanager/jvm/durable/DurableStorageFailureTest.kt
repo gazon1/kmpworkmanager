@@ -377,4 +377,279 @@ class DurableStorageFailureTest {
         assertIs<BackendResult.Success<ScheduleReceipt>>(next, "the registration after the cancelled one failed: $next")
         awaitCondition(description = "the worker to run") { host.countOf("work-2") == 1 }
     }
+
+    // ── The compensation of a failed replacement ──────────────────────────────────
+
+    /** The scheduler row of a work item, or null when there is none. */
+    private fun rowOf(workId: String): DurableSchedulerRow? =
+        store.schedulerRows().firstOrNull {
+            it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == workId
+        }
+
+    /** The registration a scheduler row holds. */
+    private fun payloadOf(row: DurableSchedulerRow): DurableWorkPayload =
+        DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8))
+
+    /**
+     * A failed replacement keeps the previous registration - its payload **and** its next run.
+     *
+     * The failure has to happen **after** the scheduler row was replaced: the row of the new
+     * registration is written first, the metadata follows in its own transaction. A failure at
+     * the first statement would leave the old row untouched and would prove nothing.
+     */
+    @Test
+    fun `a failed replacement gives the previous registration back`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+
+        backend.enqueue(
+            oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000, inputJson = "{\"v\":1}")
+        ).value()
+        val before = rowOf("work-1")!!
+
+        gate.enabled = true
+        gate.failTheWrite = true
+        val replacement = async(Dispatchers.IO) {
+            backend.enqueue(
+                oneTime(
+                    "work-1",
+                    workerKey = "worker-b",
+                    delayMillis = 60_000,
+                    inputJson = "{\"v\":2}",
+                    policy = ExistingPolicy.REPLACE
+                )
+            )
+        }
+        try {
+            assertTrue(
+                gate.awaitReached(),
+                "the metadata write of the replacement did not reach the gate"
+            )
+        } finally {
+            gate.release()
+        }
+        val result = replacement.await()
+        assertIs<BackendResult.Failure>(result, "the failed replacement was a success: $result")
+
+        val after = rowOf("work-1")
+        assertNotNull(after, "the failed replacement lost the previous registration")
+        assertEquals(
+            payloadOf(before),
+            payloadOf(after!!),
+            "the failed replacement left the payload of the new registration in the row"
+        )
+        assertEquals(
+            before.executionTimeMillis,
+            after.executionTimeMillis,
+            "the failed replacement did not give the previous next run back"
+        )
+        assertEquals(
+            "worker-a",
+            store.metaOf("work-1")?.workerKey,
+            "the metadata describes another registration than the one in the database"
+        )
+        assertEquals(0, host.countOf("work-1"), "a worker ran although the replacement did not commit")
+    }
+
+    /**
+     * The scheduler claimed the replaced row before the metadata of the replacement was
+     * committed. The worker of the new registration may not run - and the previous
+     * registration has to survive the claim.
+     */
+    @Test
+    fun `a failed replacement after the claim does not run the worker of the new registration`() =
+        runBlocking {
+            val gate = MetadataWriteGate(dataSource)
+            val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+            val host = RecordingHost()
+            backend.start(host)
+
+            backend.enqueue(
+                oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000, inputJson = "{\"v\":1}")
+            ).value()
+            val before = rowOf("work-1")!!
+
+            gate.enabled = true
+            gate.failTheWrite = true
+            // The replacement is due at once: the scheduler claims it while its metadata is
+            // still being written.
+            val replacement = async(Dispatchers.IO) {
+                backend.enqueue(
+                    oneTime(
+                        "work-1",
+                        workerKey = "worker-b",
+                        delayMillis = 0,
+                        inputJson = "{\"v\":2}",
+                        policy = ExistingPolicy.REPLACE
+                    )
+                )
+            }
+            try {
+                assertTrue(
+                    gate.awaitReached(),
+                    "the metadata write of the replacement did not reach the gate"
+                )
+                awaitCondition(description = "the scheduler to claim the replaced registration") {
+                    rowOf("work-1")?.picked == true
+                }
+            } finally {
+                gate.release()
+            }
+            val result = replacement.await()
+            assertIs<BackendResult.Failure>(result, "the failed replacement was a success: $result")
+
+            // The previous registration is given back - the row keeps the work id and holds
+            // the payload and the next run of the registration that was there before.
+            awaitCondition(description = "the previous registration to be given back") {
+                val row = rowOf("work-1")
+                row != null &&
+                    payloadOf(row).workerKey == "worker-a" &&
+                    row.executionTimeMillis == before.executionTimeMillis
+            }
+            assertEquals(
+                0,
+                host.countOf("work-1"),
+                "the worker of the failed replacement ran"
+            )
+            assertEquals(
+                "worker-a",
+                store.metaOf("work-1")?.workerKey,
+                "the metadata describes another registration than the one in the database"
+            )
+        }
+
+    /**
+     * A registration that failed may not destroy the registration that came after it.
+     *
+     * The first registration of the work id is held at the boundary of its metadata write, the
+     * second one starts while it is pending. One work id has one registration at a time, and the
+     * failure of the first one may not take the second one with it.
+     */
+    @Test
+    fun `a failed registration does not destroy the registration that came after it`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+        gate.failTheWrite = true
+
+        val first = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000))
+        }
+        assertTrue(gate.awaitReached(), "the metadata write of the first registration did not reach the gate")
+
+        val second = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", workerKey = "worker-b", delayMillis = 60_000))
+        }
+
+        // One work id has one registration at a time: the second registration may not write
+        // the row while the first one is in flight. The wait is bounded - it gives the second
+        // registration its chance and reports what it did.
+        val concurrent = try {
+            awaitConditionOrFalse(
+                timeoutMillis = 3_000,
+                description = "the second registration to write the row"
+            ) {
+                rowOf("work-1")?.let { payloadOf(it).workerKey } == "worker-b"
+            }
+        } finally {
+            // The write continues in any case: a failed assertion must not leave the
+            // registration of the test behind.
+            gate.release()
+        }
+        assertFalse(
+            concurrent,
+            "the second registration wrote the row while the first one was in flight"
+        )
+
+        val firstResult = first.await()
+        assertIs<BackendResult.Failure>(firstResult, "the failed registration was a success: $firstResult")
+        val secondResult = second.await()
+        assertIs<BackendResult.Success<ScheduleReceipt>>(
+            secondResult,
+            "the registration that came after the failed one failed: $secondResult"
+        )
+
+        val row = rowOf("work-1")
+        assertNotNull(row, "the failed registration destroyed the registration that came after it")
+        assertEquals(
+            "worker-b",
+            payloadOf(row!!).workerKey,
+            "the row does not hold the registration that came after the failed one"
+        )
+        assertEquals(
+            "worker-b",
+            store.metaOf("work-1")?.workerKey,
+            "the metadata describes another registration than the one in the database"
+        )
+        assertEquals(0, host.countOf("work-1"), "a worker ran although the registration did not commit")
+    }
+
+    /**
+     * A worker may not run when the scheduler claims the row **after** the registration that
+     * wrote it settled.
+     *
+     * The execution of a registration that did not commit has to fail closed, even when it
+     * finds no registration in flight: the outcome of the registration belongs to the
+     * registration, not to the moment the execution looks for it. The replacement is due in a
+     * moment, so the scheduler claims its row long after the registration settled.
+     */
+    @Test
+    fun `a worker does not run when the scheduler claims the row after the registration settled`() =
+        runBlocking {
+            val gate = MetadataWriteGate(dataSource)
+            val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+            val host = RecordingHost()
+            backend.start(host)
+
+            backend.enqueue(
+                oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000)
+            ).value()
+
+            // The replacement is due shortly: the scheduler claims its row after the
+            // registration settled, so the execution finds no registration in flight.
+            val dueInMillis = 500L
+            val dueAt = System.currentTimeMillis() + dueInMillis
+            gate.enabled = true
+            gate.failTheWrite = true
+            val replacement = async(Dispatchers.IO) {
+                backend.enqueue(
+                    oneTime(
+                        "work-1",
+                        workerKey = "worker-b",
+                        delayMillis = dueInMillis,
+                        policy = ExistingPolicy.REPLACE
+                    )
+                )
+            }
+            assertTrue(
+                gate.awaitReached(),
+                "the metadata write of the replacement did not reach the gate"
+            )
+            gate.release()
+            val result = replacement.await()
+            assertIs<BackendResult.Failure>(result, "the failed replacement was a success: $result")
+
+            // The scheduler polls every few dozen milliseconds: the row of the failed
+            // registration was due at `dueAt`, so the scheduler had its chance to claim it.
+            val window = (dueAt + 2_000) - System.currentTimeMillis()
+            val ran = awaitConditionOrFalse(
+                timeoutMillis = window,
+                description = "the worker of the failed replacement to run"
+            ) {
+                host.countOf("work-1") > 0
+            }
+            assertFalse(
+                ran,
+                "the worker of the failed replacement ran although its registration did not commit"
+            )
+            assertEquals(
+                "worker-a",
+                store.metaOf("work-1")?.workerKey,
+                "the metadata describes another registration than the one in the database"
+            )
+        }
 }

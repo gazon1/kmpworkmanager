@@ -91,9 +91,13 @@ connections**; no transaction can span both. The protocol that keeps them consis
 - The **commit that makes an enqueue successful is the commit of the registration itself**; the
   receipt is returned only after it. A metadata write that fails after a *fresh* registration
   was committed is **compensated**: the row is removed again, so a failed enqueue leaves
-  nothing behind. A metadata write that fails after a *replacement* is **not** compensated:
-  removing the row would lose the work item that was already committed, and the recovery
-  reconciles the metadata instead.
+  nothing behind. A metadata write that fails after a *replacement* is **not** compensated
+  by removing the row: that would lose the work item that was already committed. The
+  replacement instead **gives the previous registration back** - its payload and its next run
+  time are written into the row again, and the metadata of the work item still describes it,
+  because the failed write was rolled back. A row that the engine claimed in the meantime
+  belongs to the execution that is running: that execution gives the previous registration
+  back in its completion, and it runs no worker.
 - A **failed `REPLACE` keeps the previous registration**: the payload and the schedule of the
   old registration survive a failed replacement, and the caller gets a failure, not a receipt.
 

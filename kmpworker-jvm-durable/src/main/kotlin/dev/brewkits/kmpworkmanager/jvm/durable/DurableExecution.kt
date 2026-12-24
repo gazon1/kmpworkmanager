@@ -48,3 +48,22 @@ internal fun rescheduleAtCompletion(epochMillis: Long): CompletionHandler<Durabl
     CompletionHandler { complete, operations ->
         operations.reschedule(complete, Instant.ofEpochMilli(epochMillis))
     }
+
+/**
+ * The completion of a registration that keeps its row but writes another payload into it.
+ *
+ * The engine owns the row of a running execution, and it removes the row when the execution is
+ * over. A registration that may not run - or a row that belongs to another registration - must
+ * not be removed: the completion writes the payload and the next run of the registration that
+ * the row is supposed to hold, and the row stays.
+ *
+ * @param payload the payload the row has to hold when the execution is over.
+ * @param executionTimeMillis the next run of that registration, in epoch millis.
+ */
+internal fun rescheduleWithCompletion(
+    payload: DurableWorkPayload,
+    executionTimeMillis: Long
+): CompletionHandler<DurableWorkPayload> =
+    CompletionHandler { complete, operations ->
+        operations.reschedule(complete, Instant.ofEpochMilli(executionTimeMillis), payload)
+    }

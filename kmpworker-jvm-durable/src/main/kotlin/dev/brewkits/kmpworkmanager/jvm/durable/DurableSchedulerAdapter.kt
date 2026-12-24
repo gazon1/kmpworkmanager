@@ -186,6 +186,52 @@ internal class DurableSchedulerAdapter(
     }
 
     /**
+     * The outcome of the compensation that gives a replaced registration back.
+     *
+     * The compensation is the counterpart of [reschedule]: it writes the payload and the next
+     * run of the registration that was replaced, so that a failed replacement leaves the
+     * previous registration in the database.
+     */
+    internal sealed interface RestoreOutcome {
+        /** The previous registration is in the database again. */
+        data object Restored : RestoreOutcome
+
+        /**
+         * The scheduler claimed the row: the row belongs to the execution that is running, and
+         * that execution gives the previous registration back when it is done.
+         */
+        data object CurrentlyExecuting : RestoreOutcome
+
+        /** The registration is gone: there is nothing to restore. */
+        data object NotFound : RestoreOutcome
+    }
+
+    /**
+     * Gives the registration of a work item back: its payload and its next run are written
+     * again.
+     *
+     * The engine refuses to write a registration that it claimed in the meantime - the row
+     * belongs to the execution that is running. The caller restores it there, in the completion
+     * of that execution, instead of overwriting the row behind the engine's back.
+     */
+    @Suppress("SwallowedException") // The type of the exception is the decision.
+    fun restoreRegistration(
+        payload: DurableWorkPayload,
+        executionTimeMillis: Long
+    ): RestoreOutcome = try {
+        scheduler.reschedule(
+            TaskInstanceId.of(WORK_TASK, payload.workId),
+            Instant.ofEpochMilli(executionTimeMillis),
+            payload
+        )
+        RestoreOutcome.Restored
+    } catch (notFound: TaskInstanceNotFoundException) {
+        RestoreOutcome.NotFound
+    } catch (running: TaskInstanceCurrentlyExecutingException) {
+        RestoreOutcome.CurrentlyExecuting
+    }
+
+    /**
      * Writes the payload of an existing registration without touching its schedule.
      *
      * The next execution time of a periodic registration belongs to the scheduler: it moves

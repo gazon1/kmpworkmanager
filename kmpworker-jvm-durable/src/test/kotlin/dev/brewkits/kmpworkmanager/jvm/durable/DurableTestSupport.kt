@@ -520,6 +520,26 @@ internal fun awaitCondition(
     }
 }
 
+/**
+ * Waits up to [timeoutMillis] until [condition] holds and reports whether it held.
+ *
+ * A **negative** assertion - "this must not happen" - cannot wait for a condition that is
+ * expected to stay false: it can only give the other side a fair chance to happen and then
+ * report what it saw. The wait is bounded, so the test never hangs.
+ */
+internal fun awaitConditionOrFalse(
+    timeoutMillis: Long = 10_000,
+    description: String = "the condition",
+    condition: () -> Boolean
+): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMillis
+    while (System.currentTimeMillis() < deadline) {
+        if (condition()) return true
+        Thread.sleep(20)
+    }
+    return condition()
+}
+
 /** The directory of the test databases. */
 internal fun workDirectory(): File {
     val configured = System.getProperty("durable.workDir")

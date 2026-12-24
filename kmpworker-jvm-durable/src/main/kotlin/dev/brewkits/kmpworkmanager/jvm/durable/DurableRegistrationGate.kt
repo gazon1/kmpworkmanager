@@ -18,6 +18,25 @@ internal enum class DurableRegistrationOutcome {
 }
 
 /**
+ * The registration that was in the database before the one that failed.
+ *
+ * A failed replacement has to give the previous registration back: its payload **and** its
+ * next run are the truth about what was registered before - a periodic registration that is
+ * restored with a recomputed schedule would move its cadence.
+ */
+internal data class DurablePreviousRegistration(
+    val payload: DurableWorkPayload,
+    val executionTimeMillis: Long
+)
+
+/** What the gate knows about a registration that settled. */
+internal data class DurableRegistrationState(
+    val outcome: DurableRegistrationOutcome,
+    /** The registration that has to be restored, when the failed one replaced it. */
+    val previous: DurablePreviousRegistration? = null
+)
+
+/**
  * The coordination between the registration of a work item and the execution it may trigger.
  *
  * ## The window it closes
@@ -37,31 +56,53 @@ internal enum class DurableRegistrationOutcome {
  * A registration announces itself **before** its row becomes visible to the scheduler, and it
  * closes the announcement when its metadata is committed - or when the registration failed. An
  * execution waits at the gate until no registration of its work id is in flight, and it runs a
- * worker only when the registration committed.
+ * worker only when the registration of **its own payload** committed.
  *
- * Every registration carries **its own** outcome: the completion of one registration never
- * resolves the wait of another one. An execution that waits collects the outcomes of all the
- * registrations it waited for, and it fails closed when one of them did not commit.
+ * The outcome belongs to the **payload of the registration**, not to the work id: two
+ * registrations of one work id that race each other are two different registrations, and the
+ * failure of one of them may not decide the fate of the other. The outcome is published in the
+ * same critical section that removes the registration from the pending set, so an execution can
+ * never see an empty pending set before the outcome of the registration is published.
+ *
+ * The registrations of one work id are **serialized**: a registration waits for the previous
+ * registration of the same work id, so that the compensation of a failed registration cannot
+ * touch the row of a registration that came after it. Registrations of different work ids never
+ * wait for each other.
  *
  * The gate is **local**: it lives in the backend instance, it is not persisted and it does not
  * survive a restart. It does not have to: a registration that was interrupted by the death of
  * the process is reconciled by the recovery, not by the gate.
- *
- * The gate is **per work id**: a registration of one work item never holds the registration of
- * another one, and it never blocks the execution of another work item.
  */
 internal class DurableRegistrationGate {
 
     /** One registration in flight. */
     class Registration internal constructor(internal val workId: String) {
-        /** How this registration ended. The waiters of the work id are released by it. */
-        internal val outcome: CompletableDeferred<DurableRegistrationOutcome> = CompletableDeferred()
+        /** Completed when the registration settled - whatever its outcome was. */
+        internal val settled = CompletableDeferred<Unit>()
+    }
+
+    private companion object {
+        /** How many settled registrations of one work id are remembered. */
+        const val REMEMBERED_PER_WORK_ID = 8
+
+        /** How many work ids are remembered at the same time. */
+        const val REMEMBERED_WORK_IDS = 64
     }
 
     private val lock = Any()
 
     /** The registrations that are in flight, per work id. */
     private val pending = mutableMapOf<String, MutableList<Registration>>()
+
+    /**
+     * What the settled registrations left behind, per work id and per payload.
+     *
+     * The memory of the gate is bounded: the oldest work id is forgotten when too many of them
+     * are remembered. A forgotten outcome is not a problem - an execution that finds no outcome
+     * decides with the metadata and the row of the registration, and it fails closed when they
+     * do not describe it.
+     */
+    private val settled = LinkedHashMap<String, LinkedHashMap<DurableWorkPayload, DurableRegistrationState>>()
 
     /** How many executions wait at the gate right now. */
     private var waiting = 0
@@ -72,66 +113,107 @@ internal class DurableRegistrationGate {
      * The announcement happens **before** the row becomes visible to the scheduler: an
      * execution that is called for the row waits for this registration, and it never sees a
      * registration that has not announced itself.
+     *
+     * The registration waits for the previous registration of the same work id: one work id has
+     * one registration at a time, and the compensation of a failed registration may not touch
+     * the row of the registration that follows it.
      */
-    fun begin(workId: String): Registration {
-        val registration = Registration(workId)
-        synchronized(lock) {
-            pending.getOrPut(workId) { mutableListOf() } += registration
+    suspend fun begin(workId: String): Registration {
+        while (true) {
+            var waitFor: CompletableDeferred<Unit>? = null
+            val registration = Registration(workId)
+            synchronized(lock) {
+                val registrations = pending.getOrPut(workId) { mutableListOf() }
+                if (registrations.isEmpty()) {
+                    registrations += registration
+                } else {
+                    waitFor = registrations.first().settled
+                }
+            }
+            if (waitFor == null) return registration
+            waitFor.await()
         }
-        return registration
     }
 
     /**
-     * Closes the registration and releases the executions that wait for it.
+     * Closes the registration and publishes its outcome.
      *
-     * The registration is removed from the pending set even when its completion fails: a gate
-     * that keeps a registration forever would block every later execution of the work id.
+     * The outcome and the removal from the pending set happen in **one** critical section: an
+     * execution that finds an empty pending set therefore always finds the published outcome
+     * of the registration it waited for.
+     *
+     * @param identity the payload the registration wrote into the scheduler row. The outcome
+     * belongs to this payload: a callback of another payload is not decided by it.
+     * @param previous the registration that was replaced and has to be restored, when the
+     * registration of [identity] failed.
      */
-    fun complete(registration: Registration, outcome: DurableRegistrationOutcome) {
+    fun complete(
+        registration: Registration,
+        identity: DurableWorkPayload,
+        outcome: DurableRegistrationOutcome,
+        previous: DurablePreviousRegistration? = null
+    ) {
         synchronized(lock) {
             val registrations = pending[registration.workId]
             registrations?.remove(registration)
             if (registrations != null && registrations.isEmpty()) {
                 pending.remove(registration.workId)
             }
+            val states = settled.getOrPut(registration.workId) { LinkedHashMap() }
+            states[identity] = DurableRegistrationState(outcome, previous)
+            if (previous != null) {
+                // The previous registration is in the database again: it may run, and its
+                // metadata is the one that describes it.
+                states[previous.payload] =
+                    DurableRegistrationState(DurableRegistrationOutcome.CONSISTENT)
+            }
+            while (states.size > REMEMBERED_PER_WORK_ID) {
+                states.remove(states.keys.first())
+            }
+            while (settled.size > REMEMBERED_WORK_IDS) {
+                settled.remove(settled.keys.first())
+            }
         }
-        registration.outcome.complete(outcome)
+        registration.settled.complete(Unit)
     }
 
     /**
-     * Waits until no registration of [workId] is in flight and reports what the registrations
-     * did.
+     * Waits until no registration of [workId] is in flight and reports what the registration of
+     * [payload] did.
      *
      * The wait covers the whole window between the write of the scheduler row and the commit of
      * the metadata - and nothing else: the gate is released as soon as the metadata is
      * committed, so it never serialises the execution of the worker itself.
+     *
+     * @return the state of the registration of [payload], or `null` when this build did not
+     * register that payload - a registration of an earlier process, or one that the recovery
+     * reconciled.
      */
-    suspend fun await(workId: String): DurableRegistrationOutcome {
-        var failed = false
+    suspend fun await(workId: String, payload: DurableWorkPayload): DurableRegistrationState? {
         while (true) {
-            val registrations = synchronized(lock) { pending[workId]?.toList().orEmpty() }
-            if (registrations.isEmpty()) {
-                return if (failed) {
-                    DurableRegistrationOutcome.INCONSISTENT
+            var waitFor: CompletableDeferred<Unit>? = null
+            var state: DurableRegistrationState? = null
+            synchronized(lock) {
+                val registrations = pending[workId]
+                if (registrations.isNullOrEmpty()) {
+                    state = settled[workId]?.get(payload)
                 } else {
-                    DurableRegistrationOutcome.CONSISTENT
+                    waitFor = registrations.first().settled
                 }
             }
-            val outcomes = awaitAll(registrations)
-            // A registration that failed leaves the work item without the metadata that
-            // describes it: the work item may not run. A registration that committed may run.
-            if (outcomes.any { it == DurableRegistrationOutcome.INCONSISTENT }) failed = true
+            if (waitFor == null) return state
+            awaitSettled(waitFor)
         }
     }
 
     /** How many executions wait at the gate right now. */
     fun waitingCount(): Int = synchronized(lock) { waiting }
 
-    /** Waits for the registrations and reports their outcomes. */
-    private suspend fun awaitAll(registrations: List<Registration>): List<DurableRegistrationOutcome> {
+    /** Waits for the registration to settle. */
+    private suspend fun awaitSettled(settled: CompletableDeferred<Unit>) {
         synchronized(lock) { waiting += 1 }
         try {
-            return registrations.map { it.outcome.await() }
+            settled.await()
         } finally {
             synchronized(lock) { waiting -= 1 }
         }
