@@ -309,6 +309,11 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 // The registration was replaced or cancelled while the request was prepared:
                 // the request is stale and creates nothing.
                 FollowUpDecision.Stale -> return ScheduleResult.ACCEPTED
+                // The reservation of the follow-up did not reach the disk: the request is
+                // not accepted. A follow-up that was not stored would be lost in the next
+                // process, and the scheduler SPI has no finer vocabulary for that than a
+                // rejection.
+                FollowUpDecision.Failed -> return ScheduleResult.REJECTED_OS_POLICY
                 // Nothing of that identity is active: the request is enqueued normally.
                 FollowUpDecision.NotApplicable -> Unit
             }

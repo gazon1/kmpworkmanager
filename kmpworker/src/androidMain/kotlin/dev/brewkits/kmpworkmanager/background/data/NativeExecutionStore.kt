@@ -56,6 +56,12 @@ private fun readState(preferences: SharedPreferences): PersistedState {
  * on disk. The write itself runs on the writer thread - the caller does no disk I/O - and
  * the caller waits for its result. The registrations keep their coalesced write: a task
  * that is enqueued in a loop must not pay for a disk write every time.
+ *
+ * **A durable write that fails is not a durable write.** The state is published only when
+ * the platform confirms that it is on disk: a write that returns false, that throws or that
+ * runs into the timeout leaves the state of the moment untouched, and the caller learns
+ * that the transition did not happen. A follow-up that was not written is a follow-up that
+ * was not accepted - reporting it as accepted would lose it in the next process.
  */
 internal class NativeExecutionStore(
     context: Context,
@@ -83,6 +89,16 @@ internal class NativeExecutionStore(
         Thread(runnable, "kmp-execution-store").apply { isDaemon = true }
     }
 
+    /**
+     * A seam for the tests: it replaces the durable write of the store.
+     *
+     * A test installs a write that fails - with a false, with an exception or with a
+     * delay - to see what the store does when the state does not reach the disk. The seam
+     * is internal: the persistence of the store is not a public setting.
+     */
+    @Volatile
+    internal var durableWrite: ((String) -> Boolean)? = null
+
     /** Remembers a registered task so that a run-now request can execute it again. */
     fun register(taskId: String, task: RegisteredTask) {
         synchronized(lock) {
@@ -90,13 +106,12 @@ internal class NativeExecutionStore(
             // that is older than the last issued generation belongs to a lifecycle that is
             // over.
             val issued = maxOf(state.generations[taskId] ?: 0L, task.generation)
-            change(
-                state.copy(
-                    registrations = state.registrations + (taskId to task.toPersisted()),
-                    generations = state.generations + (taskId to issued)
-                ),
-                durably = false
+            val newState = state.copy(
+                registrations = state.registrations + (taskId to task.toPersisted()),
+                generations = state.generations + (taskId to issued)
             )
+            state = newState
+            encodedState = encodeState(newState)
             // The registrations are written with a delay: a task that is enqueued in a loop
             // must not pay for a disk write every time. The write carries the state of the
             // moment it runs in, so it can never restore an older snapshot.
@@ -141,7 +156,7 @@ internal class NativeExecutionStore(
      * task is registered again.
      */
     fun cancelRegistrations(taskIds: Collection<String>) = synchronized(lock) {
-        if (taskIds.isEmpty()) return@synchronized
+        if (taskIds.isEmpty()) return@synchronized true
         val registrations = state.registrations.mapValues { (taskId, task) ->
             if (taskId in taskIds) task.copy(cancelled = true) else task
         }
@@ -150,12 +165,28 @@ internal class NativeExecutionStore(
             val registration = state.registrations[taskId] ?: return@forEach
             generations[taskId] = (generations[taskId] ?: registration.generation) + 1L
         }
-        change(state.copy(registrations = registrations, generations = generations), durably = true)
+        val newState = state.copy(registrations = registrations, generations = generations)
+        val written = persist(newState)
+        if (!written) {
+            // The platform refused to store the cancellation. It still takes effect in this
+            // process - a cancellation that does not cancel is worse than one that is not
+            // persisted - and the next write of the registrations carries it to the disk.
+            state = newState
+            encodedState = encodeState(newState)
+        }
+        written
     }
 
-    /** Retains the one follow-up of a task. */
-    fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp) = synchronized(lock) {
-        change(state.copy(followUps = state.followUps + (taskId to followUp)), durably = true)
+    /**
+     * Retains the one follow-up of a task.
+     *
+     * The reservation is written durably: a reservation that is not on the disk is a
+     * reservation that the next process does not find, and the follow-up it holds would be
+     * lost. The caller learns whether the reservation is durable - a follow-up that is not
+     * durable was not accepted.
+     */
+    fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp): Boolean = synchronized(lock) {
+        persist(state.copy(followUps = state.followUps + (taskId to followUp)))
     }
 
     /**
@@ -185,22 +216,23 @@ internal class NativeExecutionStore(
      * recovery of a process that died does that - a transfer of this process is never
      * taken over.
      */
-    fun claimTransfer(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean = false): Boolean =
+    fun claimTransfer(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean = false): TransferClaim =
         synchronized(lock) {
-            val current = state.followUps[taskId] ?: return@synchronized false
-            if (current.executionId != followUp.executionId) return@synchronized false
+            val current = state.followUps[taskId] ?: return@synchronized TransferClaim.REFUSED
+            if (current.executionId != followUp.executionId) return@synchronized TransferClaim.REFUSED
             when {
                 current.state == FollowUpState.RESERVED -> {
-                    change(
+                    val claimed = persist(
                         state.copy(
                             followUps = state.followUps + (taskId to current.copy(state = FollowUpState.TRANSFERRING))
                         ),
-                        durably = true
                     )
-                    true
+                    if (claimed) TransferClaim.CLAIMED else TransferClaim.FAILED
                 }
-                current.state == FollowUpState.TRANSFERRING && takeOver -> true
-                else -> false
+                // The transfer of this reservation was started by a process that died: the
+                // recovery takes it over. A transfer of this process is never taken over.
+                current.state == FollowUpState.TRANSFERRING && takeOver -> TransferClaim.CLAIMED
+                else -> TransferClaim.REFUSED
             }
         }
 
@@ -210,10 +242,10 @@ internal class NativeExecutionStore(
      * The removal is the last step of the handoff, and it is durable: a process that dies
      * after it finds no reservation and no work to recover.
      */
-    fun completeTransfer(taskId: String, executionId: String) = synchronized(lock) {
-        val current = state.followUps[taskId] ?: return@synchronized
-        if (current.executionId != executionId) return@synchronized
-        change(state.copy(followUps = state.followUps - taskId), durably = true)
+    fun completeTransfer(taskId: String, executionId: String): Boolean = synchronized(lock) {
+        val current = state.followUps[taskId] ?: return@synchronized true
+        if (current.executionId != executionId) return@synchronized true
+        persist(state.copy(followUps = state.followUps - taskId))
     }
 
     /**
@@ -233,17 +265,22 @@ internal class NativeExecutionStore(
             else -> taskIds.mapNotNull { state.followUps[it] }
         }
         if (dropped.isNotEmpty()) {
-            change(
+            persist(
                 state.copy(
                     followUps = if (taskIds == null) emptyMap() else state.followUps - taskIds.toSet()
-                ),
-                durably = true
+                )
             )
         }
         dropped
     }
 
-    /** Writes everything that is still pending and stops the writer. */
+    /**
+     * Writes everything that is still pending and stops the writer.
+     *
+     * The pending write of the registrations is flushed with `apply()`: it is not a
+     * durable write, and it does not pretend to be one. A registration that is written
+     * this way is written soon - the write that follows the last change carries it.
+     */
     fun close() {
         synchronized(lock) {
             pendingWrite?.cancel(false)
@@ -254,29 +291,38 @@ internal class NativeExecutionStore(
     }
 
     /**
-     * Replaces the state of the moment and writes it. The lock is held.
+     * Writes the state durably and publishes it when the platform confirms it. The lock is
+     * held.
      *
      * A durable change waits until the state is on disk: the write runs on the writer
      * thread - the caller does no disk I/O - and the caller waits for its result. A
      * follow-up that is handed to WorkManager has to be durable before WorkManager knows
      * about it, or a crash in between loses it.
      *
-     * A change that does not have to survive a crash is only written by the coalesced write
-     * of the registrations: a task that is enqueued in a loop must not pay for a disk write
-     * every time.
+     * **The state is published only when the write succeeded.** A write that returns false,
+     * that throws or that runs into the timeout leaves the state of the moment untouched and
+     * reports the failure to the caller: a transition that is not on the disk did not
+     * happen, and the caller must not go on as if it had.
      *
      * The writer thread does not take the lock: it writes the encoded state of the moment,
      * which every change keeps up to date. A writer that needed the lock would deadlock
      * with the durable write, which waits for the writer while the lock is held.
      */
-    private fun change(newState: PersistedState, durably: Boolean) {
-        state = newState
-        encodedState = encodeState(newState)
-        if (!durably) return
-        val encoded = encodedState
+    private fun persist(newState: PersistedState): Boolean {
+        val encoded = encodeState(newState)
         val written = runCatching {
             writer.submit<Boolean> {
-                preferences.edit().putString(STATE_KEY, encoded).commit()
+                val custom = durableWrite
+                val ok = if (custom != null) {
+                    custom(encoded)
+                } else {
+                    preferences.edit().putString(STATE_KEY, encoded).commit()
+                }
+                // The state that is on disk is the state that every write carries from now
+                // on: the coalesced write of the registrations must never put an older
+                // snapshot on the disk than the one that was written durably.
+                if (ok) encodedState = encoded
+                ok
             }.get(DURABLE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         }.getOrElse { cause ->
             Logger.w(LogTags.SCHEDULER, "The reservations could not be written: " + cause.message)
@@ -284,7 +330,11 @@ internal class NativeExecutionStore(
         }
         if (!written) {
             Logger.w(LogTags.SCHEDULER, "The reservations could not be written to disk")
+            return false
         }
+        state = newState
+        encodedState = encoded
+        return true
     }
 
     companion object {

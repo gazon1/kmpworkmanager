@@ -28,6 +28,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The hand-over of a pending follow-up to WorkManager.
@@ -113,9 +114,12 @@ class AndroidFollowUpHandoffTest {
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = coordinator.store.generation(TASK_ID)
 
-        coordinator.store.reserveFollowUp(
-            TASK_ID,
-            followUp(FOLLOW_UP_ID, waitsFor = null, generation = generation, state = FollowUpState.RESERVED)
+        assertTrue(
+            coordinator.store.reserveFollowUp(
+                TASK_ID,
+                followUp(FOLLOW_UP_ID, waitsFor = null, generation = generation, state = FollowUpState.RESERVED)
+            ),
+            "the reservation was not written - the platform refused the write"
         )
 
         // A new process reads the persisted state: the reservation is there.
@@ -231,6 +235,208 @@ class AndroidFollowUpHandoffTest {
     }
 
     @Test
+    fun `a follow-up whose predecessor is gone is handed over`() = runTest {
+        // The process that reserved the follow-up died after the end of the predecessor.
+        val first = newCoordinator()
+        // The recovery of this process is over: it must not take the reservation of the
+        // next one - the reservation is crafted after it.
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(
+                executionId = FOLLOW_UP_ID,
+                // The record of the predecessor is gone: WorkManager keeps the record of a
+                // finished work for a limited time only, and this one was removed. The
+                // coordinator cannot tell that apart from a predecessor that never ran -
+                // and a predecessor that WorkManager does not know cannot be running.
+                waitsFor = GONE_ID,
+                generation = generation,
+                state = FollowUpState.RESERVED
+            )
+        )
+        dies(first)
+
+        // A new process: the recovery finds the follow-up whose predecessor is gone.
+        val second = newCoordinator()
+        second.recovery.await()
+
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the follow-up of the finished execution was not started: $works"
+        )
+        assertNull(
+            second.store.followUp(TASK_ID),
+            "the reservation of the recovered follow-up was not removed"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `a follow-up that WorkManager already took is not handed over twice`() = runTest {
+        // The process that reserved the follow-up handed it over and died before the
+        // reservation could be removed.
+        val first = newCoordinator()
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = GONE_ID, generation = generation, state = FollowUpState.RESERVED)
+        )
+        dies(first)
+
+        // WorkManager took the work of the follow-up before the process died.
+        workManager.enqueueUniqueWork(
+            NativeExecutionWork.executionWorkName(TASK_ID),
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<KmpWorker>().setId(UUID.fromString(FOLLOW_UP_ID)).build()
+        )
+
+        // A new process: the recovery finds the work WorkManager already has.
+        val second = newCoordinator()
+        second.recovery.await()
+
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the recovery created a second work for the same follow-up: $works"
+        )
+        assertNull(
+            second.store.followUp(TASK_ID),
+            "the reservation of an accepted follow-up was not removed"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `a repeated recovery does not create a second follow-up`() = runTest {
+        val first = newCoordinator()
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = GONE_ID, generation = generation, state = FollowUpState.RESERVED)
+        )
+        dies(first)
+
+        // Two processes in a row recover the same reservation.
+        val second = newCoordinator()
+        second.recovery.await()
+        val third = newCoordinator()
+        third.recovery.await()
+
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the repeated recovery created a second work: $works"
+        )
+        third.close()
+        second.close()
+    }
+
+    @Test
+    fun `a follow-up that waits for an unknown execution is skipped`() = runTest {
+        // The predecessor of the follow-up cannot be identified: the persisted state does
+        // not name one.
+        val first = newCoordinator()
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = null, generation = generation, state = FollowUpState.RESERVED)
+        )
+        dies(first)
+
+        val second = newCoordinator()
+        second.recovery.await()
+
+        assertTrue(
+            executionWorks(TASK_ID).isEmpty(),
+            "the follow-up of an unknown predecessor was started"
+        )
+        assertNull(
+            second.store.followUp(TASK_ID),
+            "the reservation of the skipped follow-up stayed behind"
+        )
+        assertIs<ExecutionOutcome.Skipped>(
+            second.awaitExecution(ExecutionId(FOLLOW_UP_ID)),
+            "the waiter of the skipped follow-up was left without an outcome"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `a follow-up of a replaced generation is not started by the recovery`() = runTest {
+        val first = newCoordinator()
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        // A reservation of a lifecycle that is over: its generation is not the one of the
+        // registration.
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = GONE_ID, generation = generation + 100, state = FollowUpState.RESERVED)
+        )
+        dies(first)
+
+        val second = newCoordinator()
+        second.recovery.await()
+
+        assertTrue(
+            executionWorks(TASK_ID).isEmpty(),
+            "the follow-up of a replaced generation was started"
+        )
+        assertNull(second.store.followUp(TASK_ID), "the reservation of the replaced generation stayed behind")
+        assertIs<ExecutionOutcome.Cancelled>(
+            second.awaitExecution(ExecutionId(FOLLOW_UP_ID)),
+            "the waiter of the replaced follow-up was left without an outcome"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `a claim that could not be written does not hand the follow-up to WorkManager`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = coordinator.store.generation(TASK_ID)
+        coordinator.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = RUNNING_ID, generation = generation, state = FollowUpState.RESERVED)
+        )
+
+        // The platform refuses to store the claim of the transfer.
+        coordinator.store.durableWrite = { false }
+
+        coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+
+        // The hand-over did not happen: a claim that is not durable could be made twice.
+        assertTrue(
+            executionWorks(TASK_ID).isEmpty(),
+            "the follow-up was handed over although its claim was not durable"
+        )
+        // The waiter of the follow-up gets a terminal outcome all the same.
+        assertIs<ExecutionOutcome.Failed>(
+            withTimeout(AWAIT_TIMEOUT_MS) { coordinator.awaitExecution(ExecutionId(FOLLOW_UP_ID)) },
+            "the waiter of the follow-up was left without an outcome"
+        )
+        // The reservation is still there: a later process hands it over.
+        val reserved = assertNotNull(
+            coordinator.store.followUp(TASK_ID),
+            "the reservation of the follow-up was lost"
+        )
+        assertEquals(FollowUpState.RESERVED, reserved.state)
+        coordinator.close()
+    }
+
+    @Test
     fun `two completions in parallel hand the follow-up over once`() = runTest {
         val coordinator = newCoordinator()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
@@ -304,6 +510,8 @@ class AndroidFollowUpHandoffTest {
         private const val TASK_ID = "handoff-task"
         private const val FOLLOW_UP_ID = "33333333-3333-3333-3333-333333333333"
         private const val RUNNING_ID = "44444444-4444-4444-4444-444444444444"
+        /** The predecessor whose record WorkManager does not know any more. */
+        private const val GONE_ID = "55555555-5555-5555-5555-555555555555"
         private const val AWAIT_TIMEOUT_MS = 5_000L
     }
 }

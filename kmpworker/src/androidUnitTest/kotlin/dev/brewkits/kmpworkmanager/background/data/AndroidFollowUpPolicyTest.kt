@@ -13,6 +13,7 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
+import dev.brewkits.kmpworkmanager.background.domain.ScheduleResult
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1073,5 +1074,76 @@ class AndroidFollowUpPolicyTest {
     private fun registeredOverflowFiles(): List<String> {
         val registry = File(context.cacheDir, "overflow_registry")
         return registry.listFiles()?.map { it.readText() } ?: emptyList()
+    }
+
+    // ── A reservation that does not reach the disk ───────────────────────────────
+
+    @Test
+    fun `a follow-up that could not be stored is not queued`() = runTest {
+        val id = "follow-up-android-durable-queue"
+        val running = "21212121-2121-2121-2121-212121212121"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "first"
+        )
+        check(coordinator().onExecutionStarted(id, running, immediate = false)) {
+            "the running execution could not take the slot of the task"
+        }
+
+        // The platform refuses to store the reservation of the follow-up.
+        coordinator().store.durableWrite = { false }
+
+        val outcome = scheduler.runNow(id)
+
+        // The request is refused: a follow-up that is not on the disk would be lost in the
+        // next process, and the caller must not be told that it is queued.
+        assertIs<RunNowOutcome.Rejected>(
+            outcome,
+            "the request was told that the follow-up was queued although it was not stored"
+        )
+        assertNull(
+            coordinator().store.followUp(id),
+            "a reservation that was not stored was left behind"
+        )
+    }
+
+    @Test
+    fun `a request whose follow-up could not be stored is not accepted`() = runTest {
+        val id = "follow-up-android-durable-enqueue"
+        val running = "22222222-2222-2222-2222-222222222222"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "first"
+        )
+        check(coordinator().onExecutionStarted(id, running, immediate = false)) {
+            "the running execution could not take the slot of the task"
+        }
+
+        // The platform refuses to store the reservation of the follow-up.
+        coordinator().store.durableWrite = { false }
+
+        val result = scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "second",
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+
+        // The request is not accepted: the scheduler SPI has no finer vocabulary for a
+        // failed persistence than a rejection.
+        assertEquals(
+            ScheduleResult.REJECTED_OS_POLICY,
+            result,
+            "the request was accepted although its follow-up was not stored"
+        )
+        assertNull(
+            coordinator().store.followUp(id),
+            "a reservation that was not stored was left behind"
+        )
     }
 }
