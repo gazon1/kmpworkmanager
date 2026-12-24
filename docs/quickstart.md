@@ -208,7 +208,7 @@ suspend fun syncNow() {
             val result = scheduler.awaitExecution(outcome.executionId)
             if (result is ExecutionOutcome.Failed) println("failed: ${result.message}")
         }
-        is RunNowOutcome.Coalesced -> println("already running")
+        is RunNowOutcome.Coalesced -> println("sharing an execution already requested")
         is RunNowOutcome.Queued -> println("will run again after the current run")
         is RunNowOutcome.UnknownTask -> println("no such task")
         is RunNowOutcome.Rejected -> println("refused: ${outcome.reason}")
@@ -217,8 +217,7 @@ suspend fun syncNow() {
 ```
 
 The contract is the same on Android and on the JVM backend: two executions of one task
-never run side by side, and a repeated request never piles up - it is coalesced into the
-running execution.
+never run side by side. Requests during a running execution share one pending follow-up.
 
 ---
 

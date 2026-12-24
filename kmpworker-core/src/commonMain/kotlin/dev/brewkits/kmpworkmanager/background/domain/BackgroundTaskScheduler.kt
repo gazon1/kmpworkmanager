@@ -53,13 +53,12 @@ interface BackgroundTaskScheduler {
      * The contract is identical on every backend that supports it:
      *
      * - no execution of the task is active: the request **starts** one;
-     * - an immediate execution of the task is already running: the request is **coalesced**
-     *   into it - no second execution starts, and the running one satisfies the request;
-     * - a scheduled execution of the task is running: the request reserves the one
-     *   **queued** follow-up of the task. The follow-up starts only after the running
-     *   execution has physically exited, and it never runs next to it. Every further
-     *   request that arrives while the follow-up is pending is coalesced into it, so the
-     *   backlog never grows beyond one follow-up.
+     * - an immediate execution is booked and has yet to begin: the request is **coalesced**
+     *   into it and shares its identity;
+     * - an execution is running: the request reserves the one **queued** follow-up of the
+     *   task. It starts only after the running execution has physically exited. Every
+     *   further request while the follow-up is pending receives the same follow-up ID.
+     *   Once the follow-up runs, another request can reserve its one successor.
      *
      * A run-now never resets, replaces or shifts a recurring schedule, and it never starts
      * a second execution of the same task while one is running.
@@ -70,7 +69,7 @@ interface BackgroundTaskScheduler {
      * ```kotlin
      * when (val outcome = scheduler.runNow(id = "sync")) {
      *     is RunNowOutcome.Started -> println("running as " + outcome.executionId.value)
-     *     is RunNowOutcome.Coalesced -> println("already running")
+     *     is RunNowOutcome.Coalesced -> println("sharing an execution already requested")
      *     is RunNowOutcome.Queued -> println("will run again after the current run")
      *     is RunNowOutcome.UnknownTask -> println("no such task")
      *     is RunNowOutcome.Rejected -> println("refused: " + outcome.reason)

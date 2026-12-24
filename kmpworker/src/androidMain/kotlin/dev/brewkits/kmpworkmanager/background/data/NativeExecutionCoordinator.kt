@@ -19,6 +19,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.asDeferred
 import kotlinx.coroutines.launch
@@ -244,8 +245,8 @@ internal class NativeExecutionCoordinator(
      *
      * The contract is the portable one:
      * - an idle task starts an execution;
-     * - an immediate execution that is already in flight satisfies the request;
-     * - a scheduled execution that is in flight gets the one pending follow-up of the task.
+     * - an accepted immediate execution that has yet to start satisfies the request;
+     * - a running execution gets the one pending follow-up of the task.
      */
     suspend fun runNow(taskId: String): RunNowOutcome {
         if (taskId.isBlank()) {
@@ -281,7 +282,6 @@ internal class NativeExecutionCoordinator(
     ): RunNowDecision {
         val scheduledInfos = workManager.getWorkInfosForUniqueWork(taskId).await()
         val runningInfo = scheduledInfos.firstOrNull { it.state == WorkInfo.State.RUNNING }
-        val scheduledRunning = runningInfo != null
         val executionWorkName = NativeExecutionWork.executionWorkName(taskId)
         val pendingExecution = workManager.getWorkInfosForUniqueWork(executionWorkName).await()
             .firstOrNull { !it.state.isFinished }
@@ -300,49 +300,50 @@ internal class NativeExecutionCoordinator(
                 val refusal = refusalOf(taskId, task, closed, store.isBlocked(taskId))
                 if (refusal != null) {
                     return RunNowDecision.Finished(refusal)
-            }
-            if (task.generation != snapshot.generation && !lastChance) {
-                // The registration was replaced while the request was prepared: the payload
-                // of the snapshot is stale and must not run. The request starts over.
-                return RunNowDecision.Stale
-            }
-            val slot = slots.current(taskId)
-
-            // An immediate execution of the task is already in flight: the request is
-            // satisfied by it. No second execution starts.
-            if (slot != null && slot.immediate) {
-                return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(slot.executionId)))
-            }
-
-            // A scheduled execution of the task is in flight. It cannot be interrupted, so
-            // the request is reserved as the one pending follow-up of the task - and every
-            // further request is coalesced into that same follow-up.
-            if (scheduledRunning || slot != null) {
+                }
+                if (task.generation != snapshot.generation && !lastChance) {
+                    // The registration was replaced while the request was prepared: the payload
+                    // of the snapshot is stale and must not run. The request starts over.
+                    return RunNowDecision.Stale
+                }
+                val slot = slots.current(taskId)
+                if (slot != null && slot.generation != task.generation) {
+                    return RunNowDecision.Finished(
+                        RunNowOutcome.Rejected(
+                            RunNowRejection.INVALID_REQUEST,
+                            "A previous registration is still running"
+                        )
+                    )
+                }
+                val pending = pendingExecution?.takeIf { outcomes.outcomeOf(it.id.toString()) == null }
+                val runningId = runningPredecessor(slot, pending, runningInfo)
                 val reserved = store.followUp(taskId)
-                if (reserved != null) {
+                // A running follow-up can reserve a successor even while its own transfer
+                // cleanup is pending. The worker's slot confirms that WorkManager took it.
+                if (reserved != null && reserved.executionId != runningId) {
                     return RunNowDecision.Finished(RunNowOutcome.Queued(ExecutionId(reserved.executionId)))
                 }
-                val followUp = PersistedFollowUp(
-                    executionId = UUID.randomUUID().toString(),
-                    waitsFor = slot?.executionId ?: runningInfo?.id?.toString(),
-                    origin = FollowUpOrigin.RUN_NOW,
-                    task = task.toPersisted(),
-                    generation = task.generation
-                )
-                preparingReservation = taskId to followUp
-                return@synchronized RunNowRequest(task, followUp.executionId, followUp)
-            }
+                if (runningId != null) {
+                    val followUp = PersistedFollowUp(
+                        executionId = UUID.randomUUID().toString(),
+                        waitsFor = runningId,
+                        origin = FollowUpOrigin.RUN_NOW,
+                        task = task.toPersisted(),
+                        generation = task.generation
+                    )
+                    preparingReservation = taskId to followUp
+                    return@synchronized RunNowRequest(task, followUp.executionId, followUp)
+                }
 
-            // The process may have been recreated: an execution that is still pending in
-            // WorkManager satisfies the request, it does not start a second one.
-            if (pendingExecution != null) {
-                return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(pendingExecution.id.toString())))
-            }
+                val unstartedId = slot?.executionId ?: pending?.id?.toString()
+                if (unstartedId != null) {
+                    return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(unstartedId)))
+                }
 
-            // The task is idle: the request starts an execution of its own.
-            val executionId = UUID.randomUUID().toString()
-            slots.occupy(taskId, executionId, immediate = true)
-            RunNowRequest(task, executionId)
+                // The task is idle: the request starts an execution of its own.
+                val executionId = UUID.randomUUID().toString()
+                slots.occupy(taskId, executionId, task.generation, executionWork = true)
+                RunNowRequest(task, executionId)
             }
             val followUp = request.followUp
             val executionId = ExecutionId(request.executionId)
@@ -355,6 +356,12 @@ internal class NativeExecutionCoordinator(
             }
             RunNowDecision.Finished(outcome)
         }
+    }
+
+    private fun runningPredecessor(slot: ActiveExecution?, immediate: WorkInfo?, scheduled: WorkInfo?): String? = when {
+        slot != null -> slot.executionId.takeIf { slot.started }
+        immediate?.state == WorkInfo.State.RUNNING -> immediate.id.toString()
+        else -> scheduled?.id?.toString()
     }
 
     private data class RunNowRequest(
@@ -522,7 +529,10 @@ internal class NativeExecutionCoordinator(
                 )
                 false
             } else {
-                slots.occupy(taskId, executionId, immediate = immediate)
+                slots.occupy(
+                    taskId, executionId, slot?.generation ?: store.generation(taskId),
+                    executionWork = slot?.executionWork == true || immediate, started = true
+                )
                 outcomes.markKnown(executionId)
                 // The worker of this process runs the execution from now on: it reports the
                 // outcome itself, and that report is the authoritative one.
@@ -545,23 +555,62 @@ internal class NativeExecutionCoordinator(
      * hands the follow-up over a second time - it never loses it.
      */
     suspend fun onExecutionFinished(taskId: String, executionId: String, outcome: ExecutionOutcome) {
-        val (deliver, reserved) = synchronized(lock) {
+        val (deliver, reserved, workManagerPredecessor) = synchronized(lock) {
             if (closed) return
+            val slot = slots.current(taskId)?.takeIf { it.executionId == executionId }
+            if (slot?.finished == true) return
+            if (slot == null && outcomes.outcomeOf(executionId) != null) return
+            val executionWork = slot?.executionWork == true ||
+                executionId in transfersInFlight || executionId in startedFollowUps[taskId].orEmpty()
+            val failedExecutionWork = executionWork && outcome !is ExecutionOutcome.Succeeded &&
+                outcome !is ExecutionOutcome.Skipped
+            val workId = if (failedExecutionWork && slot != null) {
+                runCatching { UUID.fromString(executionId) }.getOrNull()
+            } else null
             val deliver = outcomes.prepareOutcome(executionId, outcome)
-            slots.release(taskId, executionId)
-            // The follow-up that started this execution is over: it is not a started
-            // follow-up any more, and a replacement has nothing to cancel.
-            startedFollowUps[taskId]?.let { started ->
-                started.remove(executionId)
-                if (started.isEmpty()) startedFollowUps.remove(taskId)
+            val followUp = if (workId == null) releaseFinishedExecution(taskId, executionId) else {
+                slots.markFinished(taskId, checkNotNull(slot))
+                null
             }
-            val pending = store.followUp(taskId) ?: preparingReservation?.takeIf { it.first == taskId }?.second
-            deliver to pending?.takeIf { it.waitsFor == executionId }
+            Triple(deliver, followUp, workId)
         }
         deliver?.invoke()
-        val followUp = reserved ?: return
-        // Claiming takes the transition after the reservation has reached its final result.
-        transferFollowUp(taskId, followUp, takeOver = false)
+
+        if (workManagerPredecessor != null) {
+            finishAfterWorkManager(taskId, workManagerPredecessor)
+        } else if (reserved != null) {
+            transferFollowUp(taskId, reserved, takeOver = false)
+        }
+    }
+
+    private suspend fun finishAfterWorkManager(taskId: String, workId: UUID) {
+        // The worker reports before WorkManager records the result. Wait outside the
+        // worker so APPEND_OR_REPLACE sees a failed prerequisite and can drop it.
+        val info = workManager.getWorkInfoById(workId).await()
+        if (info == null || info.state.isFinished) {
+            finishWorkManagerExecution(taskId, workId.toString())
+        } else {
+            scope.launch {
+                workManager.getWorkInfoByIdFlow(workId).first { it == null || it.state.isFinished }
+                finishWorkManagerExecution(taskId, workId.toString())
+            }
+        }
+    }
+
+    private suspend fun finishWorkManagerExecution(taskId: String, executionId: String) {
+        val pending = synchronized(lock) { releaseFinishedExecution(taskId, executionId) }
+        if (pending != null) transferFollowUp(taskId, pending, takeOver = false)
+    }
+
+    /** Releases the known predecessor and reads the reservation that was made behind it. */
+    private fun releaseFinishedExecution(taskId: String, executionId: String): PersistedFollowUp? {
+        slots.release(taskId, executionId)
+        startedFollowUps[taskId]?.let { started ->
+            started.remove(executionId)
+            if (started.isEmpty()) startedFollowUps.remove(taskId)
+        }
+        val pending = store.followUp(taskId) ?: preparingReservation?.takeIf { it.first == taskId }?.second
+        return pending?.takeIf { it.waitsFor == executionId }
     }
 
     /**
@@ -652,7 +701,7 @@ internal class NativeExecutionCoordinator(
             // Another scheduled worker can have started during the claim. Keep its slot;
             // WorkManager will retry the follow-up until the running worker releases it.
             if (slots.current(taskId) == null) {
-                slots.occupy(taskId, followUp.executionId, immediate = followUp.origin == FollowUpOrigin.RUN_NOW)
+                slots.occupy(taskId, followUp.executionId, followUp.generation, executionWork = true)
             }
         }
         return runCatching {
@@ -904,7 +953,13 @@ internal sealed interface RunNowDecision {
 }
 
 /** The execution that occupies the slot of a task. */
-internal data class ActiveExecution(val executionId: String, val immediate: Boolean)
+internal data class ActiveExecution(
+    val executionId: String,
+    val generation: Long,
+    val executionWork: Boolean,
+    val started: Boolean,
+    val finished: Boolean = false
+)
 
 /** A registered task, as the coordinator knows it. */
 internal data class RegisteredTask(

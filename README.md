@@ -338,9 +338,8 @@ policy) are unchanged.
 **Run-now requests and execution observation.** `runNow()` starts a registered task
 right now - without touching its schedule - and `awaitExecution()` waits for the outcome of
 one particular run of it. The contract is the same on Android and on the JVM backend: a
-repeated request is coalesced into the running execution, a request that arrives while a
-*scheduled* execution is running is queued behind it as the one pending follow-up of the
-task, and the follow-up never runs next to the execution it waits for. See the
+request during any running execution shares the one pending follow-up of the task.
+The follow-up starts after the running execution exits. See the
 [API reference](docs/api-reference.md#run-now-requests-and-execution-observation-v400).
 
 **An optional Koin integration.** `kmpworkmanager-koin` resolves workers from a Koin

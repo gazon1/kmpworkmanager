@@ -8,6 +8,8 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
@@ -264,6 +266,32 @@ class JvmFollowUpPolicyTest {
             runCurrent()
 
             assertEquals(listOf<String?>("original"), worker.inputs)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `run-now shares the payload and identity of an enqueue follow-up`() = runTest {
+        val worker = ParkingWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        val scheduler = JvmTaskScheduler(runtime)
+        val request = recurring(input = "registered").copy(trigger = TaskTrigger.OneTime(3_600_000))
+        try {
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(request))
+            val first = assertIs<RunNowOutcome.Started>(scheduler.runNow(request.id))
+            worker.started.await()
+            val duplicate = request.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP, inputJson = "enqueued")
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(duplicate))
+            val next = assertIs<RunNowOutcome.Queued>(scheduler.runNow(request.id))
+            assertEquals(next, scheduler.runNow(request.id))
+            assertEquals(listOf<String?>("registered"), worker.inputs)
+
+            worker.release.complete(Unit)
+            assertIs<ExecutionOutcome.Succeeded>(scheduler.awaitExecution(requireNotNull(next.executionId)))
+            assertIs<ExecutionOutcome.Succeeded>(scheduler.awaitExecution(first.executionId))
+            assertEquals(listOf<String?>("registered", "enqueued"), worker.inputs)
+            assertEquals(1, worker.peakConcurrency.get())
         } finally {
             runtime.close()
         }

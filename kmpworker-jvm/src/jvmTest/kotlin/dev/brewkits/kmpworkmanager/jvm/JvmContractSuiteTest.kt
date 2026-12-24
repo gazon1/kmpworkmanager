@@ -145,7 +145,7 @@ class JvmContractSuiteTest {
     }
 
     @Test
-    fun `a repeated request is coalesced into the running execution`() = runTest {
+    fun `repeated requests share one follow-up after each running execution`() = runTest {
         val worker = GatedWorker()
         val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
         try {

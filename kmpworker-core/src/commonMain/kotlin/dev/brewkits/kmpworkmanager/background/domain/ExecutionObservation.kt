@@ -107,9 +107,8 @@ sealed interface RunNowOutcome {
     /**
      * The request was coalesced into an execution that already exists.
      *
-     * Either an immediate run of the same task was already in flight, or a pending follow-up
-     * was already reserved. No second execution was created: the request is satisfied by the
-     * execution named here.
+     * An immediate run of the task had already been requested and was waiting to start.
+     * The execution named here satisfies both requests.
      *
      * @property executionId The identity of the execution that satisfies the request, when
      *   the backend knows it. It is `null` when the backend coalesced the request but cannot
@@ -118,7 +117,7 @@ sealed interface RunNowOutcome {
     data class Coalesced(val executionId: ExecutionId? = null) : RunNowOutcome
 
     /**
-     * The request reserved the one pending follow-up of the task.
+     * The request reserved or joined the one pending follow-up of the task.
      *
      * An execution of the task was in flight, so the request could not start a second one.
      * The follow-up starts as soon as the running execution has physically exited, and it

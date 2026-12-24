@@ -183,8 +183,19 @@ internal class NativeExecutionSlots(private val lock: Any) {
     fun current(taskId: String): ActiveExecution? = synchronized(lock) { active[taskId] }
 
     /** Gives the slot of a task to an execution. */
-    fun occupy(taskId: String, executionId: String, immediate: Boolean) = synchronized(lock) {
-        active[taskId] = ActiveExecution(executionId, immediate = immediate)
+    fun occupy(
+        taskId: String,
+        executionId: String,
+        generation: Long,
+        executionWork: Boolean,
+        started: Boolean = false
+    ) = synchronized(lock) {
+        active[taskId] = ActiveExecution(executionId, generation, executionWork, started)
+    }
+
+    /** Keeps the execution slot occupied until WorkManager records the worker's result. */
+    fun markFinished(taskId: String, execution: ActiveExecution) = synchronized(lock) {
+        active[taskId] = execution.copy(finished = true)
     }
 
     /** Gives the slot back, but only when the given execution is the one that holds it. */

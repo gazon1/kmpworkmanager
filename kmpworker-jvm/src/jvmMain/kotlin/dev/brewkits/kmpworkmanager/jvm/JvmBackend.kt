@@ -416,12 +416,9 @@ class JvmBackend(
      * A task id is never executed twice at the same time. What a run-now does with an
      * execution that is already in flight depends on that execution:
      *
-     * - An **immediate** run in flight - an earlier run-now - satisfies the request: no
-     *   second execution starts, and the request is coalesced into the running one.
-     * - A **recurring** execution in flight cannot satisfy it: the worker may already have
-     *   read its data. The run is **queued** and starts as soon as that execution is over.
-     *   Several run-nows during one recurring execution are coalesced into that single
-     *   queued run, and it never runs next to the execution it was queued behind.
+     * - An immediate run that has yet to start satisfies requests with its own ID.
+     * - A running execution gets one **queued** successor. Repeated requests share the
+     *   successor's ID, and the successor starts only after the running worker exits.
      *
      * A queued run is dropped by a cancel, a replace and a close.
      *
@@ -445,13 +442,9 @@ class JvmBackend(
             JvmImmediateResult.STARTED -> BackendResult.Success(
                 RunNowReceipt(taskId, RunNowDisposition.STARTED, run.executionId)
             )
-            // The run is queued behind the scheduled execution that is in flight: it starts
-            // as soon as that execution is over.
             JvmImmediateResult.QUEUED -> BackendResult.Success(
                 RunNowReceipt(taskId, RunNowDisposition.QUEUED, run.executionId)
             )
-            // The request was coalesced into an execution that already exists: the running
-            // immediate run, or the one pending follow-up, satisfies it.
             JvmImmediateResult.ALREADY_RUNNING -> BackendResult.Success(
                 RunNowReceipt(taskId, RunNowDisposition.COALESCED, run.executionId)
             )
@@ -461,6 +454,8 @@ class JvmBackend(
             // the caller already observed.
             JvmImmediateResult.CANCELLED ->
                 BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "Task '${taskId}' was cancelled")
+            JvmImmediateResult.PREVIOUS_GENERATION_RUNNING ->
+                BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "A previous registration is still running")
             // The deadline of the request applies to a run-now as well: work that is already
             // stale must not start.
             JvmImmediateResult.DEADLINE_PASSED ->

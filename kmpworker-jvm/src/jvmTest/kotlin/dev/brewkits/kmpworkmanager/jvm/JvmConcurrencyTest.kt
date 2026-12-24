@@ -7,6 +7,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
@@ -492,7 +493,7 @@ class JvmConcurrencyTest {
     }
 
     @Test
-    fun `repeated run-nows during one execution are coalesced into that execution`() = runTest {
+    fun `repeated run-nows during one execution share one follow-up`() = runTest {
         val runner = ParkingRunner()
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = hourly))
@@ -500,21 +501,18 @@ class JvmConcurrencyTest {
         assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition, "the first run-now did not start")
         runner.started.await()
 
-        // Every one of them arrives while the execution is in flight: they are all satisfied
-        // by that execution, and none of them starts a second one.
+        val queued = engine.runNow("job")
+        assertEquals(JvmImmediateResult.QUEUED, queued.disposition)
         repeat(5) {
-            assertEquals(
-                JvmImmediateResult.ALREADY_RUNNING,
-                engine.runNow("job").disposition,
-                "a run-now during an in-flight execution was not coalesced into it"
-            )
+            assertEquals(queued, engine.runNow("job"))
         }
+        assertEquals(1, runner.runs.get(), "the follow-up started while its predecessor was still running")
 
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()
 
-        assertEquals(1, runner.runs.get(), "the coalesced run-nows executed the worker more than once")
+        assertEquals(2, runner.runs.get(), "the coalesced run-nows must add exactly one execution")
     }
 
     @Test
@@ -1147,7 +1145,8 @@ class JvmConcurrencyTest {
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job").disposition)
+        val queued = engine.runNow("job")
+        assertEquals(JvmImmediateResult.QUEUED, queued.disposition)
 
         // The replacement waits an hour, so only the stale worker can produce a run.
         engine.schedule(
@@ -1156,6 +1155,7 @@ class JvmConcurrencyTest {
                 policy = ExistingPolicy.REPLACE
             )
         )
+        assertEquals(ExecutionOutcome.Cancelled, engine.awaitOutcome(requireNotNull(queued.executionId)))
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()

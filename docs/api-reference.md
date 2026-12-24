@@ -396,8 +396,9 @@ Starts the task registered under `id` right now, without touching its schedule.
 | Situation | Outcome |
 | --- | --- |
 | No execution of the task is active | `Started(executionId)` - the request starts one execution |
-| An immediate execution of the task is running | `Coalesced(executionId)` - no second execution starts; the running one satisfies the request |
-| A scheduled execution of the task is running | `Queued(executionId)` - the request reserves the one pending follow-up of the task. It starts only after the running execution has physically exited, and it never runs next to it. Further requests while the follow-up is pending are coalesced into it |
+| An immediate execution has been requested and is waiting to start | `Coalesced(executionId)` shares that execution's ID |
+| An execution is running | `Queued(executionId)` reserves or joins its one pending follow-up. That execution starts after its predecessor physically exits |
+| An earlier generation is still running after replacement | `Rejected(INVALID_REQUEST)` while it holds the execution slot |
 | The id names no registered task | `UnknownTask` |
 | The request itself is invalid | `Rejected(reason)` - for example a blank id or a deadline that has passed |
 
@@ -407,7 +408,7 @@ it names reports its outcome.
 ```kotlin
 when (val outcome = scheduler.runNow("sync")) {
     is RunNowOutcome.Started -> println("running as ${outcome.executionId.value}")
-    is RunNowOutcome.Coalesced -> println("already running")
+    is RunNowOutcome.Coalesced -> println("sharing an execution already requested")
     is RunNowOutcome.Queued -> println("will run again after the current run")
     is RunNowOutcome.UnknownTask -> println("no such task")
     is RunNowOutcome.Rejected -> println("refused: ${outcome.reason}")

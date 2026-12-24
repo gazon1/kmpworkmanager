@@ -32,10 +32,9 @@ for the release notes.
   resolve the annotated workers.
 - Portable **run-now requests**: `BackgroundTaskScheduler.runNow(id)` starts a registered
   task right now without touching its schedule. The contract is the same on every
-  backend: an idle task starts an execution, a repeated request is coalesced into the
-  running execution, and a request that arrives while a *scheduled* execution is running
-  is queued behind it as the one pending follow-up of the task - which never runs next to
-  the execution it waits for.
+  backend: an idle task starts an execution, requests share an immediate run waiting to
+  start, and requests during a running execution share one follow-up that starts after it
+  exits.
 - **Execution identities**: every execution has a stable `ExecutionId`, and
   `BackgroundTaskScheduler.awaitExecution(executionId)` waits for the terminal outcome of
   exactly that run (`ExecutionOutcome.Succeeded`/`Failed`/`Cancelled`/`Skipped`/

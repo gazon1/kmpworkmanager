@@ -720,10 +720,14 @@ class AndroidFollowUpPolicyTest {
 
         // The request waits in the middle of its preparation: the registration is replaced
         // while it is in flight.
+        val preparing = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        coordinator().decisionBarrier = { gate.await() }
+        coordinator().decisionBarrier = {
+            preparing.complete(Unit)
+            gate.await()
+        }
         val request = async { scheduler.runNow(id) }
-        yield()
+        preparing.await()
 
         scheduler.enqueue(
             id = id,
@@ -741,6 +745,27 @@ class AndroidFollowUpPolicyTest {
             works.none { "worker-OldWorker" in it.tags },
             "the payload of the replaced registration ran: $works"
         )
+    }
+
+    @Test
+    fun `a run-now overtaken by cancellation does not start work`() = runTest {
+        val id = "follow-up-android-run-now-cancel"
+        scheduler.enqueue(id, TaskTrigger.OneTime(initialDelayMs = 3_600_000), "SyncWorker")
+        val preparing = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        coordinator().decisionBarrier = {
+            preparing.complete(Unit)
+            gate.await()
+        }
+        val request = async { scheduler.runNow(id) }
+        preparing.await()
+
+        scheduler.cancel(id)
+        gate.complete(Unit)
+
+        assertEquals(RunNowRejection.INVALID_REQUEST, assertIs<RunNowOutcome.Rejected>(request.await()).reason)
+        assertTrue(executionWorks(id).isEmpty())
+        assertNull(coordinator().store.followUp(id))
     }
 
     @Test
@@ -801,14 +826,17 @@ class AndroidFollowUpPolicyTest {
         coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
 
         // A new execution of the task takes the slot.
+        scheduler.enqueue(id, TaskTrigger.OneTime(initialDelayMs = 3_600_000), "NewWorker")
         val current = "17171717-1717-1717-1717-171717171717"
         check(coordinator().onExecutionStarted(id, current, immediate = true))
 
         // The old worker reports again: it must not give the slot of the new execution back.
         coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
 
-        val coalesced = assertIs<RunNowOutcome.Coalesced>(scheduler.runNow(id))
-        assertEquals(ExecutionId(current), coalesced.executionId)
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(scheduler.runNow(id)).executionId)
+        assertTrue(executionWorks(id).isEmpty())
+        coordinator().onExecutionFinished(id, current, ExecutionOutcome.Succeeded("done"))
+        assertEquals(queued.value, executionWorks(id).single().id.toString())
     }
 
     @Test
@@ -865,6 +893,7 @@ class AndroidFollowUpPolicyTest {
         // A run-now request starts an immediate execution of the task.
         val started = assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
         val executionId = requireNotNull(started.executionId).value
+        assertTrue(coordinator().onExecutionStarted(id, executionId, immediate = true))
 
         // A request that arrives while that execution runs is retained as its follow-up.
         scheduler.enqueue(
@@ -895,6 +924,7 @@ class AndroidFollowUpPolicyTest {
         val coalesced = assertNotNull(coordinator().store.followUp(id))
         assertEquals(reserved.executionId, coalesced.executionId, "the request produced a second follow-up")
         assertEquals("second", coalesced.task.inputJson, "the coalesced request merged its payload in")
+        assertEquals(RunNowOutcome.Queued(ExecutionId(reserved.executionId)), scheduler.runNow(id))
 
         // The follow-up does not run next to the execution it waits for.
         assertTrue(

@@ -124,7 +124,7 @@ enum class RunNowDisposition {
     /** The request was coalesced into an execution that already exists. */
     COALESCED,
 
-    /** The request reserved the one pending follow-up of the task. */
+    /** The request reserved or joined the one pending follow-up of the task. */
     QUEUED
 }
 

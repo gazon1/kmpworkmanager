@@ -218,9 +218,8 @@ internal class JvmTaskEngine(
          * The execution of this task that is in flight right now, if any.
          *
          * The slot is what keeps one task from being executed twice at the same time: a
-         * run-now asked for while the recurring loop is still running its worker is satisfied
-         * by that run instead of starting a second one, and a recurring execution that wakes
-         * up while a run-now is in flight waits for it.
+         * run-now asked for while the worker is running reserves a follow-up, and a recurring
+         * execution that wakes up while a run-now is in flight waits for it.
          *
          * The slot belongs to the entry and not to the generation: a worker of a replaced
          * generation that is still winding down keeps the next execution of the same task id
@@ -230,21 +229,14 @@ internal class JvmTaskEngine(
          */
         var inFlight: CompletableDeferred<Unit>? = null
 
-        /**
-         * Whether the execution that holds the slot is an immediate run.
-         *
-         * A run-now that arrives while a *recurring* execution is in flight is not satisfied
-         * by that execution - the worker may already have read its data - so it is queued as
-         * the one pending immediate run. A run-now that arrives while an *immediate* run is
-         * in flight is coalesced into it.
-         */
-        var immediateInFlight: Boolean = false
+        /** Generation that took the slot, including while a replaced worker winds down. */
+        var inFlightGeneration: Int = 0
 
         /**
          * The one pending follow-up of this task.
          *
          * There is exactly one such slot per task identity, and it is shared by the two
-         * features that need it - a run-now asked for while a scheduled execution is running,
+         * features that need it - a run-now asked for while an execution is running,
          * and an enqueue that asked for [ExistingPolicy.QUEUE_ONE_FOLLOW_UP]. A second request
          * that arrives while the slot is taken is coalesced into it: the pending work is a
          * slot, not a queue, and the backlog never grows beyond one.
@@ -253,13 +245,8 @@ internal class JvmTaskEngine(
          */
         var pendingFollowUp: PendingFollowUp? = null
 
-        /**
-         * The identity of the immediate run that currently holds the execution slot.
-         *
-         * It is what a run-now asked for during that run is coalesced into: the caller gets
-         * the identity of the execution that satisfies its request.
-         */
-        var immediateExecutionId: ExecutionId? = null
+        /** The immediate run that holds the slot but has yet to begin executing. */
+        var unstartedImmediateId: ExecutionId? = null
 
         /**
          * Bumped on every re-arm and on every cancellation.
@@ -335,6 +322,7 @@ internal class JvmTaskEngine(
      */
     fun schedule(plan: JvmTaskPlan): Boolean {
         val staleJobs = mutableListOf<Job>()
+        var droppedFollowUp: ExecutionId? = null
         val outcome = synchronized(lock) {
             if (closed || !scopeIsActive()) {
                 // A backend that is closed - or whose scope died with the caller's scope -
@@ -348,12 +336,16 @@ internal class JvmTaskEngine(
                 // entry is kept for observation, but it is not waiting for anything any
                 // more - arming it again is a new registration, not a kept one.
                 val active = existing?.takeIf { it.isActiveRegistration() }
-                applyPolicyLocked(plan, existing, active, staleJobs)
+                val pending = existing?.pendingFollowUp
+                applyPolicyLocked(plan, existing, active, staleJobs).also {
+                    if (existing?.pendingFollowUp !== pending) droppedFollowUp = pending?.executionId
+                }
             }
         }
         // The jobs are cancelled outside the lock: a cancel that blocks inside the critical
         // section would hold up every other operation on the registry.
         staleJobs.forEach { it.cancel() }
+        droppedFollowUp?.let { completeExecution(it, ExecutionOutcome.Cancelled) }
         // Started outside the lock: the job handle is registered inside it, so a cancel()
         // that arrives immediately still finds the loop to cancel.
         outcome.job?.start()
@@ -395,7 +387,7 @@ internal class JvmTaskEngine(
         }
 
         ExistingPolicy.REPLACE -> {
-            if (existing != null) staleJobs += cancelLocked(existing)
+            if (existing != null) staleJobs += cancelLocked(existing).jobs
             armLocked(plan, existing, staleJobs)
         }
 
@@ -538,24 +530,14 @@ internal class JvmTaskEngine(
 
     /** Cancels the loop of [id] and any immediate run in flight. Returns false if unknown. */
     fun cancel(id: String): Boolean {
-        var found = false
-        val jobs = synchronized(lock) {
-            val entry = entries[id]
-            if (entry == null) {
-                emptyList()
-            } else {
-                found = true
-                cancelLocked(entry)
-            }
-        }
-        jobs.forEach { it.cancel() }
-        return found
+        val cancellation = synchronized(lock) { entries[id]?.let(::cancelLocked) } ?: return false
+        finishCancellation(cancellation)
+        return true
     }
 
     /** Cancels every registered task. */
     fun cancelAll() {
-        val jobs = synchronized(lock) { entries.values.flatMap { cancelLocked(it) } }
-        jobs.forEach { it.cancel() }
+        cancelMatching { true }
     }
 
     /**
@@ -566,16 +548,7 @@ internal class JvmTaskEngine(
      * carried the tag at the moment of the transition - and not the registration that
      * replaced it afterwards.
      */
-    fun cancelByTag(tag: String): Int {
-        var count = 0
-        val jobs = synchronized(lock) {
-            val matching = entries.values.filter { tag in it.plan.tags }
-            count = matching.size
-            matching.flatMap { cancelLocked(it) }
-        }
-        jobs.forEach { it.cancel() }
-        return count
-    }
+    fun cancelByTag(tag: String): Int = cancelMatching { tag in it.plan.tags }
 
     /**
      * Cancels every task running [workerKey].
@@ -583,15 +556,21 @@ internal class JvmTaskEngine(
      * The selection and the transition happen in one critical section, exactly like
      * [cancelByTag].
      */
-    fun cancelByWorkerKey(workerKey: String): Int {
-        var count = 0
-        val jobs = synchronized(lock) {
-            val matching = entries.values.filter { workerKey in it.plan.workerKeys }
-            count = matching.size
-            matching.flatMap { cancelLocked(it) }
+    fun cancelByWorkerKey(workerKey: String): Int = cancelMatching { workerKey in it.plan.workerKeys }
+
+    private fun cancelMatching(matches: (Entry) -> Boolean): Int {
+        val cancellations = synchronized(lock) {
+            entries.values.filter(matches).map(::cancelLocked)
         }
-        jobs.forEach { it.cancel() }
-        return count
+        cancellations.forEach(::finishCancellation)
+        return cancellations.size
+    }
+
+    private class Cancellation(val jobs: List<Job>, val followUpId: ExecutionId?)
+
+    private fun finishCancellation(cancellation: Cancellation) {
+        cancellation.jobs.forEach { it.cancel() }
+        cancellation.followUpId?.let { completeExecution(it, ExecutionOutcome.Cancelled) }
     }
 
     /**
@@ -605,20 +584,21 @@ internal class JvmTaskEngine(
      * The jobs are cancelled by the caller, outside the lock: a cancel that blocks inside the
      * critical section would hold up every other operation on the registry.
      */
-    private fun cancelLocked(entry: Entry): List<Job> {
+    private fun cancelLocked(entry: Entry): Cancellation {
         val loop = entry.loop
         val immediate = entry.immediate
         entry.loop = null
         entry.immediate = null
         // A pending follow-up belongs to the generation that asked for it: it does not
         // survive the cancellation.
+        val followUpId = entry.pendingFollowUp?.executionId
         entry.pendingFollowUp = null
         // The generation moves so that a loop which is still winding down cannot write
         // the state of the task it no longer owns.
         entry.cancelled = true
         entry.generation++
         entry.state.value = TaskState.Cancelled
-        return listOfNotNull(loop, immediate)
+        return Cancellation(listOfNotNull(loop, immediate), followUpId)
     }
 
     // ── Immediate execution ───────────────────────────────────────────────────────
@@ -626,27 +606,8 @@ internal class JvmTaskEngine(
     /**
      * Runs [id] once, right now, without touching its schedule.
      *
-     * A call made while an execution of the task is already in flight is **coalesced** into
-     * that execution: no second execution starts, and the running one satisfies the request.
-     * "In flight" covers the recurring loop's own execution as well, so a run-now asked for
-     * while the recurring worker is still running is satisfied by it - and a recurring
-     * execution that wakes up while a run-now is in flight waits for that run. A task id is
-     * never executed twice at the same time.
-     *
-     * A run-now asked for while the task is only *waiting* for its next period starts an
-     * execution at once; the recurring schedule is not touched.
-     */
-    /**
-     * Runs [id] once, right now, without touching its schedule.
-     *
-     * A call made while an *immediate* run of the task is already in flight is **coalesced**
-     * into that run: no second execution starts, and the running one satisfies the request.
-     *
-     * A call made while a *recurring* execution is in flight is **queued**: the recurring
-     * worker may already have read its data, so it cannot satisfy the request. The queued run
-     * starts as soon as the recurring execution is over - and several run-nows during one
-     * recurring execution are coalesced into that single run. A queued run never runs next to
-     * the execution it was queued behind, and a cancel, a replace and a close drop it.
+     * A request shares any immediate execution that is booked and has yet to begin. Once a
+     * worker is executing, requests share one successor, which starts when the worker exits.
      *
      * A run-now asked for while the task is only *waiting* for its next period starts an
      * execution at once; the recurring schedule is not touched.
@@ -680,28 +641,7 @@ internal class JvmTaskEngine(
                         JvmRunNow(JvmImmediateResult.DEADLINE_PASSED)
                     }
 
-                    entry.inFlight != null && entry.immediateInFlight -> {
-                        // An immediate run is already in flight: the request is coalesced
-                        // into it, exactly like two run-nows next to each other. The running
-                        // execution satisfies the request - no second execution starts.
-                        log(Logger.Level.INFO, "Task $id is already running; this run is satisfied by it")
-                        JvmRunNow(JvmImmediateResult.ALREADY_RUNNING, entry.immediateExecutionId)
-                    }
-
-                    entry.inFlight != null -> {
-                        // A scheduled execution is in flight. It may already have read its
-                        // data, so it cannot satisfy this request: the run is queued behind it
-                        // in the one follow-up slot of this task. A request that arrives while
-                        // that follow-up is already reserved is coalesced into it - the
-                        // backlog never grows beyond one follow-up.
-                        val followUp = entry.pendingFollowUp ?: PendingFollowUp(
-                            plan = entry.plan,
-                            executionId = newExecutionId(),
-                            origin = FollowUpOrigin.RUN_NOW
-                        ).also { entry.pendingFollowUp = it }
-                        log(Logger.Level.INFO, "Task $id is running; this run is queued behind it")
-                        JvmRunNow(JvmImmediateResult.QUEUED, followUp.executionId)
-                    }
+                    entry.inFlight != null -> runNowWhileBusy(entry)
 
                     else -> {
                         // The slot is taken here, under the lock, and not inside the
@@ -722,6 +662,26 @@ internal class JvmTaskEngine(
         }
         launch?.let { startImmediate(it) }
         return result
+    }
+
+    /** Resolves a request against the occupied execution slot while the engine lock is held. */
+    private fun runNowWhileBusy(entry: Entry): JvmRunNow {
+        if (entry.inFlightGeneration != entry.generation) {
+            return JvmRunNow(JvmImmediateResult.PREVIOUS_GENERATION_RUNNING)
+        }
+        entry.pendingFollowUp?.let {
+            beginExecution(entry.id, it.executionId)
+            return JvmRunNow(JvmImmediateResult.QUEUED, it.executionId)
+        }
+        entry.unstartedImmediateId?.let { return JvmRunNow(JvmImmediateResult.ALREADY_RUNNING, it) }
+
+        val followUp = PendingFollowUp(
+            plan = entry.plan,
+            executionId = beginExecution(entry.id),
+            origin = FollowUpOrigin.RUN_NOW
+        )
+        entry.pendingFollowUp = followUp
+        return JvmRunNow(JvmImmediateResult.QUEUED, followUp.executionId)
     }
 
     /**
@@ -752,10 +712,13 @@ internal class JvmTaskEngine(
     ): ImmediateLaunch? {
         val token = CompletableDeferred<Unit>()
         entry.inFlight = token
-        entry.immediateInFlight = true
-        entry.immediateExecutionId = followUp.executionId
+        entry.inFlightGeneration = generation
+        entry.unstartedImmediateId = followUp.executionId
         val name = CoroutineName("kmpworker-jvm-now-${entry.id}")
         val job = scope.launch(start = CoroutineStart.LAZY, context = name) {
+            synchronized(lock) {
+                if (entry.inFlight === token) entry.unstartedImmediateId = null
+            }
             executeWithRetries(
                 entry = entry,
                 generation = generation,
@@ -775,13 +738,12 @@ internal class JvmTaskEngine(
         }
         // The execution is observable from the moment it is reserved: the slot exists even
         // before the worker starts, so that a caller that awaits it right away waits.
-        beginExecution(entry.id, followUp.executionId)
         if (job.isCancelled) {
             entry.inFlight = null
-            entry.immediateInFlight = false
-            entry.immediateExecutionId = null
+            entry.unstartedImmediateId = null
             return null
         }
+        beginExecution(entry.id, followUp.executionId)
         entry.immediate = job
         return ImmediateLaunch(entry, job, token, followUp.executionId)
     }
@@ -1038,6 +1000,7 @@ internal class JvmTaskEngine(
                 if (current == null) {
                     val fresh = CompletableDeferred<Unit>()
                     entry.inFlight = fresh
+                    entry.inFlightGeneration = generation
                     fresh
                 } else {
                     waiting = current
@@ -1060,22 +1023,25 @@ internal class JvmTaskEngine(
      */
     private fun releaseSlot(entry: Entry, token: CompletableDeferred<Unit>) {
         var launch: ImmediateLaunch? = null
+        var droppedFollowUp: ExecutionId? = null
         synchronized(lock) {
             if (entry.inFlight === token) {
                 entry.inFlight = null
-                entry.immediateInFlight = false
-                entry.immediateExecutionId = null
+                entry.unstartedImmediateId = null
                 // The follow-up that arrived while the execution was in flight starts now:
                 // the execution that held the slot is physically over, so the follow-up does
                 // not overlap with it. There is at most one of them.
                 val followUp = entry.pendingFollowUp
-                if (followUp != null && canStartPendingFollowUp(entry)) {
+                if (followUp != null) {
+                    val canStart = canStartPendingFollowUp(entry)
                     entry.pendingFollowUp = null
-                    launch = reserveImmediateLocked(entry, entry.generation, followUp)
+                    if (canStart) launch = reserveImmediateLocked(entry, entry.generation, followUp)
+                    if (launch == null) droppedFollowUp = followUp.executionId
                 }
             }
         }
         token.complete(Unit)
+        droppedFollowUp?.let { completeExecution(it, ExecutionOutcome.Cancelled) }
         launch?.let { startImmediate(it) }
     }
 
@@ -1375,7 +1341,7 @@ internal enum class FollowUpOrigin { RUN_NOW, ENQUEUE }
  *
  * @property disposition What became of the request.
  * @property executionId The identity of the execution that satisfies the request, when the
- *   engine knows it. It is the identity of the running execution for a coalesced request and
+ *   engine knows it. It is the identity of the booked execution for a coalesced request and
  *   the identity the follow-up will carry for a queued one.
  */
 internal data class JvmRunNow(
@@ -1388,15 +1354,10 @@ internal enum class JvmImmediateResult {
     /** A run was started. */
     STARTED,
 
-    /**
-     * A recurring execution is in flight; the run is queued behind it.
-     *
-     * The queued run starts as soon as the recurring execution is over. Several run-nows
-     * during one recurring execution are coalesced into that single run.
-     */
+    /** An execution is running; this request shares its one queued successor. */
     QUEUED,
 
-    /** An immediate run was already in flight; that run satisfies the request. */
+    /** An immediate run is booked and has yet to begin; that run satisfies the request. */
     ALREADY_RUNNING,
 
     /** No task is registered under that id. */
@@ -1404,6 +1365,9 @@ internal enum class JvmImmediateResult {
 
     /** The task was cancelled; a cancelled task is not run again. */
     CANCELLED,
+
+    /** Work from a replaced generation still holds the execution slot. */
+    PREVIOUS_GENERATION_RUNNING,
 
     /** The deadline of the task has passed; the work is stale and does not start. */
     DEADLINE_PASSED,

@@ -24,7 +24,7 @@ What the backend does guarantee, for as long as the process lives:
 | One loop per task identity | Recurring loops are keyed by task id; registering the same id again replaces the loop instead of adding a second one. |
 | `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an *active* task id does not reset its schedule. A task that succeeded, failed or was cancelled is not an active schedule any more - `KEEP` arms it again. |
 | `UPDATE` changes the payload | `ExistingPolicy.UPDATE` on an active task id changes the payload without resetting its timer. It applies to the runs that come next - never to the execution that is already running, and never to its retries. |
-| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A run-now asked for while a recurring execution is in flight is queued behind it; a run-now asked for while another run-now is in flight is satisfied by it. |
+| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. Requests during a running execution share one follow-up. |
 | One execution per task | A task id is never executed twice at the same time - not by two run-nows, not by a run-now next to the recurring loop, and not across a replacement. |
 | Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
 | Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
@@ -172,19 +172,15 @@ What a caller sees:
 | Situation | What happens |
 | --- | --- |
 | The task is waiting for its next period | The worker runs at once. The recurring schedule is not touched. |
-| A **recurring** execution of the task is in flight | The request is **queued**: no second execution starts next to it, and the queued run starts as soon as the recurring execution is over. The call still succeeds. |
-| Several run-nows arrive during one recurring execution | They are coalesced into one queued run: the worker runs once more, after the recurring execution is over. |
-| A **run-now** of the task is in flight | The request is **coalesced** into that run: the worker runs once, and the running one satisfies the request. |
+| An immediate run is waiting to start | The request is **coalesced** into the same execution ID. |
+| An execution is running | The request is **queued**. Run-now requests during that execution share the ID of its one successor. |
 | The task was cancelled | The call is refused: a cancelled task stays cancelled. |
 | The deadline of the task has passed | The call is refused with `BackendResult.Rejected(DEADLINE_ALREADY_PASSED)`. |
 | The backend is closed | The call is refused with `BackendResult.Rejected(BACKEND_NOT_READY)`. |
 
-A run-now during a *recurring* execution is not satisfied by that execution: the recurring
-worker may already have read its data, and the request would be lost until the next period.
-The request is therefore queued - exactly one queued run, no matter how many run-nows arrive -
-and it starts as soon as the recurring execution is over. The queued run never runs next to the
-execution it was queued behind, and a cancellation, a replacement and a close drop it. Neither
-the interval nor the calendar boundary is moved by any of it.
+The follow-up starts after the running worker exits. Once it starts, it can have one
+successor of its own. Cancellation, replacement and backend close discard a pending
+follow-up. The original interval and calendar boundary still apply.
 
 The deadline of the task applies to a run-now as well: a task whose deadline has passed is stale
 work, and a run-now does not start it. The deadline is checked again right before the worker

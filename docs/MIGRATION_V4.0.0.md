@@ -129,9 +129,8 @@ val result = executionId?.let { scheduler.awaitExecution(it) }
 ```
 
 * `runNow(id)` starts a registered task right now, without touching its schedule. A
-  repeated request is **coalesced** into the running execution; a request that arrives
-  while a *scheduled* execution is running is **queued** behind it as the one pending
-  follow-up of the task.
+  repeated request shares an immediate execution waiting to start. Requests during any
+  running execution return **Queued** with the ID of its one pending follow-up.
 * `awaitExecution(executionId)` waits for the terminal outcome of one particular run.
   Several waiters share one answer, and an identity that was never issued answers with
   `ExecutionOutcome.Unknown` instead of waiting forever.

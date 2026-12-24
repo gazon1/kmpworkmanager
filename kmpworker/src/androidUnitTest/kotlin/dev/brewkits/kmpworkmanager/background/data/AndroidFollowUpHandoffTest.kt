@@ -99,6 +99,38 @@ class AndroidFollowUpHandoffTest {
         tags = emptySet()
     )
 
+    @Test
+    fun `an immediate successor survives a failed predecessor and duplicate completion`() = runTest {
+        val coordinator = newCoordinator()
+        try {
+            coordinator.recovery.await()
+            val registration = registration().copy(constraints = Constraints(requiresCharging = true))
+            coordinator.register(TASK_ID, registration, ExistingPolicy.REPLACE)
+            val first = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            assertEquals(RunNowOutcome.Coalesced(first), coordinator.runNow(TASK_ID))
+            assertTrue(coordinator.onExecutionStarted(TASK_ID, first.value, immediate = true))
+            val successor = assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+            assertEquals(listOf(first.value), executionWorks(TASK_ID).map { it.id.toString() })
+
+            // A worker reports before WorkManager records its terminal state. Appending here
+            // would make the successor inherit a failed or cancelled prerequisite.
+            val failure = ExecutionOutcome.Failed("predecessor failed")
+            coordinator.onExecutionFinished(TASK_ID, first.value, failure)
+            coordinator.onExecutionFinished(TASK_ID, first.value, failure)
+            assertEquals(failure, coordinator.awaitExecution(first))
+            assertEquals(listOf(first.value), executionWorks(TASK_ID).map { it.id.toString() })
+            assertEquals(RunNowOutcome.Queued(successor), coordinator.runNow(TASK_ID))
+
+            workManager.cancelWorkById(UUID.fromString(first.value)).result.await()
+            val works = workManager.getWorkInfosForUniqueWorkFlow(NativeExecutionWork.executionWorkName(TASK_ID))
+                .first { infos -> infos.any { it.id.toString() == successor.value } }
+            assertEquals(1, works.count { it.id.toString() == successor.value })
+            assertEquals(WorkInfo.State.ENQUEUED, works.single { it.id.toString() == successor.value }.state)
+        } finally {
+            coordinator.close()
+        }
+    }
+
     /** The reservation of a follow-up, as it is persisted. */
     private fun followUp(
         executionId: String,

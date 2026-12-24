@@ -15,6 +15,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.UUID
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 
@@ -69,6 +70,7 @@ class AndroidBackendContractSuiteTest {
         }
 
         override suspend fun startWorker(id: String, executionId: ExecutionId) {
+            checkNotNull(workManager.getWorkInfoById(UUID.fromString(executionId.value)).await())
             executions[id] = executionId
             // The worker takes the slot of the task before it runs - exactly what the real
             // worker does when it starts.
@@ -79,11 +81,10 @@ class AndroidBackendContractSuiteTest {
 
         override suspend fun finishWorkerWith(id: String, outcome: ExecutionOutcome) {
             val executionId = requireNotNull(executions[id]) { "No execution was started for $id" }
-            // The worker reports the terminal outcome when it is over.
+            // The worker is simulated. Retire just its work record and report its outcome,
+            // leaving any successor that the callback enqueues available to the fixture.
+            workManager.cancelWorkById(UUID.fromString(executionId.value)).result.await()
             coordinator.onExecutionFinished(id, executionId.value, outcome)
-            // The work of the execution is over as well: WorkManager has to know it, or the
-            // next request would find it pending and be coalesced into it.
-            workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(id)).result.await()
         }
 
         override suspend fun closeBackend() {
@@ -109,7 +110,7 @@ class AndroidBackendContractSuiteTest {
     }
 
     @Test
-    fun `a repeated request is coalesced into the running execution`() = runTest {
+    fun `repeated requests share one follow-up after each running execution`() = runTest {
         suite().checkRepeatedRequestIsCoalesced()
     }
 

@@ -132,9 +132,9 @@ class FakeBackgroundTaskScheduler(
     /**
      * Starts the registered task [id] right now.
      *
-     * The fake keeps the contract of the real backends: an unknown task is refused, a
-     * repeated request while an execution is running is coalesced into it, and the request
-     * for a task that was never enqueued is rejected.
+     * The fake has no separate worker-start callback. Repeated requests share the same
+     * accepted execution until [finishExecution] is called. Use [BackendContractSuite]
+     * to verify follow-up scheduling against a backend with real worker callbacks.
      */
     override suspend fun runNow(id: String): RunNowOutcome {
         if (id.isBlank()) {
