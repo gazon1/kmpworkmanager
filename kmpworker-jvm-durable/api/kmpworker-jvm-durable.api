@@ -297,6 +297,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/durable/DurableStore {
 	public final fun quarantine (Ljava/sql/Connection;Ljava/lang/String;Ljava/lang/String;[BJ)V
 	public final fun quarantined ()Ljava/util/List;
 	public final fun read (Lkotlin/jvm/functions/Function1;)Ljava/lang/Object;
+	public final fun refreshMetadata (Ljava/sql/Connection;Ldev/brewkits/kmpworkmanager/jvm/durable/DurableWorkPayload;)V
 	public final fun replaceTags (Ljava/sql/Connection;Ljava/lang/String;Ljava/util/List;)V
 	public final fun schedulerRows ()Ljava/util/List;
 	public final fun schedulerRowsOf (Ljava/lang/String;)Ljava/util/List;

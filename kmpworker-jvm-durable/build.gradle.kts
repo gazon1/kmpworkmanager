@@ -16,6 +16,14 @@ plugins {
 group = "dev.brewkits"
 version = (rootProject.findProperty("VERSION_NAME") as? String) ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
 
+// The version of the scheduler engine that this backend is pinned to.
+//
+// The version is a single constant: the dependency and the compatibility test use it, so that
+// a change of the engine is a change of one line - and the test that proves the compatibility
+// of the engine has to be re-evaluated with it (see the engine version test of the durable
+// backend).
+val dbSchedulerVersion = "17.3.0"
+
 dependencies {
     // The published SPI and the in-process JVM backend: the durable backend implements the very
     // same SPI and reuses the same worker execution and chain orchestration policy.
@@ -25,7 +33,7 @@ dependencies {
     // spike evaluated (see docs/decisions/2026-12-23-db-scheduler-spike.md). It is an
     // `implementation` dependency on purpose: no db-scheduler type may appear in a public
     // signature of this artifact.
-    implementation("com.github.kagkarlsson:db-scheduler:17.3.0")
+    implementation("com.github.kagkarlsson:db-scheduler:$dbSchedulerVersion")
 
     // The versioned JSON payload contract. It is `implementation`: the persisted payload is an
     // internal detail of this backend.
@@ -130,6 +138,9 @@ tasks.test {
     // as the test JVM.
     systemProperty("durable.testClasspath", sourceSets["test"].runtimeClasspath.asPath)
     systemProperty("durable.workDir", layout.buildDirectory.dir("durable-work").get().asFile.absolutePath)
+    // The compatibility test of the engine compares the version on the classpath with the
+    // version that is pinned here.
+    systemProperty("durable.pinnedEngineVersion", dbSchedulerVersion)
     testLogging {
         events("passed", "failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL

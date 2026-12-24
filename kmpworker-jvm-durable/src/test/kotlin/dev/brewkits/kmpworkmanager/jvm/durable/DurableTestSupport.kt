@@ -187,6 +187,59 @@ internal class FailingDataSource(
 }
 
 /**
+ * A `DataSource` that blocks the writes of the metadata table.
+ *
+ * The split between the scheduler row and the metadata is the point of the transition crash
+ * test: the wrapper stops the process between the two writes, so that the parent can kill it
+ * exactly there. The block happens *before* the statement runs, so the metadata of the work
+ * item is never written.
+ */
+internal class MetaBlockingDataSource(
+    private val delegate: DataSource,
+    /** The file that is written when the block begins. */
+    private val marker: File
+) : DataSource {
+
+    /** Whether the block is active. The tests switch it on after the startup. */
+    @Volatile
+    var enabled: Boolean = false
+
+    override fun getConnection(): Connection {
+        val raw = delegate.getConnection()
+        return java.lang.reflect.Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java)
+        ) { proxy, method, args ->
+            if (enabled && method.name == "prepareStatement") {
+                val sql = args?.getOrNull(0) as? String ?: ""
+                if (sql.contains(DurableSchema.META_TABLE)) {
+                    marker.writeText("blocked")
+                    // The process waits here until it is killed: the metadata is not written.
+                    while (true) Thread.sleep(50)
+                }
+            }
+            method.invoke(raw, *(args ?: emptyArray()))
+        } as Connection
+    }
+
+    override fun getConnection(username: String?, password: String?): Connection = getConnection()
+
+    override fun getLogWriter(): PrintWriter? = null
+
+    override fun setLogWriter(out: PrintWriter?) = Unit
+
+    override fun setLoginTimeout(seconds: Int) = Unit
+
+    override fun getLoginTimeout(): Int = 0
+
+    override fun getParentLogger(): JavaLogger = JavaLogger.getLogger("blocking")
+
+    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw SQLException("not a wrapper")
+
+    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+}
+
+/**
  * An execution host that records what it was asked to run.
  *
  * The host is the only bridge between the backend and the workers, so it is also the place where

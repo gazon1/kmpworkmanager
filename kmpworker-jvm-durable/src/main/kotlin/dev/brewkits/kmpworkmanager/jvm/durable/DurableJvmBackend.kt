@@ -396,9 +396,7 @@ class DurableJvmBackend(
                 is DurableSchedulerAdapter.WriteResult.Written -> {
                     if (!keepMetadata) {
                         try {
-                            store.transaction { connection ->
-                                store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
-                            }
+                            writeMetadata(payload)
                         } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
                             // The registration was committed, but its bookkeeping was not: the
                             // work item would exist without the metadata that describes it. A
@@ -444,6 +442,47 @@ class DurableJvmBackend(
         } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
             // A storage failure is a failure of the operation, never a silent success.
             BackendResult.Failure(cause)
+        }
+    }
+
+    /**
+     * The payload of the registration that was really written.
+     *
+     * The registration is the truth: it is the row under the work id, and it holds the payload
+     * the engine will execute. The metadata describes that registration, so it is written from
+     * the row and not from the intention of the caller - two registrations of the same work id
+     * that race each other must not leave a metadata that describes the loser.
+     *
+     * A registration that disappeared in the meantime (the work ran and was removed) falls back
+     * to the payload of the caller: the metadata then describes what the caller asked for.
+     */
+    private fun registeredPayload(requested: DurableWorkPayload): DurableWorkPayload {
+        val row = store.schedulerRows().firstOrNull {
+            it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == requested.workId
+        } ?: return requested
+        return runCatching { DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8)) }
+            .getOrDefault(requested)
+    }
+
+    /**
+     * Writes the metadata of a registration.
+     *
+     * The metadata describes the registration that was **really written**: the row is read, the
+     * metadata is written, and the row is read again. If the row changed in between, the
+     * metadata is written once more - two registrations of the same work id that race each other
+     * may not leave a metadata that describes the loser.
+     *
+     * The row is read outside of the transaction on purpose: a transaction that reads the
+     * scheduler table and writes the metadata may not be able to commit when the engine writes
+     * the scheduler table at the same time.
+     */
+    private fun writeMetadata(payload: DurableWorkPayload) {
+        repeat(METADATA_WRITE_ATTEMPTS) {
+            val snapshot = registeredPayload(payload)
+            store.transaction { connection ->
+                store.upsertMetadata(connection, snapshot, DurableWorkState.ENQUEUED)
+            }
+            if (registeredPayload(payload) == snapshot) return
         }
     }
 
@@ -755,39 +794,54 @@ class DurableJvmBackend(
         // retry keeps its own attempt counter and its own deadline, and it never counts as
         // an occurrence of the periodic cadence.
         val isRetry = meta?.nextAttemptAt != null
+        // The occurrences of a replay that is already running. They are persisted, so that a
+        // process death in the middle of the replay resumes the replay instead of losing it.
+        val replayInProgress = (meta?.replayRemaining ?: 0) > 0
         var replayOwed = 0
 
         if (payload.isPeriodic() && !isRetry) {
-            val interval = payload.intervalMillis() ?: 0L
-            val decision = MissedRunPolicy.decide(
-                policy = payload.missedRunPolicy,
-                dueAtEpochMillis = dueAtEpochMillis,
-                nowEpochMillis = now,
-                intervalMillis = interval,
-                isIdempotent = payload.isIdempotent,
-                deadlineEpochMillis = payload.deadlineEpochMillis
-            )
-            if (decision.action == MissedRunPolicy.Action.SKIP && decision.missedOccurrences > 0) {
-                // The occurrences were missed and the policy says: skip them and wait for the
-                // next regular one. The next occurrence is derived from the occurrence that
-                // was missed, not from the moment of the recovery, so a restart does not move
-                // the schedule - and no catch-up burst is produced.
-                store.transaction { connection ->
-                    store.updateMeta(
-                        connection = connection,
-                        workId = payload.workId,
-                        state = DurableWorkState.ENQUEUED,
-                        finishedAt = now,
-                        now = now
-                    )
+            if (replayInProgress) {
+                // The replay was interrupted by the death of a process. The owed occurrences are
+                // the ones that were persisted - they are not computed again: the schedule
+                // moved when the process died, and a new computation would lose the
+                // occurrences that were already owed.
+                replayOwed = meta?.replayRemaining ?: 0
+            } else {
+                val interval = payload.intervalMillis() ?: 0L
+                val decision = MissedRunPolicy.decide(
+                    policy = payload.missedRunPolicy,
+                    dueAtEpochMillis = dueAtEpochMillis,
+                    nowEpochMillis = now,
+                    intervalMillis = interval,
+                    isIdempotent = payload.isIdempotent,
+                    deadlineEpochMillis = payload.deadlineEpochMillis
+                )
+                if (decision.action == MissedRunPolicy.Action.SKIP && decision.missedOccurrences > 0) {
+                    // The occurrences were missed and the policy says: skip them and wait for the
+                    // next regular one. The next occurrence is derived from the occurrence that
+                    // was missed, not from the moment of the recovery, so a restart does not move
+                    // the schedule - and no catch-up burst is produced.
+                    store.transaction { connection ->
+                        store.updateMeta(
+                            connection = connection,
+                            workId = payload.workId,
+                            state = DurableWorkState.ENQUEUED,
+                            finishedAt = now,
+                            now = now
+                        )
+                    }
+                    return DurableExecution(rescheduleAtCompletion(decision.nextOccurrenceEpochMillis))
                 }
-                return DurableExecution(rescheduleAtCompletion(decision.nextOccurrenceEpochMillis))
-            }
-            if (decision.action == MissedRunPolicy.Action.REPLAY && decision.replayCount > 1) {
-                // This run is the first of the replayed occurrences; the rest are owed. The
-                // count survives a restart, so a crash in the middle of the replay resumes
-                // the replay instead of starting it over.
-                replayOwed = decision.replayCount - 1
+                if (decision.action == MissedRunPolicy.Action.REPLAY && decision.replayCount > 0) {
+                    // This run is the first of the replayed occurrences; the rest are owed. The
+                    // count survives a restart, so a crash in the middle of the replay resumes
+                    // the replay instead of starting it over.
+                    replayOwed = decision.replayCount
+                } else if (decision.action == MissedRunPolicy.Action.RUN_ONCE) {
+                    // The missed occurrences are collapsed into this one run: it is the only run
+                    // that the policy owes, and the cadence continues afterwards.
+                    replayOwed = 1
+                }
             }
         }
 
@@ -798,7 +852,7 @@ class DurableJvmBackend(
                 state = DurableWorkState.RUNNING,
                 startedAt = now,
                 replayRemaining = if (replayOwed > 0) replayOwed else null,
-                replayOccurrence = if (replayOwed > 0) (meta?.replayOccurrence ?: 0) + 1 else null,
+                replayOccurrence = if (replayOwed > 0) (meta?.replayOccurrence ?: 0) else null,
                 now = now
             )
         }
@@ -825,9 +879,10 @@ class DurableJvmBackend(
                     val current = store.metaOf(payload.workId)
                     val remaining = current?.replayRemaining ?: 0
                     if (remaining > 0) {
-                        // A replayed occurrence is still owed: it runs right after this one.
-                        // The bound of the replay comes from the policy, and the remaining
-                        // count survives a restart.
+                        // One owed occurrence completed. The ones that are still owed run right
+                        // after this one - and the count of the owed occurrences survives a
+                        // restart, so a crash in the middle of the replay resumes it.
+                        val owed = remaining - 1
                         store.transaction { connection ->
                             store.updateMeta(
                                 connection = connection,
@@ -836,13 +891,19 @@ class DurableJvmBackend(
                                 attempt = 0,
                                 clearError = true,
                                 clearNextAttemptAt = true,
-                                replayRemaining = remaining - 1,
+                                replayRemaining = owed,
                                 replayOccurrence = (current?.replayOccurrence ?: 0) + 1,
                                 finishedAt = finishedAt,
                                 now = finishedAt
                             )
                         }
-                        return DurableExecution(rescheduleAtCompletion(finishedAt))
+                        return DurableExecution(
+                            if (owed > 0) {
+                                rescheduleAtCompletion(finishedAt)
+                            } else {
+                                rescheduleCompletion(nextDelayMillis(payload))
+                            }
+                        )
                     }
                     store.transaction { connection ->
                         store.updateMeta(
@@ -995,6 +1056,15 @@ class DurableJvmBackend(
                     store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
                 }
                 return@forEach
+            }
+            if (payload.updatedAtEpochMillis > meta.updatedAt) {
+                // The registration is newer than the metadata: the process died between the
+                // write of the row and the write of the metadata. The metadata is refreshed
+                // from the row, so that both describe the same registration - the state, the
+                // attempt counter and the chain checkpoint stay, they belong to the library.
+                store.transaction { connection ->
+                    store.refreshMetadata(connection, payload)
+                }
             }
             if (meta.state.isTerminal()) {
                 // The work item is over - the process died between the commit of the terminal
@@ -1200,6 +1270,9 @@ class DurableJvmBackend(
             tags = request.tags.toList(),
             deadlineEpochMillis = deadlineOf(request),
             policy = request.policy.name,
+            // The missed-run policy of the registration: the default of the backend, unless
+            // the caller carries one of its own.
+            missedRunPolicy = config.missedRunPolicy,
             anchorEpochMillis = if (request.trigger is TaskTrigger.Periodic) now else null,
             createdAtEpochMillis = now,
             updatedAtEpochMillis = now
@@ -1411,6 +1484,12 @@ class DurableJvmBackend(
 
         /** How long the observation of a work item follows it at most. */
         private const val OBSERVATION_TIMEOUT_MILLIS: Long = 10_000L
+
+        /**
+         * How often the metadata of a registration is written again when the registration
+         * changed while the metadata was written.
+         */
+        private const val METADATA_WRITE_ATTEMPTS: Int = 3
         private const val TAG = "KmpWorkManagerDurable"
     }
 }

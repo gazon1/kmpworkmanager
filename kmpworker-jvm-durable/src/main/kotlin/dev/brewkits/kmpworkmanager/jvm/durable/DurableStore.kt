@@ -226,6 +226,35 @@ class DurableStore(
         replaceTags(connection, payload.workId, payload.tags)
     }
 
+    /**
+     * Refreshes the metadata of a registration whose payload is newer than the metadata.
+     *
+     * The process died between the write of the scheduler row and the write of the metadata:
+     * the row is the truth, and the metadata has to describe *it*. Only the fields that belong
+     * to the payload are refreshed - the state, the attempt counter and the chain checkpoint
+     * belong to the library and are kept.
+     */
+    fun refreshMetadata(connection: Connection, payload: DurableWorkPayload) {
+        connection.prepareStatement(
+            """
+            update ${DurableSchema.META_TABLE} set
+                worker_key = ?,
+                payload_version = ?,
+                is_idempotent = ?,
+                updated_at = ?
+            where work_id = ?
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, payload.workerKey)
+            statement.setInt(2, payload.schemaVersion)
+            statement.setInt(3, if (payload.isIdempotent) 1 else 0)
+            statement.setLong(4, payload.updatedAtEpochMillis)
+            statement.setString(5, payload.workId)
+            statement.executeUpdate()
+        }
+        replaceTags(connection, payload.workId, payload.tags)
+    }
+
     /** Writes a metadata row without touching the registration itself. */
     @Suppress("CyclomaticComplexMethod") // One branch per column that may be written.
     fun updateMeta(

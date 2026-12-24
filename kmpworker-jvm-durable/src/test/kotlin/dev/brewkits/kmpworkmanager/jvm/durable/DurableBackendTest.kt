@@ -135,6 +135,60 @@ class DurableBackendTest {
     }
 
     @Test
+    fun `the periodic update of the pinned engine keeps the schedule`() = runBlocking {
+        // db-scheduler 17.3.0 has no payload-only update API: the adapter writes the payload
+        // into the table of the engine and leaves the schedule alone. This test is tied to the
+        // pinned version of the engine (see the engine version test of the durable backend):
+        // it has to be re-evaluated with every upgrade of the engine.
+        backend.start(host)
+        backend.enqueue(
+            periodic("work-1", intervalMillis = 900_000, initialDelayMillis = 60_000, inputJson = """{"v":1}""")
+        ).value()
+        val before = schedulerRows().single()
+
+        backend.enqueue(
+            periodic(
+                "work-1",
+                intervalMillis = 900_000,
+                initialDelayMillis = 60_000,
+                inputJson = """{"v":2}""",
+                policy = ExistingPolicy.UPDATE
+            )
+        ).value()
+
+        val after = schedulerRows().single()
+        assertEquals(before.executionTimeMillis, after.executionTimeMillis, "the update reset the timer")
+        assertEquals("""{"v":2}""", payloadOf("work-1")?.inputJson, "the payload was not written")
+        assertEquals(
+            900_000L,
+            (payloadOf("work-1")?.trigger as? DurableTrigger.Periodic)?.intervalMs,
+            "the update changed the schedule of the registration"
+        )
+    }
+
+    @Test
+    fun `the missed run policy of the backend is the policy of the registration`() = runBlocking {
+        val policy = DurableMissedRunPolicy(
+            kind = MissedRunPolicy.Kind.REPLAY_ALL.name,
+            maxOccurrences = 3
+        )
+        val configured = DurableJvmBackend(dataSource, testConfig().copy(missedRunPolicy = policy))
+        try {
+            configured.start(host)
+            configured.enqueue(periodic("work-1", initialDelayMillis = 60_000)).value()
+
+            assertEquals(
+                MissedRunPolicy.Kind.REPLAY_ALL.name,
+                payloadOf("work-1")?.missedRunPolicy?.kind,
+                "the policy of the backend was not applied to the registration"
+            )
+            assertEquals(3, payloadOf("work-1")?.missedRunPolicy?.maxOccurrences)
+        } finally {
+            runBlocking { configured.close() }
+        }
+    }
+
+    @Test
     fun `UPDATE of a missing registration is rejected and creates nothing`() = runBlocking {
         backend.start(host)
 

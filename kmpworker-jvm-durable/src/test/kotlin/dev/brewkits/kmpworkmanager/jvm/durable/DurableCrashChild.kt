@@ -29,6 +29,10 @@ import kotlinx.coroutines.runBlocking
  *   that the outcome of the side effect is ambiguous;
  * - `chain` - the first step of a chain completes, the second one dies: the checkpoint of the
  *   first step was committed;
+ * - `replay` - the process dies in the middle of the replay of the missed occurrences: the
+ *   occurrences that are owed are persisted, and the replay continues after the restart;
+ * - `transition` - the process dies between the two writes of a transition: the scheduler row
+ *   of the replacement was committed, its metadata was not;
  * - `close` - the process closes the backend gracefully.
  *
  * The child communicates through marker files: the parent waits for a marker and then kills the
@@ -51,7 +55,11 @@ object DurableCrashChild {
         val idempotent = args[4].toBoolean()
         markers.mkdirs()
 
-        val dataSource = TestSqliteDataSource(database)
+        val delegate = TestSqliteDataSource(database)
+        // The wrapper blocks the write of the metadata table when the mode needs a process
+        // death between the two writes of a transition.
+        val blocking = MetaBlockingDataSource(delegate, File(markers, "blocked"))
+        val dataSource: javax.sql.DataSource = blocking
         val backend = DurableJvmBackend(
             dataSource,
             DurableBackendConfig(
@@ -60,7 +68,14 @@ object DurableCrashChild {
                 heartbeatInterval = Duration.ofMillis(200),
                 missedHeartbeatsLimit = 4,
                 shutdownMaxWait = Duration.ofSeconds(2),
-                defaultMaxRetries = 2
+                defaultMaxRetries = 2,
+                // The replay of the missed occurrences is an explicit opt-in: the child
+                // registers a periodic work item with it, so that the crash happens in the
+                // middle of a replay.
+                missedRunPolicy = DurableMissedRunPolicy(
+                    kind = MissedRunPolicy.Kind.REPLAY_ALL.name,
+                    maxOccurrences = 2
+                )
             )
         )
         val host = CrashHost(markers, mode)
@@ -78,6 +93,57 @@ object DurableCrashChild {
                         policy = ExistingPolicy.REPLACE
                     )
                 )
+            }
+
+            "replay" -> runBlocking {
+                backend.enqueue(
+                    BackendTaskRequest(
+                        id = workId,
+                        trigger = TaskTrigger.Periodic(
+                            intervalMs = 3_600_000,
+                            // The registration is armed far in the future: the occurrence is
+                            // moved into the past afterwards, so that the engine cannot claim
+                            // the work before the missed occurrences exist.
+                            initialDelayMs = 60_000
+                        ),
+                        workerKey = "worker",
+                        policy = ExistingPolicy.REPLACE,
+                        isIdempotent = idempotent
+                    )
+                )
+                // Three occurrences are missed: the policy replays two of them at most.
+                moveIntoThePast(database, workId, 3 * 3_600_000)
+                File(markers, "enqueued").writeText("enqueued")
+            }
+
+            "transition" -> {
+                // The first registration of the work item is committed completely.
+                runBlocking {
+                    backend.enqueue(
+                        BackendTaskRequest(
+                            id = workId,
+                            trigger = TaskTrigger.OneTime(initialDelayMs = 60_000),
+                            workerKey = "worker-a",
+                            policy = ExistingPolicy.REPLACE,
+                            isIdempotent = idempotent
+                        )
+                    )
+                }
+                File(markers, "committed").writeText("committed")
+                // The replacement is written: the scheduler row is committed, and the process
+                // dies before the metadata of the replacement is written.
+                blocking.enabled = true
+                runBlocking {
+                    backend.enqueue(
+                        BackendTaskRequest(
+                            id = workId,
+                            trigger = TaskTrigger.OneTime(initialDelayMs = 60_000),
+                            workerKey = "worker-b",
+                            policy = ExistingPolicy.REPLACE,
+                            isIdempotent = idempotent
+                        )
+                    )
+                }
             }
 
             else -> runBlocking {
@@ -120,6 +186,27 @@ object DurableCrashChild {
     }
 }
 
+/**
+ * Moves the due time of a registration into the past.
+ *
+ * The child owns the database file, so it may write to it directly: that is how an occurrence
+ * that was missed while the process was down is simulated.
+ */
+private fun moveIntoThePast(database: File, workId: String, millis: Long) {
+    val connection = java.sql.DriverManager.getConnection("jdbc:sqlite:${database.absolutePath}")
+    try {
+        connection.prepareStatement(
+            "update scheduled_tasks set execution_time = ? where task_instance = ?"
+        ).use { statement ->
+            statement.setTimestamp(1, java.sql.Timestamp(System.currentTimeMillis() - millis))
+            statement.setString(2, workId)
+            statement.executeUpdate()
+        }
+    } finally {
+        connection.close()
+    }
+}
+
 /** The execution bridge of the child process. */
 private class CrashHost(
     private val markers: File,
@@ -152,6 +239,14 @@ private class CrashHost(
                     File(markers, "effect-" + request.workerKey).writeText("effect")
                     Runtime.getRuntime().halt(DurableCrashChild.CRASH_EXIT_CODE)
                 }
+            }
+
+            "replay" -> {
+                // The first replayed occurrence runs and the process dies: the occurrences
+                // that are still owed are persisted, and the replay continues after the
+                // restart.
+                File(markers, "run-1").writeText("run")
+                Runtime.getRuntime().halt(DurableCrashChild.CRASH_EXIT_CODE)
             }
         }
         return WorkerResult.Success("done")

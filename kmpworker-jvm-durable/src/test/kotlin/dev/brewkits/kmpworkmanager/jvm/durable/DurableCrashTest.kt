@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -210,6 +211,71 @@ class DurableCrashTest {
             host.requests.count { it.workerKey == "step-1" },
             "the chain ran an already checkpointed step again"
         )
+    }
+
+    @Test
+    fun `the replay of the missed occurrences continues after the process died`() = runBlocking {
+        val markerDirectory = markers("replay")
+        val child = launch("replay", markerDirectory, idempotent = true)
+        awaitMarker(markerDirectory, "run-1")
+        assertTrue(child.waitFor(30, TimeUnit.SECONDS), "the child did not die")
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        // The replay continues where the dead process left it: the occurrence that was owed
+        // runs again, and the second replayed occurrence runs after it. The count of the
+        // completed occurrences is the one of the metadata - it is written when a run ends.
+        awaitCondition(description = "the replay to continue") {
+            store.metaOf("work-1")?.replayOccurrence == 2
+        }
+        assertEquals(
+            2,
+            host.countOf("work-1"),
+            "the replay exceeded the bound of the missed-run policy"
+        )
+        assertEquals(
+            0,
+            store.metaOf("work-1")?.replayRemaining,
+            "the replay is not finished"
+        )
+    }
+
+    @Test
+    fun `a work item survives a process death between the two writes of a transition`() = runBlocking {
+        val markerDirectory = markers("transition")
+        val child = launch("transition", markerDirectory)
+        awaitMarker(markerDirectory, "committed")
+        awaitMarker(markerDirectory, "blocked")
+        kill(child)
+
+        // The scheduler row of the replacement was committed before the process died.
+        val row = store.schedulerRows().firstOrNull { it.taskInstance == "work-1" }
+        assertNotNull(row, "the registration was lost by the process death")
+        val payload = DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8))
+        assertEquals("worker-b", payload.workerKey, "the replacement was not written")
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        // The recovery restores one consistent state: the metadata describes the registration
+        // that was really written, and the state of the work item is kept.
+        assertEquals(
+            "worker-b",
+            store.metaOf("work-1")?.workerKey,
+            "the metadata does not describe the registration that was written"
+        )
+        assertEquals(
+            DurableWorkState.ENQUEUED,
+            store.metaOf("work-1")?.state,
+            "the recovery did not restore a consistent state"
+        )
+
+        // And the work item itself is not lost: it still runs.
+        makeDue("work-1")
+        awaitCondition(description = "the recovered work to run") { host.countOf("work-1") == 1 }
     }
 
     @Test

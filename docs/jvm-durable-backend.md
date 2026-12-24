@@ -159,6 +159,7 @@ The reconciliation does one of three things per registration:
 | State found | What the recovery does |
 | --- | --- |
 | A row without metadata (a crash between the two writes) | The metadata is recreated from the payload. The work item is not lost and not registered twice. |
+| A row that is **newer** than its metadata (a crash between the two writes of a transition) | The metadata is refreshed from the row: the worker key, the payload version and the idempotency assertion of the registration that was really written. The state, the attempt counter and the chain checkpoint are kept - they belong to the library. |
 | Metadata in a terminal state (the process died before the row was removed) | The row is removed. A finished one-time item never runs again. |
 | Metadata says `RUNNING` but the row is gone | The item becomes `INTERRUPTED` with a reason. The outcome is unknown, and the item stays visible. |
 
@@ -236,6 +237,14 @@ The rules that hold for every policy and every trigger:
   combination is refused at enqueue time.
 - One work item is never executed **concurrently with itself**, not even while it replays.
 - The cadence stays a **fixed delay** after the replay: a replay is not a catch-up burst.
+- A replay that a **process death** interrupts **continues** after the restart: the occurrences
+  that are still owed are persisted with the metadata, so the restart resumes the replay instead
+  of dropping the occurrences that were owed. The bound of the policy still holds.
+
+The policy of a registration is the policy of the backend
+(`DurableBackendConfig.missedRunPolicy`), and it is written into the payload of the
+registration - so the decision of a recovery is the decision of the configuration, not a guess
+of the running process.
 
 ## Data at rest
 
@@ -334,6 +343,19 @@ The backend **fails closed**:
   "delete the file and start fresh" path, and no `close()` that deletes anything.
 - A single unreadable **payload** does not fail the startup: the work item is quarantined with
   its bytes and its reason, and the rest of the backend keeps working.
+
+## The engine version
+
+The scheduler engine is **pinned**: db-scheduler **17.3.0** is the version the backend is built
+and proven against. The version is a single constant in the build of the module, and the
+dependency and the compatibility test use it, so that an upgrade is a change of one line.
+
+db-scheduler 17.3.0 has no public payload-only update API for a periodic registration: the
+adapter writes the payload into the table of the engine and leaves the schedule alone. That
+compatibility write is proven by a behavioural test - the update of a periodic registration
+keeps the execution time and changes only the payload - and the test is **tied to the pinned
+version**: it fails when the engine is upgraded, because the schema, the migrations, the task
+identity rules and the update APIs of the new version have to be checked again.
 
 ## The deployment model
 

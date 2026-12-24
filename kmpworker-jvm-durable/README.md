@@ -66,6 +66,9 @@ startup and refuses to start otherwise.
   schedules and the chain checkpoints stay.
 - `BOOT_RECOVERY` is **not** advertised: nothing starts a JVM after an operating system
   reboot.
+- The scheduler engine is **pinned** to db-scheduler 17.3.0. The compatibility of that exact
+  version - the payload-only update of a periodic registration - is proven by a behavioural
+  test that is tied to the pinned version.
 
 ## The data at rest
 
