@@ -9,7 +9,9 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
+import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -75,7 +77,7 @@ class AndroidFollowUpPolicyTest {
             }
             assertNotNull(store.followUp("task"), "the follow-up was not reserved")
             // It is dropped while that write is still in flight.
-            store.dropFollowUps("task")
+            store.dropFollowUps(listOf("task"))
             reserved.get()
 
             // The persisted state must not hold the dropped follow-up: an older snapshot of
@@ -100,6 +102,9 @@ class AndroidFollowUpPolicyTest {
 
         /** The size of the payload that makes one write of the state slower than another. */
         private const val BIG_PAYLOAD = 8_000_000
+
+        /** The shortest interval a periodic task may have. */
+        private const val PERIODIC_INTERVAL_MS = 15 * 60_000L
     }
 
     @BeforeTest
@@ -337,7 +342,7 @@ class AndroidFollowUpPolicyTest {
     }
 
     @Test
-    fun `an update keeps the follow-up that was already accepted`() = runTest {
+    fun `an update of a one-time task replaces the registration and drops the follow-up`() = runTest {
         val id = "follow-up-android-update"
         val running = "55555555-5555-5555-5555-555555555555"
 
@@ -357,11 +362,58 @@ class AndroidFollowUpPolicyTest {
         )
         val reserved = assertNotNull(coordinator().store.followUp(id))
 
-        // The registration is updated: the payload of the registration changes, the payload
-        // of the follow-up that was already accepted does not.
+        // The registration is updated. A one-time task has no timer that an update could
+        // keep: WorkManager replaces the work of a one-time task, so the update is a
+        // replacement - and the follow-up of the replaced generation goes with it.
         scheduler.enqueue(
             id = id,
             trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "Sync",
+            inputJson = "updated",
+            policy = ExistingPolicy.UPDATE
+        )
+
+        assertNull(
+            coordinator().store.followUp(id),
+            "the replaced generation kept the follow-up it had reserved"
+        )
+        assertEquals(
+            ExecutionOutcome.Cancelled,
+            withTimeout(AWAIT_TIMEOUT_MS) {
+                scheduler.awaitExecution(ExecutionId(reserved.executionId))
+            },
+            "the follow-up of the replaced generation was not completed"
+        )
+        assertEquals("updated", coordinator().store.registration(id)?.inputJson)
+    }
+
+    @Test
+    fun `an update of a periodic task keeps the follow-up that was already accepted`() = runTest {
+        val id = "follow-up-android-periodic-update"
+        val running = "14141414-1414-1414-1414-141414141414"
+
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.Periodic(intervalMs = PERIODIC_INTERVAL_MS),
+            workerClassName = "Sync",
+            inputJson = "first"
+        )
+        check(coordinator().onExecutionStarted(id, running, immediate = false))
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.Periodic(intervalMs = PERIODIC_INTERVAL_MS),
+            workerClassName = "Sync",
+            inputJson = "first",
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+        val reserved = assertNotNull(coordinator().store.followUp(id))
+
+        // The registration of a periodic task is updated: only the payload changes, the
+        // timer of the task is not reset - and the follow-up that was already accepted stays
+        // valid, because it belongs to the same lifecycle.
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.Periodic(intervalMs = PERIODIC_INTERVAL_MS),
             workerClassName = "Sync",
             inputJson = "updated",
             policy = ExistingPolicy.UPDATE
@@ -471,6 +523,261 @@ class AndroidFollowUpPolicyTest {
                 "the race left the waiter of the execution without an outcome: $outcome"
             )
         }
+    }
+
+    // -- The cancellation of a task that is not named directly ----------------------
+
+    /**
+     * Registers a task with a tag, starts a scheduled execution of it and asks for a
+     * run-now: the request is queued as the one pending follow-up of the task.
+     */
+    private suspend fun reservePendingFollowUpOf(
+        id: String,
+        running: String,
+        workerClassName: String,
+        tags: Set<String> = emptySet()
+    ): ExecutionId {
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = workerClassName,
+            inputJson = "first",
+            tags = tags
+        )
+        check(coordinator().onExecutionStarted(id, running, immediate = false)) {
+            "the running execution could not take the slot of the task"
+        }
+        val queued = assertIs<RunNowOutcome.Queued>(scheduler.runNow(id))
+        return requireNotNull(queued.executionId) {
+            "the queued request did not name the execution it reserved"
+        }
+    }
+
+    @Test
+    fun `a cancel by tag invalidates the pending follow-up`() = runTest {
+        val id = "follow-up-android-cancel-tag"
+        val running = "12121212-1212-1212-1212-121212121212"
+        val executionId = reservePendingFollowUpOf(id, running, "SyncWorker", tags = setOf("group"))
+
+        // A caller waits for the outcome of the execution the queued request handed out.
+        val waiter = async { scheduler.awaitExecution(executionId) }
+        yield()
+
+        // The task is cancelled by its tag: the reservation is not a work of WorkManager,
+        // so the backend has to invalidate it itself.
+        scheduler.cancelByTag("group")
+
+        assertEquals(
+            ExecutionOutcome.Cancelled,
+            withTimeout(AWAIT_TIMEOUT_MS) { waiter.await() },
+            "the cancelled reservation left its waiter without an outcome"
+        )
+        assertNull(coordinator().store.followUp(id), "the cancelled reservation was kept")
+
+        // The worker of the running execution finishes after the cancellation: the
+        // follow-up does not start.
+        coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
+        assertTrue(
+            executionWorks(id).isEmpty(),
+            "the follow-up of the task that was cancelled by its tag started"
+        )
+    }
+
+    @Test
+    fun `a cancel by worker class invalidates the pending follow-up`() = runTest {
+        val id = "follow-up-android-cancel-class"
+        val running = "13131313-1313-1313-1313-131313131313"
+        val executionId = reservePendingFollowUpOf(id, running, "SyncWorker")
+
+        val waiter = async { scheduler.awaitExecution(executionId) }
+        yield()
+
+        scheduler.cancelByWorkerClass("SyncWorker")
+
+        assertEquals(
+            ExecutionOutcome.Cancelled,
+            withTimeout(AWAIT_TIMEOUT_MS) { waiter.await() },
+            "the cancelled reservation left its waiter without an outcome"
+        )
+        assertNull(coordinator().store.followUp(id), "the cancelled reservation was kept")
+
+        coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
+        assertTrue(
+            executionWorks(id).isEmpty(),
+            "the follow-up of the task that was cancelled by its worker class started"
+        )
+    }
+
+    @Test
+    fun `a cancel by tag leaves the tasks that do not carry it alone`() = runTest {
+        val id = "follow-up-android-cancel-tag-other"
+        val running = "14141414-1414-1414-1414-141414141414"
+        reservePendingFollowUpOf(id, running, "SyncWorker", tags = setOf("other"))
+
+        scheduler.cancelByTag("group")
+
+        assertNotNull(
+            coordinator().store.followUp(id),
+            "the cancellation of another group dropped the reservation of this task"
+        )
+    }
+
+    // -- A cancelled task does not come back -------------------------------------
+
+    @Test
+    fun `a run-now after a cancel is refused`() = runTest {
+        val id = "follow-up-android-cancel-refused"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "SyncWorker"
+        )
+
+        scheduler.cancel(id)
+
+        val rejected = assertIs<RunNowOutcome.Rejected>(scheduler.runNow(id))
+        assertEquals(RunNowRejection.INVALID_REQUEST, rejected.reason)
+    }
+
+    @Test
+    fun `a registration after a cancel runs again with a new generation`() = runTest {
+        val id = "follow-up-android-cancel-again"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "SyncWorker",
+            inputJson = "first"
+        )
+        val generation = coordinator().store.generation(id)
+
+        scheduler.cancel(id)
+        val afterCancel = coordinator().store.generation(id)
+        assertTrue(
+            afterCancel > generation,
+            "the cancellation did not move the generation of the task on"
+        )
+
+        // A new registration is a new lifecycle: it gets a generation that was never used
+        // before, so that a worker of the cancelled registration cannot be mistaken for a
+        // worker of this one.
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "SyncWorker",
+            inputJson = "second"
+        )
+        assertTrue(
+            coordinator().store.generation(id) > afterCancel,
+            "the registration after the cancellation reused the generation of the cancelled one"
+        )
+
+        val outcome = assertIs<RunNowOutcome.Started>(scheduler.runNow(id))
+        assertNotNull(outcome.executionId)
+    }
+
+    // -- The requests that are overtaken by a replacement -------------------------
+
+    @Test
+    fun `a run-now does not run the payload of a replaced registration`() = runTest {
+        val id = "follow-up-android-run-now-replace"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "OldWorker",
+            inputJson = "old"
+        )
+
+        // The request waits in the middle of its preparation: the registration is replaced
+        // while it is in flight.
+        val gate = CompletableDeferred<Unit>()
+        coordinator().decisionBarrier = { gate.await() }
+        val request = async { scheduler.runNow(id) }
+        yield()
+
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "NewWorker",
+            inputJson = "new",
+            policy = ExistingPolicy.REPLACE
+        )
+        gate.complete(Unit)
+
+        val outcome = request.await()
+        assertIs<RunNowOutcome.Started>(outcome)
+        val works = executionWorks(id)
+        assertTrue(
+            works.none { "worker-OldWorker" in it.tags },
+            "the payload of the replaced registration ran: $works"
+        )
+    }
+
+    @Test
+    fun `a follow-up request does not bind a stale payload to a new generation`() = runTest {
+        val id = "follow-up-android-stale-request"
+        val running = "15151515-1515-1515-1515-151515151515"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "SyncWorker",
+            inputJson = "first"
+        )
+        check(coordinator().onExecutionStarted(id, running, immediate = false))
+
+        // The request waits in the middle of its preparation: the registration is replaced
+        // while it is in flight.
+        val gate = CompletableDeferred<Unit>()
+        coordinator().decisionBarrier = { gate.await() }
+        val request = async {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+                workerClassName = "SyncWorker",
+                inputJson = "stale",
+                policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+            )
+        }
+        yield()
+
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "SyncWorker",
+            inputJson = "new",
+            policy = ExistingPolicy.REPLACE
+        )
+        gate.complete(Unit)
+        request.await()
+
+        assertNull(
+            coordinator().store.followUp(id),
+            "the stale request created a follow-up for the replacement"
+        )
+    }
+
+    @Test
+    fun `the late finish of an old worker does not release the slot of a new execution`() = runTest {
+        val id = "follow-up-android-slot"
+        val running = "16161616-1616-1616-1616-161616161616"
+        scheduler.enqueue(
+            id = id,
+            trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+            workerClassName = "SyncWorker"
+        )
+        check(coordinator().onExecutionStarted(id, running, immediate = false))
+
+        // The worker of the old generation finishes and gives the slot of the task back.
+        coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
+
+        // A new execution of the task takes the slot.
+        val current = "17171717-1717-1717-1717-171717171717"
+        check(coordinator().onExecutionStarted(id, current, immediate = true))
+
+        // The old worker reports again: it must not give the slot of the new execution back.
+        coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
+
+        val coalesced = assertIs<RunNowOutcome.Coalesced>(scheduler.runNow(id))
+        assertEquals(ExecutionId(current), coalesced.executionId)
     }
 
     @Test

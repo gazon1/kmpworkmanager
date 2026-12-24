@@ -46,7 +46,14 @@ internal class NativeExecutionStore(
     /** Remembers a registered task so that a run-now request can execute it again. */
     fun register(taskId: String, task: RegisteredTask) {
         synchronized(lock) {
-            state = state.copy(registrations = state.registrations + (taskId to task.toPersisted()))
+            // The generation that was issued for the task never moves back: a registration
+            // that is older than the last issued generation belongs to a lifecycle that is
+            // over.
+            val issued = maxOf(state.generations[taskId] ?: 0L, task.generation)
+            state = state.copy(
+                registrations = state.registrations + (taskId to task.toPersisted()),
+                generations = state.generations + (taskId to issued)
+            )
             pendingWrite?.cancel(false)
             pendingWrite = writer.schedule(
                 { writeSafely() },
@@ -56,10 +63,9 @@ internal class NativeExecutionStore(
         }
     }
 
-    /** Forgets a task that is not registered any more. */
-    fun unregister(taskId: String) = synchronized(lock) {
-            state = state.copy(registrations = state.registrations - taskId)
-            writeCurrent()
+    /** Every registration this process knows. */
+    fun registrations(): Map<String, RegisteredTask> = synchronized(lock) {
+        state.registrations.mapValues { it.value.toRegisteredTask() }
     }
 
     /** The registration of a task, if this process knows it. */
@@ -68,14 +74,38 @@ internal class NativeExecutionStore(
     }
 
     /**
-     * The generation of the registration of a task.
+     * The generation that was issued last for a task.
      *
-     * The generation is the identity of a registration: every registration that replaces
-     * the previous one moves it on, and a pending follow-up belongs to the generation that
-     * reserved it. Zero means that the task is not registered at all.
+     * The generation is the identity of the lifecycle of a registration: every
+     * registration that replaces the previous one moves it on, a cancellation moves it on
+     * as well, and it never moves back - a worker of an old lifecycle can therefore never
+     * be mistaken for a worker of a new one. Zero means that the task was never registered.
      */
     fun generation(taskId: String): Long = synchronized(lock) {
-        state.registrations[taskId]?.generation ?: 0L
+        state.generations[taskId] ?: state.registrations[taskId]?.generation ?: 0L
+    }
+
+    /**
+     * Cancels the registrations of the given tasks: they must not run any more.
+     *
+     * A registration is kept as the tombstone of a cancelled task - it is what tells a later
+     * run-now request that the task was cancelled. The generation of every cancelled task
+     * moves on, so that a worker of a cancelled registration cannot write the state of a
+     * registration that comes after it. The generation never moves back, not even when the
+     * task is registered again.
+     */
+    fun cancelRegistrations(taskIds: Collection<String>) = synchronized(lock) {
+        if (taskIds.isEmpty()) return@synchronized
+        val registrations = state.registrations.mapValues { (taskId, task) ->
+            if (taskId in taskIds) task.copy(cancelled = true) else task
+        }
+        val generations = state.generations.toMutableMap()
+        taskIds.forEach { taskId ->
+            val registration = state.registrations[taskId] ?: return@forEach
+            generations[taskId] = (generations[taskId] ?: registration.generation) + 1L
+        }
+        state = state.copy(registrations = registrations, generations = generations)
+        writeCurrent()
     }
 
     /** Retains the one follow-up of a task. */
@@ -102,7 +132,8 @@ internal class NativeExecutionStore(
     }
 
     /**
-     * Drops the follow-up of a task - or every pending follow-up when no task is named.
+     * Drops the follow-ups of the given tasks - or every pending follow-up when no task is
+     * named.
      *
      * A follow-up whose registration is gone must not start; a scheduler that closes drops
      * them all, because it starts no new work any more.
@@ -110,15 +141,15 @@ internal class NativeExecutionStore(
      * The dropped follow-ups are handed back to the caller: the execution they handed out is
      * over now, and only the caller knows the waiters that have to be released.
      */
-    fun dropFollowUps(taskId: String? = null): List<PersistedFollowUp> = synchronized(lock) {
+    fun dropFollowUps(taskIds: Collection<String>? = null): List<PersistedFollowUp> = synchronized(lock) {
         val dropped = when {
-            taskId == null -> state.followUps.values.toList()
-            taskId in state.followUps -> listOf(state.followUps.getValue(taskId))
-            else -> emptyList()
+            taskIds == null -> state.followUps.values.toList()
+            taskIds.isEmpty() -> emptyList()
+            else -> taskIds.mapNotNull { state.followUps[it] }
         }
         if (dropped.isNotEmpty()) {
             state = state.copy(
-                followUps = if (taskId == null) emptyMap() else state.followUps - taskId
+                followUps = if (taskIds == null) emptyMap() else state.followUps - taskIds.toSet()
             )
             writeCurrent()
         }

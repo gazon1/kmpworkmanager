@@ -69,22 +69,42 @@ internal class NativeExecutionCoordinator(
      */
     private val startedFollowUps = LinkedHashMap<String, MutableSet<String>>()
 
+    /**
+     * A seam for the tests: it is awaited right before a decision is taken.
+     *
+     * A test uses it to change the state of a task while a request is in flight - the
+     * replacement that a request that was prepared before it must not overtake.
+     */
+    internal var decisionBarrier: (suspend () -> Unit)? = null
+
     // -- Registration ----------------------------------------------------------
 
     /**
      * Remembers a registered task so that a run-now request can execute it again.
      *
-     * The registration has a *generation*: the identity of that registration. A registration
-     * that replaces the previous one moves the generation on, and the pending follow-up of
-     * the previous generation is dropped with it - it belongs to a registration that is
-     * gone. An update keeps the generation: it changes the payload of the registration, not
-     * the registration itself, and the follow-up it already accepted stays valid.
+     * The registration has a *generation*: the identity of the lifecycle of that
+     * registration. A registration that replaces the previous one moves the generation on,
+     * and the pending follow-up of the previous generation is dropped with it - it belongs
+     * to a registration that is gone. An update keeps the generation: it changes the
+     * payload of the registration, not the registration itself, and the follow-up it already
+     * accepted stays valid.
+     *
+     * [policy] is the *effective* policy - the one that was really applied. A one-time task
+     * that was updated is a replacement: WorkManager replaces the work of a one-time task,
+     * and the registration has to say the same, or a follow-up of the replaced registration
+     * would still be started.
      */
     fun register(taskId: String, task: RegisteredTask, policy: ExistingPolicy) {
         synchronized(lock) {
             val current = store.generation(taskId)
+            val registration = store.registration(taskId)
             val generation = when {
                 current == 0L -> 1L
+                // A registration that follows a cancellation starts a new lifecycle: the
+                // generation of the cancelled one is never handed out again, so that a
+                // worker of the cancelled registration cannot be mistaken for a worker of
+                // the new one.
+                registration?.cancelled == true -> current + 1L
                 policy == ExistingPolicy.UPDATE || policy == ExistingPolicy.KEEP -> current
                 else -> current + 1L
             }
@@ -93,37 +113,46 @@ internal class NativeExecutionCoordinator(
                 // work of a follow-up that was already started belongs to it as well.
                 invalidateFollowUps(taskId)
             }
-            store.register(taskId, task.copy(generation = generation))
+            store.register(taskId, task.copy(generation = generation, cancelled = false))
+        }
+    }
+
+    /**
+     * Cancels the registrations that match, with everything that belongs to them.
+     *
+     * A cancellation is more than the cancellation of a work: the pending follow-up of a task
+     * is not a work of WorkManager yet, and it would start as soon as the execution it waits
+     * for is over. The follow-up of a cancelled task is therefore dropped with it, and the
+     * execution it handed out is completed with [ExecutionOutcome.Cancelled]. The work of a
+     * follow-up that was already started is cancelled with it.
+     *
+     * The registration of a cancelled task is kept as its tombstone and its generation moves
+     * on: a cancelled task must not run any more, not even through a run-now request, and a
+     * worker that is still winding down must not be able to write the state of a
+     * registration that comes after it.
+     */
+    fun cancelTasks(matches: (taskId: String, task: RegisteredTask) -> Boolean) {
+        synchronized(lock) {
+            val matching = store.registrations()
+                .filter { matches(it.key, it.value) }
+                .keys
+            // The pending follow-ups of the matching tasks are dropped in one step...
+            store.dropFollowUps(matching).forEach { cancelFollowUp(it) }
+            // ...the follow-ups that were already started are cancelled with them...
+            matching.forEach { cancelStartedFollowUps(it) }
+            // ...and the registrations themselves are cancelled: they must not run any more.
+            store.cancelRegistrations(matching)
         }
     }
 
     /**
      * Drops the follow-up of a task: the registration it belonged to is gone.
      *
-     * The execution the follow-up handed out is over now: its waiters are released with
-     * [ExecutionOutcome.Cancelled] and the work of a follow-up that was already started is
-     * cancelled with it. Without a task every pending follow-up is dropped: the backend
-     * starts no new work any more.
-     */
-    fun dropFollowUps(taskId: String? = null) {
-        synchronized(lock) {
-            if (taskId == null) {
-                store.dropFollowUps().forEach { cancelFollowUp(it) }
-                startedFollowUps.keys.toList().forEach { cancelStartedFollowUps(it) }
-            } else {
-                invalidateFollowUps(taskId)
-            }
-        }
-    }
-
-    /**
-     * Drops the follow-up of a task and completes the executions it handed out.
-     *
      * The lock is held: the check that the follow-up is still the current one and the start
      * of its work are one step, so that a replacement cannot slip in between them.
      */
     private fun invalidateFollowUps(taskId: String) {
-        store.dropFollowUps(taskId).forEach { cancelFollowUp(it) }
+        store.dropFollowUps(listOf(taskId)).forEach { cancelFollowUp(it) }
         cancelStartedFollowUps(taskId)
     }
 
@@ -168,29 +197,34 @@ internal class NativeExecutionCoordinator(
         if (taskId.isBlank()) {
             return RunNowOutcome.Rejected(RunNowRejection.INVALID_REQUEST, "The task id must not be blank")
         }
-        val task = store.registration(taskId) ?: return RunNowOutcome.UnknownTask
-        if (task.isChain) {
-            return RunNowOutcome.Rejected(
-                RunNowRejection.CHAIN_ID,
-                "The id names a chain; a chain is not run as a whole"
-            )
+        // The registration is read again under the lock, after the queries of WorkManager:
+        // the queries are suspending calls, and a registration that was replaced while they
+        // were running must not deliver its payload.
+        var attempt = 0
+        while (true) {
+            attempt++
+            val snapshot = store.registration(taskId) ?: return RunNowOutcome.UnknownTask
+            when (val decision = decideRunNow(taskId, snapshot, lastChance = attempt >= RUN_NOW_ATTEMPTS)) {
+                is RunNowDecision.Finished -> return decision.outcome
+                // The registration changed while the request was prepared: the request starts
+                // over with the registration that is current now.
+                RunNowDecision.Stale -> Unit
+            }
         }
-        if (!task.immediateSupported) {
-            return RunNowOutcome.Rejected(
-                RunNowRejection.UNSUPPORTED,
-                "The task runs on a path that has no immediate execution"
-            )
-        }
-        val deadline = task.deadlineMs
-        if (deadline != null && deadline < System.currentTimeMillis()) {
-            return RunNowOutcome.Rejected(
-                RunNowRejection.DEADLINE_ALREADY_PASSED,
-                "The deadline of the task has passed"
-            )
-        }
+    }
 
-        // The queries happen before the lock: they are suspending calls, and the decision that
-        // follows is the part that has to be atomic with the enqueue.
+    /**
+     * Takes the decision of a run-now request against the registration that is current.
+     *
+     * The queries of WorkManager happen before the lock: they are suspending calls, and the
+     * decision that follows is the part that has to be atomic with the enqueue. The lock is
+     * never held while they run.
+     */
+    private suspend fun decideRunNow(
+        taskId: String,
+        snapshot: RegisteredTask,
+        lastChance: Boolean
+    ): RunNowDecision {
         val scheduledInfos = workManager.getWorkInfosForUniqueWork(taskId).await()
         val runningInfo = scheduledInfos.firstOrNull { it.state == WorkInfo.State.RUNNING }
         val scheduledRunning = runningInfo != null
@@ -198,13 +232,31 @@ internal class NativeExecutionCoordinator(
         val pendingExecution = workManager.getWorkInfosForUniqueWork(executionWorkName).await()
             .firstOrNull { !it.state.isFinished }
 
+        // The seam the tests use to change the state of the task while the request is in
+        // flight.
+        decisionBarrier?.invoke()
+
         synchronized(lock) {
+            // The registration is read again: the snapshot may be one that is gone by now.
+            val task = store.registration(taskId)
+                ?: return RunNowDecision.Finished(RunNowOutcome.UnknownTask)
+            // A cancelled task stays cancelled: running it now would undo the cancellation
+            // the caller already observed.
+            val refusal = refusalOf(taskId, task)
+            if (refusal != null) {
+                return RunNowDecision.Finished(refusal)
+            }
+            if (task.generation != snapshot.generation && !lastChance) {
+                // The registration was replaced while the request was prepared: the payload
+                // of the snapshot is stale and must not run. The request starts over.
+                return RunNowDecision.Stale
+            }
             val slot = slots.current(taskId)
 
             // An immediate execution of the task is already in flight: the request is
             // satisfied by it. No second execution starts.
             if (slot != null && slot.immediate) {
-                return RunNowOutcome.Coalesced(ExecutionId(slot.executionId))
+                return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(slot.executionId)))
             }
 
             // A scheduled execution of the task is in flight. It cannot be interrupted, so
@@ -213,7 +265,7 @@ internal class NativeExecutionCoordinator(
             if (scheduledRunning || slot != null) {
                 val reserved = store.followUp(taskId)
                 if (reserved != null) {
-                    return RunNowOutcome.Queued(ExecutionId(reserved.executionId))
+                    return RunNowDecision.Finished(RunNowOutcome.Queued(ExecutionId(reserved.executionId)))
                 }
                 val followUp = PersistedFollowUp(
                     executionId = UUID.randomUUID().toString(),
@@ -224,13 +276,13 @@ internal class NativeExecutionCoordinator(
                 )
                 store.reserveFollowUp(taskId, followUp)
                 outcomes.markKnown(followUp.executionId)
-                return RunNowOutcome.Queued(ExecutionId(followUp.executionId))
+                return RunNowDecision.Finished(RunNowOutcome.Queued(ExecutionId(followUp.executionId)))
             }
 
             // The process may have been recreated: an execution that is still pending in
             // WorkManager satisfies the request, it does not start a second one.
             if (pendingExecution != null) {
-                return RunNowOutcome.Coalesced(ExecutionId(pendingExecution.id.toString()))
+                return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(pendingExecution.id.toString())))
             }
 
             // The task is idle: the request starts an execution of its own.
@@ -238,7 +290,7 @@ internal class NativeExecutionCoordinator(
             work.enqueue(taskId, task, executionId, FollowUpOrigin.RUN_NOW)
             slots.occupy(taskId, executionId, immediate = true)
             outcomes.markKnown(executionId)
-            return RunNowOutcome.Started(ExecutionId(executionId))
+            return RunNowDecision.Finished(RunNowOutcome.Started(ExecutionId(executionId)))
         }
     }
 
@@ -254,19 +306,38 @@ internal class NativeExecutionCoordinator(
      *   payload of the first registration wins;
      * - nothing of that identity is active: the request is enqueued normally.
      *
-     * Returns true when the request is fully handled here and must not be enqueued.
+     * The decision tells the caller what became of the request: it was retained as the one
+     * pending follow-up of the task, it was coalesced into a pending execution, it does not
+     * apply to anything that is active - or it is stale and creates nothing at all.
      */
-    suspend fun handleEnqueueFollowUp(taskId: String, task: RegisteredTask): Boolean {
+    suspend fun handleEnqueueFollowUp(taskId: String, task: RegisteredTask): FollowUpDecision {
+        // The generation the request is prepared against: a request that was prepared
+        // against a registration that is gone by now must not create a follow-up, and its
+        // payload must not be bound to the generation that replaced it.
+        val generation = store.generation(taskId)
         val infos = workManager.getWorkInfosForUniqueWork(taskId).await()
         val runningInfo = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
         val pending = infos.any { !it.state.isFinished }
+
+        // The seam the tests use to change the state of the task while the request is in
+        // flight.
+        decisionBarrier?.invoke()
+
         synchronized(lock) {
+            if (store.generation(taskId) != generation) {
+                // The registration was replaced or cancelled while the request was prepared:
+                // the request is stale and creates nothing.
+                Logger.i(
+                    LogTags.SCHEDULER,
+                    "Task '" + taskId + "' was replaced while the request was prepared - the request is dropped"
+                )
+                return FollowUpDecision.Stale
+            }
             val slot = slots.current(taskId)
             if (runningInfo != null || (slot != null && !slot.immediate)) {
                 if (store.followUp(taskId) == null) {
                     // The follow-up belongs to the generation that is registered now: a
                     // registration that replaces this one drops it again.
-                    val generation = store.generation(taskId)
                     val followUp = PersistedFollowUp(
                         executionId = UUID.randomUUID().toString(),
                         waitsFor = slot?.executionId ?: runningInfo?.id?.toString(),
@@ -281,16 +352,16 @@ internal class NativeExecutionCoordinator(
                     LogTags.SCHEDULER,
                     "Task '" + taskId + "' is running - the request is retained as its one pending follow-up"
                 )
-                return true
+                return FollowUpDecision.Retained
             }
             if (pending) {
                 Logger.i(
                     LogTags.SCHEDULER,
                     "Task '" + taskId + "' is pending - the request is coalesced into it, its payload is dropped"
                 )
-                return true
+                return FollowUpDecision.Coalesced
             }
-            return false
+            return FollowUpDecision.NotApplicable
         }
     }
 
@@ -426,6 +497,11 @@ internal class NativeExecutionCoordinator(
         }
     }
 
+    companion object {
+        /** How often a run-now request starts over when its registration changed. */
+        private const val RUN_NOW_ATTEMPTS = 3
+    }
+
     /** Releases every reservation: the backend is closing and starts no new work. */
     fun close() {
         synchronized(lock) {
@@ -480,6 +556,61 @@ internal object NativeExecutionCoordinatorHolder {
 /** The origin of an execution: a run-now request or a follow-up of an enqueue request. */
 internal enum class FollowUpOrigin { RUN_NOW, ENQUEUE }
 
+/**
+ * What became of an enqueue request with the one-follow-up policy.
+ */
+internal enum class FollowUpDecision {
+    /** The request is retained as the one pending follow-up of the task. */
+    Retained,
+
+    /** The request is coalesced into a pending execution of the task. */
+    Coalesced,
+
+    /** Nothing of that identity is active: the request is enqueued normally. */
+    NotApplicable,
+
+    /**
+     * The registration was replaced or cancelled while the request was prepared: the
+     * request is stale and creates nothing.
+     */
+    Stale
+}
+
+/**
+ * The refusal a registration produces, if it cannot be run right now.
+ *
+ * A cancelled task, a chain and a task whose deadline has passed are refused - the same
+ * way the JVM backend refuses them.
+ */
+private fun refusalOf(taskId: String, task: RegisteredTask): RunNowOutcome.Rejected? = when {
+    task.cancelled -> RunNowOutcome.Rejected(
+        RunNowRejection.INVALID_REQUEST,
+        "The task '" + taskId + "' was cancelled"
+    )
+    task.isChain -> RunNowOutcome.Rejected(
+        RunNowRejection.CHAIN_ID,
+        "The id names a chain; a chain is not run as a whole"
+    )
+    !task.immediateSupported -> RunNowOutcome.Rejected(
+        RunNowRejection.UNSUPPORTED,
+        "The task runs on a path that has no immediate execution"
+    )
+    task.deadlineMs != null && task.deadlineMs < System.currentTimeMillis() -> RunNowOutcome.Rejected(
+        RunNowRejection.DEADLINE_ALREADY_PASSED,
+        "The deadline of the task has passed"
+    )
+    else -> null
+}
+
+/** The decision a run-now request came to. */
+internal sealed interface RunNowDecision {
+    /** The request was decided. */
+    data class Finished(val outcome: RunNowOutcome) : RunNowDecision
+
+    /** The registration changed while the request was prepared: the request starts over. */
+    data object Stale : RunNowDecision
+}
+
 /** The execution that occupies the slot of a task. */
 internal data class ActiveExecution(val executionId: String, val immediate: Boolean)
 
@@ -493,7 +624,9 @@ internal data class RegisteredTask(
     val isChain: Boolean = false,
     val immediateSupported: Boolean = true,
     /** The generation of the registration: it moves on with every replacement. */
-    val generation: Long = 0L
+    val generation: Long = 0L,
+    /** A cancelled registration must not run any more - not even through a run-now. */
+    val cancelled: Boolean = false
 )
 
 @Serializable
@@ -512,7 +645,8 @@ internal data class PersistedTask(
     val tags: List<String> = emptyList(),
     val isChain: Boolean = false,
     val immediateSupported: Boolean = true,
-    val generation: Long = 0L
+    val generation: Long = 0L,
+    val cancelled: Boolean = false
 )
 
 @Serializable
@@ -528,7 +662,9 @@ internal data class PersistedFollowUp(
 @Serializable
 internal data class PersistedState(
     val registrations: Map<String, PersistedTask> = emptyMap(),
-    val followUps: Map<String, PersistedFollowUp> = emptyMap()
+    val followUps: Map<String, PersistedFollowUp> = emptyMap(),
+    /** The generation that was issued last for every task: it never moves back. */
+    val generations: Map<String, Long> = emptyMap()
 )
 
 internal fun RegisteredTask.toPersisted(): PersistedTask = PersistedTask(
@@ -546,7 +682,8 @@ internal fun RegisteredTask.toPersisted(): PersistedTask = PersistedTask(
     tags = tags.toList(),
     isChain = isChain,
     immediateSupported = immediateSupported,
-    generation = generation
+    generation = generation,
+    cancelled = cancelled
 )
 
 internal fun PersistedTask.toRegisteredTask(): RegisteredTask = RegisteredTask(
@@ -569,5 +706,6 @@ internal fun PersistedTask.toRegisteredTask(): RegisteredTask = RegisteredTask(
     tags = tags.toSet(),
     isChain = isChain,
     immediateSupported = immediateSupported,
-    generation = generation
+    generation = generation,
+    cancelled = cancelled
 )
