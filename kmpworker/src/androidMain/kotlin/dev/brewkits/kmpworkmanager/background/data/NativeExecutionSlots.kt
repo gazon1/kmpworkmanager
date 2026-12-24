@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 internal class NativeOutcomeRegistry(private val lock: Any) {
     private val outcomes = LinkedHashMap<String, ExecutionOutcome>()
     private val waiters = LinkedHashMap<String, CompletableDeferred<ExecutionOutcome>>()
+    private var closed = false
 
     /** The identities whose outcome was *derived* from the state of the WorkManager work. */
     private val derived = LinkedHashSet<String>()
@@ -56,9 +57,7 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         // watched any more: without this, a long-lived process accumulates the identities
         // of every execution it ever ran - the retention of the outcomes would bound one
         // collection and leave the others growing.
-        knownExecutions.remove(executionId)
-        ownedExecutions.remove(executionId)
-        watched.remove(executionId)
+        forgetTracking(executionId)
         published
     }
 
@@ -72,23 +71,23 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
      */
     fun publishDerived(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome =
         synchronized(lock) {
-            val known = outcomes[executionId]
-            if (known == null) {
+            outcomes[executionId]?.let { return@synchronized it }
+            if (closed || executionId in ownedExecutions) return@synchronized ExecutionOutcome.Unknown
+            if (outcome != ExecutionOutcome.Unknown) {
                 outcomes[executionId] = outcome
                 derived += executionId
                 trim()
-                waiters.remove(executionId)?.complete(outcome)
-                // The execution is over - but the identity stays in [derived]: the report
-                // of the worker of this process knows more than the state of the work, and
-                // it may still arrive.
-                knownExecutions.remove(executionId)
-                ownedExecutions.remove(executionId)
-                watched.remove(executionId)
-                outcome
-            } else {
-                known
             }
+            forgetTracking(executionId)
+            waiters.remove(executionId)?.complete(outcome)
+            outcome
         }
+
+    private fun forgetTracking(executionId: String) {
+        knownExecutions.remove(executionId)
+        ownedExecutions.remove(executionId)
+        watched.remove(executionId)
+    }
 
     private fun trim() {
         val excess = outcomes.size - OUTCOME_RETENTION
@@ -96,9 +95,7 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         outcomes.keys.take(excess).forEach { oldest ->
             outcomes.remove(oldest)
             derived.remove(oldest)
-            knownExecutions.remove(oldest)
-            ownedExecutions.remove(oldest)
-            watched.remove(oldest)
+            forgetTracking(oldest)
         }
     }
 
@@ -126,19 +123,6 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     fun markWatched(executionId: String): Boolean = synchronized(lock) { watched.add(executionId) }
 
     /**
-     * Completes the waiters of an execution that will never report and forgets them.
-     *
-     * An identity that was never issued has no outcome and no worker: the waiter gets the
-     * "unknown" answer right away, and the waiter record does not stay behind.
-     */
-    fun completeWaiter(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome? =
-        synchronized(lock) {
-            val deferred = waiters.remove(executionId) ?: return@synchronized null
-            deferred.complete(outcome)
-            outcome
-        }
-
-    /**
      * The size of the records of this registry.
      *
      * The tracking records are released together with the outcome of the execution they
@@ -153,13 +137,18 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         )
     }
 
-    /** Completes every waiter: the backend is closing and starts no new work. */
-    fun completeAll(outcome: ExecutionOutcome) = synchronized(lock) {
-        // The executions this process issued and that never got an outcome are over now:
-        // a waiter that arrives later must not wait for an execution that will never report.
-        knownExecutions.filter { !outcomes.containsKey(it) }.forEach { publish(it, outcome) }
-        waiters.values.forEach { it.complete(outcome) }
+    /** Closes observation and releases waiters whose execution can still be recovered with Unknown. */
+    fun completeAll(outcome: ExecutionOutcome, recoverable: Set<String>) = synchronized(lock) {
+        closed = true
+        knownExecutions.filter { it !in recoverable && it !in outcomes }.forEach { publish(it, outcome) }
+        val pending = waiters.toMap()
         waiters.clear()
+        knownExecutions.clear()
+        ownedExecutions.clear()
+        watched.clear()
+        pending.forEach { (id, waiter) ->
+            waiter.complete(if (id in recoverable) ExecutionOutcome.Unknown else outcome)
+        }
     }
 
     companion object {

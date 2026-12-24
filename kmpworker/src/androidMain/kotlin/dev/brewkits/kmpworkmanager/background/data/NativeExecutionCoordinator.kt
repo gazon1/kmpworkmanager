@@ -20,8 +20,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.await
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.guava.asDeferred
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
@@ -99,6 +100,8 @@ internal class NativeExecutionCoordinator(
     internal var decisionBarrier: (suspend () -> Unit)? = null
 
     init {
+        // Observation can begin while recovery is still checking WorkManager.
+        store.followUps().values.forEach { outcomes.markKnown(it.executionId) }
         // A process that was recreated may find a follow-up whose transfer was interrupted:
         // the work it belongs to may or may not have reached WorkManager. The recovery hands
         // it over again - or removes the reservation, when WorkManager already has the work.
@@ -428,53 +431,42 @@ internal class NativeExecutionCoordinator(
      * the work; an id that was never issued comes back as [ExecutionOutcome.Unknown].
      */
     suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome {
-        val known = outcomes.outcomeOf(executionId.value)
-        if (known != null) return known
-
-        // The waiters of one execution share one deferred: several callers that await the
-        // same execution get the same answer, and one of them leaving changes nothing for
-        // the others.
-        val deferred = outcomes.waiterFor(executionId.value)
-
-        // The worker of an execution of *this* process reports the outcome itself, and that
-        // report is authoritative: it knows the message of a failure and tells a
-        // cancellation from a failure. The state of the WorkManager work is a fallback - it
-        // is the answer for an execution of an *earlier* process, which no worker of this
-        // process will report.
-        if (outcomes.isOwned(executionId.value)) {
-            return deferred.await()
+        val id = executionId.value
+        val deferred = synchronized(lock) {
+            outcomes.outcomeOf(id)?.let { return it }
+            if (closed) return ExecutionOutcome.Unknown
+            outcomes.waiterFor(id)
         }
 
-        // An identity that was never issued is answered right away: nobody will ever
-        // report an outcome for it, and a waiter must not wait for that.
-        val workId = runCatching { UUID.fromString(executionId.value) }.getOrNull()
+        if (outcomes.isOwned(id) || deferred.isCompleted) return deferred.await()
+        val workId = runCatching { UUID.fromString(id) }.getOrNull()
         if (workId == null) {
-            outcomes.completeWaiter(executionId.value, ExecutionOutcome.Unknown)
+            outcomes.publishDerived(id, ExecutionOutcome.Unknown)
             return deferred.await()
         }
 
-        // The work of the execution may belong to an earlier process: WorkManager still
-        // knows it, and that is how a caller reattaches to an execution after the process
-        // was recreated.
-        val info = workManager.getWorkInfoByIdFlow(workId).first()
-        if (info == null) {
-            if (!outcomes.isKnown(executionId.value)) {
-                outcomes.completeWaiter(executionId.value, ExecutionOutcome.Unknown)
-                return deferred.await()
+        // A worker report or close can answer the waiter while the WorkManager query is pending.
+        val lookup = workManager.getWorkInfoById(workId).asDeferred()
+        val info = try {
+            select<WorkInfo?> {
+                deferred.onAwait { null }
+                lookup.onAwait { it }
             }
-            // The execution is this process's own: its worker reports the outcome.
-            return deferred.await()
-        }
-        if (info.state.isFinished) {
-            val outcome = work.outcomeOf(info)
-            // The state of the work is a fallback: the report of the worker wins.
-            outcomes.publishDerived(executionId.value, outcome)
-            return outcome
+        } finally {
+            lookup.cancel()
         }
 
-        // The work is still running: watch it. The watcher completes the shared deferred,
-        // so the answer of the execution reaches every waiter.
-        work.watch(executionId.value, workId)
+        synchronized(lock) {
+            if (!closed && !deferred.isCompleted && !outcomes.isOwned(id)) {
+                when {
+                    info == null && !outcomes.isKnown(id) -> outcomes.publishDerived(id, ExecutionOutcome.Unknown)
+                    info == null -> Unit // A reservation can be known before WorkManager has its work.
+                    info.state.isFinished -> outcomes.publishDerived(id, work.outcomeOf(info))
+                    else -> work.watch(id, workId)
+                }
+            }
+        }
+
         return deferred.await()
     }
 
@@ -567,9 +559,8 @@ internal class NativeExecutionCoordinator(
      * 3. the reservation is removed - durably - once WorkManager has confirmed that it has
      *    taken the work.
      *
-     * A WorkManager that refuses the work leaves the reservation where it is: the recovery
-     * of a later process hands it over again. The waiter of the follow-up gets a terminal
-     * outcome either way - it never waits for an execution that will not happen.
+     * A refused handoff leaves the reservation recoverable. Waiters keep observing it until
+     * the execution ends or this coordinator closes.
      *
      * [takeOver] is for the recovery of a process that died: the reservation of such a
      * process is already in the transferring state, and the recovery takes it over.
@@ -582,11 +573,8 @@ internal class NativeExecutionCoordinator(
                 TransferClaim.CLAIMED -> Unit
                 // Another hand-over owns the reservation: this one creates nothing.
                 TransferClaim.REFUSED -> return
-                // The claim did not reach the disk: the hand-over does not happen, because a
-                // hand-over that is not durable could be made twice. The waiter of the
-                // follow-up gets a terminal outcome all the same.
                 TransferClaim.FAILED -> {
-                    reportReservationFailure(followUp)
+                    Logger.w(LogTags.SCHEDULER, "Could not commit the follow-up transfer claim for '$taskId'")
                     return
                 }
             }
@@ -608,12 +596,6 @@ internal class NativeExecutionCoordinator(
                 if (confirmed) {
                     completeHandoff(taskId, followUp)
                     startedFollowUps.getOrPut(taskId) { mutableSetOf() } += followUp.executionId
-                } else {
-                    // The reservation stays recoverable and this process releases its waiter.
-                    outcomes.publish(
-                        followUp.executionId,
-                        ExecutionOutcome.Failed("WorkManager did not take the work of the follow-up", null)
-                    )
                 }
             }
         } finally {
@@ -635,25 +617,17 @@ internal class NativeExecutionCoordinator(
             return@synchronized null
         }
         if (!store.confirmSnapshot()) {
-            reportReservationFailure(followUp)
+            Logger.w(LogTags.SCHEDULER, "Could not confirm the follow-up snapshot for '$taskId'")
             return@synchronized null
         }
         val operation = runCatching {
             work.enqueue(taskId, task, followUp.executionId, followUp.origin)
         }.getOrElse { cause ->
             Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
-            outcomes.publish(followUp.executionId, ExecutionOutcome.Failed(cause.message, cause))
             return@synchronized null
         }
         slots.occupy(taskId, followUp.executionId, immediate = followUp.origin == FollowUpOrigin.RUN_NOW)
         operation
-    }
-
-    private fun reportReservationFailure(followUp: PersistedFollowUp) {
-        outcomes.publish(
-            followUp.executionId,
-            ExecutionOutcome.Failed("The reservation of the follow-up could not be written")
-        )
     }
 
     /** WorkManager owns the execution. If cleanup fails, recovery can retry it by execution ID. */
@@ -771,18 +745,15 @@ internal class NativeExecutionCoordinator(
             if (closed) return
             closed = true
             val removed = store.dropFollowUps()
-            val unresolved = if (removed == null) {
-                store.followUps().values.mapTo(mutableSetOf()) {
-                    reportReservationFailure(it)
-                    it.executionId
-                }
+            val recoverable = if (removed == null) {
+                store.followUps().values.mapTo(mutableSetOf()) { it.executionId }
             } else {
                 removed.forEach { cancelExecution(it.executionId) }
                 emptySet()
             }
-            startedFollowUps.values.flatten().filterNot { it in unresolved }.forEach(::cancelExecution)
+            startedFollowUps.values.flatten().filterNot { it in recoverable }.forEach(::cancelExecution)
             startedFollowUps.clear()
-            outcomes.completeAll(ExecutionOutcome.Cancelled)
+            outcomes.completeAll(ExecutionOutcome.Cancelled, recoverable)
             slots.clear()
         }
         // The registrations that are still waiting for their write are flushed, so that a

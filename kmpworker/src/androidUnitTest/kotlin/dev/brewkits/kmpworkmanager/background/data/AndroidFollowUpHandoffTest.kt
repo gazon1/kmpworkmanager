@@ -12,8 +12,10 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.test.runTest
@@ -413,34 +415,27 @@ class AndroidFollowUpHandoffTest {
         val coordinator = newCoordinator()
         coordinator.recovery.await()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
-        val generation = coordinator.store.generation(TASK_ID)
-        coordinator.store.reserveFollowUp(
-            TASK_ID,
-            followUp(FOLLOW_UP_ID, waitsFor = RUNNING_ID, generation = generation, state = FollowUpState.RESERVED)
-        )
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) { coordinator.awaitExecution(queued) }
+        try {
+            coordinator.store.durableWrite = { false }
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
 
-        // The platform refuses to store the claim of the transfer.
-        coordinator.store.durableWrite = { false }
+            assertTrue(executionWorks(TASK_ID).isEmpty(), "WorkManager received an unconfirmed claim")
+            val reserved = assertNotNull(coordinator.store.followUp(TASK_ID))
+            assertEquals(queued.value, reserved.executionId)
+            assertEquals(FollowUpState.RESERVED, reserved.state)
+            assertNull(coordinator.outcomes.outcomeOf(queued.value), "the failed claim ended the execution")
+            assertFalse(waiter.isCompleted)
 
-        coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
-
-        // The hand-over did not happen: a claim that is not durable could be made twice.
-        assertTrue(
-            executionWorks(TASK_ID).isEmpty(),
-            "the follow-up was handed over although its claim was not durable"
-        )
-        // The waiter of the follow-up gets a terminal outcome all the same.
-        assertIs<ExecutionOutcome.Failed>(
-            withTimeout(AWAIT_TIMEOUT_MS) { coordinator.awaitExecution(ExecutionId(FOLLOW_UP_ID)) },
-            "the waiter of the follow-up was left without an outcome"
-        )
-        // The reservation is still there: a later process hands it over.
-        val reserved = assertNotNull(
-            coordinator.store.followUp(TASK_ID),
-            "the reservation of the follow-up was lost"
-        )
-        assertEquals(FollowUpState.RESERVED, reserved.state)
-        coordinator.close()
+            coordinator.store.durableWrite = null
+            coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            assertNull(NativeExecutionStore(context, Any()).followUp(TASK_ID))
+            assertEquals(ExecutionOutcome.Cancelled, waiter.await())
+        } finally {
+            coordinator.close()
+        }
     }
 
     @Test
@@ -555,14 +550,44 @@ class AndroidFollowUpHandoffTest {
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
         val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) { coordinator.awaitExecution(queued) }
+        val cancelledWaiter = async(start = CoroutineStart.UNDISPATCHED) { coordinator.awaitExecution(queued) }
+        cancelledWaiter.cancelAndJoin()
+        assertFalse(waiter.isCompleted)
         coordinator.store.durableWrite = { false }
 
         coordinator.close()
 
-        assertIs<ExecutionOutcome.Failed>(coordinator.awaitExecution(queued))
+        assertEquals(ExecutionOutcome.Unknown, waiter.await())
+        assertEquals(ExecutionOutcome.Unknown, coordinator.awaitExecution(queued))
+        assertNull(coordinator.outcomes.outcomeOf(queued.value), "Unknown was retained as a terminal outcome")
         val restored = NativeExecutionStore(context, Any())
         assertEquals(queued.value, restored.followUp(TASK_ID)?.executionId)
         restored.close()
+    }
+
+    @Test
+    fun `an expired follow-up is skipped after its reservation is removed`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.recovery.await()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val reservation = followUp(
+            FOLLOW_UP_ID, RUNNING_ID, coordinator.store.generation(TASK_ID), FollowUpState.RESERVED
+        )
+        val expired = reservation.copy(task = reservation.task.copy(deadlineMs = 1L))
+        assertTrue(coordinator.store.reserveFollowUp(TASK_ID, expired))
+        try {
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+
+            assertNull(NativeExecutionStore(context, Any()).followUp(TASK_ID))
+            assertEquals(
+                ExecutionOutcome.Skipped("The deadline of the follow-up passed"),
+                coordinator.awaitExecution(ExecutionId(FOLLOW_UP_ID))
+            )
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+        } finally {
+            coordinator.close()
+        }
     }
 
     @Test
@@ -601,40 +626,34 @@ class AndroidFollowUpHandoffTest {
         val coordinator = newCoordinator()
         coordinator.recovery.await()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
-        val generation = coordinator.store.generation(TASK_ID)
-        coordinator.store.reserveFollowUp(
-            TASK_ID,
-            followUp(FOLLOW_UP_ID, waitsFor = RUNNING_ID, generation = generation, state = FollowUpState.RESERVED)
-        )
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) { coordinator.awaitExecution(queued) }
+        try {
+            coordinator.work.refuseWork = { throw IllegalStateException("WorkManager refused the work") }
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
 
-        // WorkManager refuses the work of the follow-up.
-        coordinator.work.refuseWork = { throw IllegalStateException("WorkManager refused the work") }
-
-        coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
-
-        // The waiter of the follow-up gets a terminal outcome - it does not wait forever.
-        assertIs<ExecutionOutcome.Failed>(
-            withTimeout(AWAIT_TIMEOUT_MS) { coordinator.awaitExecution(ExecutionId(FOLLOW_UP_ID)) },
-            "the waiter of the refused follow-up was left without an outcome"
-        )
-
-        // The reservation is still there: a later process can hand it over again.
-        val reserved = assertNotNull(
-            coordinator.store.followUp(TASK_ID),
-            "the reservation of the refused follow-up was lost"
-        )
-        assertEquals(FollowUpState.TRANSFERRING, reserved.state)
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+            val reserved = assertNotNull(coordinator.store.followUp(TASK_ID))
+            assertEquals(queued.value, reserved.executionId)
+            assertEquals(FollowUpState.TRANSFERRING, reserved.state)
+            assertNull(coordinator.outcomes.outcomeOf(queued.value), "the refused handoff ended the execution")
+            assertFalse(waiter.isCompleted)
+        } finally {
+            coordinator.store.durableWrite = { false }
+            coordinator.close()
+        }
+        assertEquals(ExecutionOutcome.Unknown, waiter.await())
 
         val recovering = newCoordinator()
-        recovering.recovery.await()
-        val works = executionWorks(TASK_ID)
-        assertEquals(
-            1,
-            works.count { it.id.toString() == FOLLOW_UP_ID },
-            "the reservation of the refused follow-up was not recoverable: $works"
-        )
-        coordinator.close()
-        recovering.close()
+        try {
+            recovering.recovery.await()
+            val works = executionWorks(TASK_ID)
+            assertEquals(1, works.count { it.id.toString() == queued.value })
+            assertNull(recovering.store.followUp(TASK_ID))
+        } finally {
+            recovering.close()
+        }
     }
 
     companion object {

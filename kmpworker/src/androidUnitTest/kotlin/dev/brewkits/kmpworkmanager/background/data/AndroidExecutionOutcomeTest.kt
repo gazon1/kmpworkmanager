@@ -2,23 +2,39 @@ package dev.brewkits.kmpworkmanager.background.data
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.ListenableWorker
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
 import androidx.work.testing.WorkManagerTestInitHelper
+import dev.brewkits.kmpworkmanager.background.domain.AndroidWorker
+import dev.brewkits.kmpworkmanager.background.domain.AndroidWorkerFactory
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.UUID
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.assertIs
 
@@ -40,7 +56,8 @@ class AndroidExecutionOutcomeTest {
     @BeforeTest
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val configuration = Configuration.Builder().setWorkerFactory(RecoveryWorkerFactory()).build()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
     }
 
     private val workManager: WorkManager
@@ -148,8 +165,85 @@ class AndroidExecutionOutcomeTest {
         scheduler.closeCoordinator()
     }
 
+    @Test
+    fun `a follow-up observed as unknown at close reports its worker result after recovery`() = runTest {
+        val old = NativeExecutionCoordinator(context, workManager)
+        old.recovery.await()
+        val task = RegisteredTask(
+            workerClassName = RECOVERY_WORKER,
+            inputJson = null,
+            constraints = Constraints(requiresCharging = true),
+            deadlineMs = null,
+            tags = emptySet()
+        )
+        assertTrue(old.register(TASK_ID, task, ExistingPolicy.REPLACE))
+        val predecessor = "11111111-1111-1111-1111-111111111111"
+        assertTrue(old.onExecutionStarted(TASK_ID, predecessor, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(old.runNow(TASK_ID)).executionId)
+        val oldWaiter = async(start = CoroutineStart.UNDISPATCHED) { old.awaitExecution(queued) }
+        old.store.durableWrite = { false }
+        old.close()
+        assertEquals(ExecutionOutcome.Unknown, oldWaiter.await())
+
+        val restored = NativeExecutionCoordinator(context, workManager)
+        NativeExecutionCoordinatorHolder.install(restored)
+        try {
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) { restored.awaitExecution(queued) }
+            restored.recovery.await()
+            val workId = UUID.fromString(queued.value)
+            assertEquals(workId, workManager.getWorkInfoById(workId).await()?.id)
+            assertNull(restored.store.followUp(TASK_ID))
+
+            requireNotNull(WorkManagerTestInitHelper.getTestDriver(context)).setAllConstraintsMet(workId)
+            assertEquals(ExecutionOutcome.Succeeded(RECOVERY_MESSAGE), waiter.await())
+            assertEquals(WorkInfo.State.SUCCEEDED, workManager.getWorkInfoByIdFlow(workId).first {
+                it?.state?.isFinished == true
+            }?.state)
+            assertEquals(ExecutionOutcome.Succeeded(RECOVERY_MESSAGE), restored.awaitExecution(queued))
+        } finally {
+            restored.close()
+            NativeExecutionCoordinatorHolder.uninstall(restored)
+        }
+    }
+
+    @Test
+    fun `losing work observation does not retain unknown as a terminal outcome`() = runTest {
+        val registry = NativeOutcomeRegistry(Any())
+        val waiter = registry.waiterFor(TASK_ID)
+        registry.publishDerived(TASK_ID, ExecutionOutcome.Unknown)
+        assertEquals(ExecutionOutcome.Unknown, waiter.await())
+        assertNull(registry.outcomeOf(TASK_ID))
+
+        val nextWaiter = registry.waiterFor(TASK_ID)
+        val result = ExecutionOutcome.Succeeded("observed again")
+        registry.publish(TASK_ID, result)
+        assertEquals(result, nextWaiter.await())
+    }
+
+    private class RecoveryWorkerFactory : WorkerFactory() {
+        override fun createWorker(
+            appContext: Context,
+            workerClassName: String,
+            workerParameters: WorkerParameters
+        ): ListenableWorker? {
+            if (workerClassName != KmpWorker::class.java.name ||
+                workerParameters.inputData.getString("workerClassName") != RECOVERY_WORKER
+            ) return null
+
+            val workers = object : AndroidWorkerFactory {
+                override fun createWorker(workerClassName: String): AndroidWorker = object : AndroidWorker {
+                    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult =
+                        WorkerResult.Success(RECOVERY_MESSAGE)
+                }
+            }
+            return KmpWorker(appContext, workerParameters, workers)
+        }
+    }
+
     companion object {
         private const val TASK_ID = "task-with-an-outcome"
         private const val WORKER_CLASS = "dev.brewkits.kmpworkmanager.background.data.TestWorker"
+        private const val RECOVERY_WORKER = "RecoveryWorker"
+        private const val RECOVERY_MESSAGE = "the recovered worker completed"
     }
 }
