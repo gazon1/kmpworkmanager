@@ -1,11 +1,14 @@
 name: CI
 
 on:
-  # main only, and only for changes that can actually affect the build.
+  # main only for pushes, and every pull request targeting main.
   #
-  # Verification occurs on main or when manually dispatched on a topic branch.
+  # A pull request is always verified: the branch protection on main requires the
+  # `PR gate (all checks)` status, so the workflow has to run for pull requests even
+  # when the change is documentation only - `paths-ignore` is deliberately not applied
+  # there, otherwise the required status would never be reported.
   #
-  # Run it by hand on a branch with workflow_dispatch when you want it before merging.
+  # On a topic branch the workflow can still be started by hand with workflow_dispatch.
   push:
     branches: [ main ]
     paths-ignore:
@@ -14,6 +17,8 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - '.mailmap'
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 # Cancel superseded runs from the same branch — saves runner minutes.
@@ -171,6 +176,33 @@ jobs:
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-jvm-backend-consumer.sh
 
   # ───────────────────────────────────────────────────────────────────────────
+  # db-scheduler spike (issue #39). Not a published module: it only proves the
+  # claims made in docs/decisions/2026-12-23-db-scheduler-spike.md.
+  # ───────────────────────────────────────────────────────────────────────────
+  db-scheduler-spike:
+    name: db-scheduler spike
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: chmod +x gradlew
+      - name: Run the db-scheduler spike tests
+        run: ./gradlew :spikes:db-scheduler-spike:test
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-scheduler-spike-results
+          path: |
+            spikes/db-scheduler-spike/build/reports/tests/
+            spikes/db-scheduler-spike/build/test-results/
+          retention-days: 7
+
+  # ───────────────────────────────────────────────────────────────────────────
   # Static analysis (detekt + binary compatibility) across all 6 publish modules.
   # Runs on ubuntu — neither check needs a macOS toolchain — in parallel with
   # common-tests rather than gating it.
@@ -243,6 +275,25 @@ jobs:
       # The release variant has its own Robolectric test config and was never exercised by CI.
       - name: testReleaseUnitTest
         run: ./gradlew :kmpworker:testReleaseUnitTest :kmpworker-http:testReleaseUnitTest
+      # Robolectric does not come through Gradle: it resolves the
+      # `android-all-instrumented` jars from Maven Central into ~/.m2 on the first
+      # test run, and that download is the most common reason this job goes red
+      # for a reason that has nothing to do with the code (it cost PR #53 a run).
+      # The jar is content-addressed by version, so the key is the version
+      # catalog rather than the commit.
+      - name: Restore the Robolectric android-all jars
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-android-all-
+      - name: Save the Robolectric android-all jars
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -277,10 +328,17 @@ jobs:
     # Ubuntu (x86_64) + KVM hardware acceleration: Linux x86_64 hosts run the
     # x86_64 system images natively and faster via KVM.
     runs-on: ubuntu-latest
+    # The emulator boot is the slow part of this job; the ceiling is here so a
+    # wedged emulator ends the job instead of the whole run.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         api-level: [ 28, 30, 33, 35 ]
+    env:
+      AVD_NAME: kmpwm-api${{ matrix.api-level }}
+      SYSTEM_IMAGE: system-images;android-${{ matrix.api-level }};google_apis;x86_64
+      EMULATOR_TIMEOUT: 600
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -289,21 +347,50 @@ jobs:
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
+      - name: Resolve the Android SDK root
+        id: sdk
+        run: |
+          sdk_root="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ ! -d "$sdk_root" ]; then
+            echo "::error::no Android SDK at $sdk_root"
+            exit 1
+          fi
+          echo "sdk_root=$sdk_root" >> "$GITHUB_OUTPUT"
       - name: Enable KVM (Linux only — no-op on macOS)
         if: runner.os == 'Linux'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: connectedAndroidTest
-        uses: reactivecircus/android-emulator-runner@v2
+      # The emulator package and the system image travel through the cache: the
+      # image is ~1.5 GB per API level, and downloading it on every run is the
+      # difference between a job that takes minutes and a job that takes an
+      # hour. The AVD itself is created on this runner (scripts/ci/provision-avd.sh),
+      # so an evicted cache costs a download and not a broken job.
+      - name: Restore the emulator package
+        uses: actions/cache@v4
         with:
-          api-level: ${{ matrix.api-level }}
-          target: default
-          arch: x86_64
-          profile: pixel_6
-          disable-animations: true
-          script: ./gradlew :kmpworker:connectedDebugAndroidTest :composeApp:connectedDebugAndroidTest
+          path: ${{ steps.sdk.outputs.sdk_root }}/emulator
+          key: android-emulator-package-v1
+          restore-keys: |
+            android-emulator-package-
+      - name: Restore the system image
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.sdk.outputs.sdk_root }}/system-images
+          key: android-system-image-api${{ matrix.api-level }}-v1
+          restore-keys: |
+            android-system-image-api${{ matrix.api-level }}-
+      - name: Provision the emulator and the AVD
+        env:
+          SDK_ROOT: ${{ steps.sdk.outputs.sdk_root }}
+        run: scripts/ci/provision-avd.sh
+      - name: Run the instrumented tests on the emulator
+        env:
+          SDK_ROOT: ${{ steps.sdk.outputs.sdk_root }}
+        run: >-
+          scripts/ci/run-emulator-tests.sh
+          :kmpworker:connectedDebugAndroidTest :composeApp:connectedDebugAndroidTest
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -341,3 +428,103 @@ jobs:
           path: |
             composeApp/build/outputs/apk/**/*.apk
           retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # PR gate (all checks) — the status the branch protection on main requires.
+  #
+  # It aggregates every job of this workflow: it runs even when one of them failed
+  # (`always()`), and it only succeeds when all of them actually succeeded. A failed,
+  # cancelled or unexpectedly skipped job makes the gate fail, so the required status
+  # is always reported and never reports success for a broken build.
+  #
+  # The `needs` list covers the jobs of this file. The pull request is verified against the
+  # merge ref, which also carries the jobs of `main` — a job that only exists there would
+  # otherwise be ignored. The second step therefore asks the Actions API for every job of
+  # the run and waits for the ones that are still running, so the gate really means
+  # "all checks" and not "the checks of this branch".
+  # ───────────────────────────────────────────────────────────────────────────
+  pr-gate:
+    name: PR gate (all checks)
+    runs-on: ubuntu-latest
+    needs:
+      - common-tests
+      - external-backend
+      - jvm-backend
+      - db-scheduler-spike
+      - static-analysis
+      - android-unit-tests
+      - android-instrumented-tests
+      - demo-builds
+    if: always()
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify the jobs of this workflow succeeded
+        env:
+          COMMON_TESTS: ${{ needs.common-tests.result }}
+          EXTERNAL_BACKEND: ${{ needs.external-backend.result }}
+          JVM_BACKEND: ${{ needs.jvm-backend.result }}
+          DB_SCHEDULER_SPIKE: ${{ needs.db-scheduler-spike.result }}
+          STATIC_ANALYSIS: ${{ needs.static-analysis.result }}
+          ANDROID_UNIT_TESTS: ${{ needs.android-unit-tests.result }}
+          ANDROID_INSTRUMENTED_TESTS: ${{ needs.android-instrumented-tests.result }}
+          DEMO_BUILDS: ${{ needs.demo-builds.result }}
+        run: |
+          failed=0
+          for job in COMMON_TESTS EXTERNAL_BACKEND JVM_BACKEND DB_SCHEDULER_SPIKE STATIC_ANALYSIS \
+                     ANDROID_UNIT_TESTS ANDROID_INSTRUMENTED_TESTS DEMO_BUILDS; do
+            result="${!job}"
+            if [ "$result" != "success" ]; then
+              echo "::error::$job did not succeed (result: $result)"
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::not every required check of this workflow passed"
+            exit 1
+          fi
+          echo "every required check of this workflow passed"
+
+      - name: Verify every other job of this run succeeded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GATE_JOB_NAME: PR gate (all checks)
+        run: |
+          set -u
+          deadline=$(( $(date +%s) + 3300 ))
+          while true; do
+            if ! listing=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+              --jq '.jobs[] | [.status, (.conclusion // ""), .name] | join("|")'); then
+              echo "::error::could not read the jobs of this run"
+              exit 1
+            fi
+            if [ -z "$listing" ]; then
+              echo "::error::this run reports no jobs"
+              exit 1
+            fi
+            mapfile -t rows <<<"$listing"
+            pending=0
+            failed=0
+            for row in "${rows[@]}"; do
+              IFS='|' read -r status conclusion name <<<"$row"
+              [ "$name" = "$GATE_JOB_NAME" ] && continue
+              if [ "$status" != "completed" ]; then
+                echo "still running: $name"
+                pending=1
+              elif [ "$conclusion" != "success" ]; then
+                echo "::error::$name finished with '$conclusion'"
+                failed=1
+              fi
+            done
+            [ "$failed" -eq 0 ] || { echo "::error::a job of this run did not succeed"; exit 1; }
+            [ "$pending" -eq 0 ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for the remaining jobs of this run"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "every job of this run succeeded"
