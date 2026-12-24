@@ -7,6 +7,7 @@ import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
 import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
@@ -58,19 +59,100 @@ internal class NativeExecutionCoordinator(
     private val slots = NativeExecutionSlots(lock)
     private val work = NativeExecutionWork(workManager, outcomes, slots, scope)
 
+    /**
+     * The follow-ups that were started and are running or waiting for WorkManager.
+     *
+     * A follow-up that was taken out of the store is not a reservation any more: it is a
+     * work of WorkManager. A replacement or a cancellation has to reach it as well, and it
+     * has to reach the waiter of its execution - the execution is over, whether it ever ran
+     * or not.
+     */
+    private val startedFollowUps = LinkedHashMap<String, MutableSet<String>>()
+
     // -- Registration ----------------------------------------------------------
 
-    /** Remembers a registered task so that a run-now request can execute it again. */
-    fun register(taskId: String, task: RegisteredTask) = store.register(taskId, task)
+    /**
+     * Remembers a registered task so that a run-now request can execute it again.
+     *
+     * The registration has a *generation*: the identity of that registration. A registration
+     * that replaces the previous one moves the generation on, and the pending follow-up of
+     * the previous generation is dropped with it - it belongs to a registration that is
+     * gone. An update keeps the generation: it changes the payload of the registration, not
+     * the registration itself, and the follow-up it already accepted stays valid.
+     */
+    fun register(taskId: String, task: RegisteredTask, policy: ExistingPolicy) {
+        synchronized(lock) {
+            val current = store.generation(taskId)
+            val generation = when {
+                current == 0L -> 1L
+                policy == ExistingPolicy.UPDATE || policy == ExistingPolicy.KEEP -> current
+                else -> current + 1L
+            }
+            if (generation != current) {
+                // The follow-up of the previous generation must not start any more, and the
+                // work of a follow-up that was already started belongs to it as well.
+                invalidateFollowUps(taskId)
+            }
+            store.register(taskId, task.copy(generation = generation))
+        }
+    }
 
-    /** Forgets a task that is not registered any more. */
-    fun unregister(taskId: String) = store.unregister(taskId)
+    /**
+     * Drops the follow-up of a task: the registration it belonged to is gone.
+     *
+     * The execution the follow-up handed out is over now: its waiters are released with
+     * [ExecutionOutcome.Cancelled] and the work of a follow-up that was already started is
+     * cancelled with it. Without a task every pending follow-up is dropped: the backend
+     * starts no new work any more.
+     */
+    fun dropFollowUps(taskId: String? = null) {
+        synchronized(lock) {
+            if (taskId == null) {
+                store.dropFollowUps().forEach { cancelFollowUp(it) }
+                startedFollowUps.keys.toList().forEach { cancelStartedFollowUps(it) }
+            } else {
+                invalidateFollowUps(taskId)
+            }
+        }
+    }
 
-    /** The registration of a task, if this process knows it. */
-    fun registration(taskId: String): RegisteredTask? = store.registration(taskId)
+    /**
+     * Drops the follow-up of a task and completes the executions it handed out.
+     *
+     * The lock is held: the check that the follow-up is still the current one and the start
+     * of its work are one step, so that a replacement cannot slip in between them.
+     */
+    private fun invalidateFollowUps(taskId: String) {
+        store.dropFollowUps(taskId).forEach { cancelFollowUp(it) }
+        cancelStartedFollowUps(taskId)
+    }
 
-    /** Drops the follow-up of a task: the registration it belonged to is gone. */
-    fun dropFollowUp(taskId: String) = store.dropFollowUps(taskId)
+    /** Completes the execution of a dropped follow-up and cancels its work. */
+    private fun cancelFollowUp(followUp: PersistedFollowUp) {
+        outcomes.markKnown(followUp.executionId)
+        outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
+        work.cancel(followUp.executionId)
+    }
+
+    /** Completes the executions of the follow-ups that were started and cancels their work. */
+    private fun cancelStartedFollowUps(taskId: String) {
+        val started = startedFollowUps.remove(taskId) ?: return
+        started.forEach { executionId ->
+            outcomes.publish(executionId, ExecutionOutcome.Cancelled)
+            work.cancel(executionId)
+        }
+    }
+
+    /**
+     * Whether a pending follow-up still belongs to the generation that is registered now.
+     *
+     * A follow-up of a replaced generation must not start: it would run the payload of a
+     * registration that is gone. The lock is held by the caller.
+     */
+    private fun isCurrentGeneration(taskId: String, followUp: PersistedFollowUp): Boolean {
+        val current = store.generation(taskId)
+        return current == followUp.generation
+    }
 
     // -- Run now ---------------------------------------------------------------
 
@@ -137,7 +219,8 @@ internal class NativeExecutionCoordinator(
                     executionId = UUID.randomUUID().toString(),
                     waitsFor = slot?.executionId ?: runningInfo?.id?.toString(),
                     origin = FollowUpOrigin.RUN_NOW,
-                    task = task.toPersisted()
+                    task = task.toPersisted(),
+                    generation = task.generation
                 )
                 store.reserveFollowUp(taskId, followUp)
                 outcomes.markKnown(followUp.executionId)
@@ -181,11 +264,15 @@ internal class NativeExecutionCoordinator(
             val slot = slots.current(taskId)
             if (runningInfo != null || (slot != null && !slot.immediate)) {
                 if (store.followUp(taskId) == null) {
+                    // The follow-up belongs to the generation that is registered now: a
+                    // registration that replaces this one drops it again.
+                    val generation = store.generation(taskId)
                     val followUp = PersistedFollowUp(
                         executionId = UUID.randomUUID().toString(),
                         waitsFor = slot?.executionId ?: runningInfo?.id?.toString(),
                         origin = FollowUpOrigin.ENQUEUE,
-                        task = task.toPersisted()
+                        task = task.toPersisted().copy(generation = generation),
+                        generation = generation
                     )
                     store.reserveFollowUp(taskId, followUp)
                     outcomes.markKnown(followUp.executionId)
@@ -258,7 +345,7 @@ internal class NativeExecutionCoordinator(
         if (info.state.isFinished) {
             val outcome = work.outcomeOf(info)
             // The state of the work is a fallback: the report of the worker wins.
-            outcomes.recordIfAbsent(executionId.value, outcome)
+            outcomes.publishDerived(executionId.value, outcome)
             return outcome
         }
 
@@ -305,22 +392,45 @@ internal class NativeExecutionCoordinator(
      * release work that belongs to a replacement.
      */
     fun onExecutionFinished(taskId: String, executionId: String, outcome: ExecutionOutcome) {
-        var followUp: PersistedFollowUp? = null
         synchronized(lock) {
-            outcomes.record(executionId, outcome)
+            outcomes.publish(executionId, outcome)
             slots.release(taskId, executionId)
+            // The follow-up that started this execution is over: it is not a started
+            // follow-up any more, and a replacement has nothing to cancel.
+            startedFollowUps[taskId]?.let { started ->
+                started.remove(executionId)
+                if (started.isEmpty()) startedFollowUps.remove(taskId)
+            }
             val reserved = store.followUp(taskId)
             if (reserved != null && reserved.waitsFor == executionId) {
-                followUp = store.followUp(taskId, take = true)
+                if (!isCurrentGeneration(taskId, reserved)) {
+                    // The follow-up belongs to a generation that is gone: a worker that is
+                    // still winding down must not start the work of a replaced registration.
+                    Logger.i(
+                        LogTags.SCHEDULER,
+                        "Task '" + taskId + "' was replaced - the follow-up of the old generation does not start"
+                    )
+                    invalidateFollowUps(taskId)
+                    return
+                }
+                val taken = store.followUp(taskId, take = true)
+                if (taken != null) {
+                    // The check and the start happen under the same lock: a replacement that
+                    // arrives now cannot slip in between them.
+                    val started = work.startFollowUp(taskId, taken) { isCurrentGeneration(taskId, taken) }
+                    if (started) {
+                        startedFollowUps.getOrPut(taskId) { mutableSetOf() } += taken.executionId
+                    }
+                }
             }
         }
-        followUp?.let { work.startFollowUp(taskId, it) }
     }
 
     /** Releases every reservation: the backend is closing and starts no new work. */
     fun close() {
         synchronized(lock) {
-            store.dropFollowUps()
+            store.dropFollowUps().forEach { cancelFollowUp(it) }
+            startedFollowUps.keys.toList().forEach { cancelStartedFollowUps(it) }
             outcomes.completeAll(ExecutionOutcome.Cancelled)
             slots.clear()
         }
@@ -381,7 +491,9 @@ internal data class RegisteredTask(
     val deadlineMs: Long?,
     val tags: Set<String>,
     val isChain: Boolean = false,
-    val immediateSupported: Boolean = true
+    val immediateSupported: Boolean = true,
+    /** The generation of the registration: it moves on with every replacement. */
+    val generation: Long = 0L
 )
 
 @Serializable
@@ -399,7 +511,8 @@ internal data class PersistedTask(
     val systemConstraints: List<String> = emptyList(),
     val tags: List<String> = emptyList(),
     val isChain: Boolean = false,
-    val immediateSupported: Boolean = true
+    val immediateSupported: Boolean = true,
+    val generation: Long = 0L
 )
 
 @Serializable
@@ -407,7 +520,9 @@ internal data class PersistedFollowUp(
     val executionId: String,
     val waitsFor: String? = null,
     val origin: FollowUpOrigin = FollowUpOrigin.RUN_NOW,
-    val task: PersistedTask
+    val task: PersistedTask,
+    /** The generation of the registration the follow-up belongs to. */
+    val generation: Long = 0L
 )
 
 @Serializable
@@ -430,7 +545,8 @@ internal fun RegisteredTask.toPersisted(): PersistedTask = PersistedTask(
     systemConstraints = constraints.systemConstraints.map { it.name },
     tags = tags.toList(),
     isChain = isChain,
-    immediateSupported = immediateSupported
+    immediateSupported = immediateSupported,
+    generation = generation
 )
 
 internal fun PersistedTask.toRegisteredTask(): RegisteredTask = RegisteredTask(
@@ -452,5 +568,6 @@ internal fun PersistedTask.toRegisteredTask(): RegisteredTask = RegisteredTask(
     deadlineMs = deadlineMs,
     tags = tags.toSet(),
     isChain = isChain,
-    immediateSupported = immediateSupported
+    immediateSupported = immediateSupported,
+    generation = generation
 )

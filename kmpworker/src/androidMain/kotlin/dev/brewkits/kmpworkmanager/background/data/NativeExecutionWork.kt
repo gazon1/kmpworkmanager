@@ -72,7 +72,7 @@ internal class NativeExecutionWork(
                 when {
                     // The work is gone: nobody will ever finish it.
                     info == null -> {
-                        outcomes.recordIfAbsent(executionId, ExecutionOutcome.Unknown)
+                        outcomes.publishDerived(executionId, ExecutionOutcome.Unknown)
                         return@collect
                     }
                     info.state.isFinished -> {
@@ -80,7 +80,7 @@ internal class NativeExecutionWork(
                         // The worker of an execution of this process reports it itself, so
                         // the state of the work is only read when nobody will report.
                         if (!outcomes.isOwned(executionId)) {
-                            outcomes.recordIfAbsent(executionId, info.toOutcome())
+                            outcomes.publishDerived(executionId, info.toOutcome())
                         }
                         return@collect
                     }
@@ -97,30 +97,65 @@ internal class NativeExecutionWork(
      *
      * The work it enqueues occupies the slot of the task again, so the follow-up does not
      * overlap with the execution it waited for.
+     *
+     * [isCurrent] tells whether the reservation is still the one that belongs to the
+     * registration of the task; it is asked once more right before the work is handed to
+     * WorkManager, so that a follow-up of a replaced generation cannot start in between.
+     *
+     * Returns true when the work was handed to WorkManager.
      */
-    fun startFollowUp(taskId: String, followUp: PersistedFollowUp) {
+    fun startFollowUp(taskId: String, followUp: PersistedFollowUp, isCurrent: () -> Boolean): Boolean {
         outcomes.markKnown(followUp.executionId)
+        if (!isCurrent()) {
+            // The registration was replaced while the follow-up was waiting: it must not
+            // run the payload of a registration that is gone.
+            outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
+            return false
+        }
         val task = followUp.task.toRegisteredTask()
         val deadline = task.deadlineMs
         if (deadline != null && deadline < System.currentTimeMillis()) {
             // The follow-up is stale: it must not start. Its waiter learns that it was
             // skipped instead of waiting for an execution that will never happen.
-            outcomes.record(followUp.executionId, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
-            return
+            outcomes.publish(followUp.executionId, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
+            return false
         }
         try {
+            // The last look before the work is handed to WorkManager: a registration that
+            // was replaced in the meantime must not get its payload executed.
+            if (!isCurrent()) {
+                outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
+                return false
+            }
             enqueue(taskId, task, followUp.executionId, followUp.origin)
             slots.occupy(taskId, followUp.executionId, immediate = followUp.origin == FollowUpOrigin.RUN_NOW)
+            return true
         } catch (cause: IllegalStateException) {
             failFollowUp(followUp, cause)
         } catch (cause: IllegalArgumentException) {
             failFollowUp(followUp, cause)
         }
+        return false
     }
 
     private fun failFollowUp(followUp: PersistedFollowUp, cause: Exception) {
         Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
-        outcomes.record(followUp.executionId, ExecutionOutcome.Failed(cause.message, cause))
+        outcomes.publish(followUp.executionId, ExecutionOutcome.Failed(cause.message, cause))
+    }
+
+    /**
+     * Cancels the work of an execution.
+     *
+     * The identity of an execution is the id of its work, so the work of a dropped follow-up
+     * is reached by its id. A work that was never handed to WorkManager is not an error: it
+     * has nothing to cancel.
+     */
+    fun cancel(executionId: String) {
+        val workId = runCatching { UUID.fromString(executionId) }.getOrNull() ?: return
+        runCatching { workManager.cancelWorkById(workId) }
+            .onFailure { cause ->
+                Logger.w(LogTags.SCHEDULER, "Could not cancel the work of the execution: " + cause.message)
+            }
     }
 
     private fun WorkInfo.toOutcome(): ExecutionOutcome = when (state) {

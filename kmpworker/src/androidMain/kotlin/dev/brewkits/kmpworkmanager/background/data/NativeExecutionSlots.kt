@@ -13,6 +13,9 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     private val outcomes = LinkedHashMap<String, ExecutionOutcome>()
     private val waiters = LinkedHashMap<String, CompletableDeferred<ExecutionOutcome>>()
 
+    /** The identities whose outcome was *derived* from the state of the WorkManager work. */
+    private val derived = LinkedHashSet<String>()
+
     /** The identities this process issued: the executions it started or reserved. */
     private val knownExecutions = LinkedHashSet<String>()
 
@@ -29,29 +32,54 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     /** The identities whose WorkManager work is already being watched. */
     private val watched = LinkedHashSet<String>()
 
-    /** Records the outcome of an execution and hands it to its waiters. */
-    fun record(executionId: String, outcome: ExecutionOutcome) = synchronized(lock) {
-        outcomes[executionId] = outcome
-        while (outcomes.size > OUTCOME_RETENTION) {
-            val oldest = outcomes.keys.firstOrNull() ?: break
-            outcomes.remove(oldest)
-        }
-        waiters.remove(executionId)?.complete(outcome)
+    /**
+     * Publishes the terminal outcome of an execution and hands it to its waiters.
+     *
+     * The outcome of an execution is terminal and it is published once: the first outcome
+     * that reaches an execution is its answer, and a later one - the report of a worker that
+     * was cancelled after the fact, for example - does not change it. Only a *derived*
+     * outcome may be replaced by a reported one: the report of the worker knows more than
+     * the state of the WorkManager work does.
+     *
+     * Returns the outcome the execution stands for.
+     */
+    fun publish(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome = synchronized(lock) {
+        val known = outcomes[executionId]
+        val published = if (known == null || derived.remove(executionId)) outcome else known
+        outcomes[executionId] = published
+        trim()
+        waiters.remove(executionId)?.complete(published)
+        published
     }
 
     /**
-     * Records an outcome that was *derived*, not reported - and only when the execution
+     * Publishes an outcome that was *derived*, not reported - and only when the execution
      * has no outcome yet.
      *
-     * The outcome of an execution is terminal: it never changes after it has been reported.
-     * The report of the worker is authoritative; the outcome that WorkManager's state
-     * suggests is a fallback for an execution whose worker did not report (because the
-     * process died, for example). A fallback therefore never overwrites a report - it only
-     * fills a gap.
+     * The outcome that WorkManager's state suggests is a fallback for an execution whose
+     * worker did not report (because the process died, for example). A fallback therefore
+     * never overwrites a report - it only fills a gap.
      */
-    fun recordIfAbsent(executionId: String, outcome: ExecutionOutcome) = synchronized(lock) {
-        if (outcomes.containsKey(executionId)) return@synchronized
-        record(executionId, outcome)
+    fun publishDerived(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome =
+        synchronized(lock) {
+            val known = outcomes[executionId]
+            if (known == null) {
+                outcomes[executionId] = outcome
+                derived += executionId
+                trim()
+                waiters.remove(executionId)?.complete(outcome)
+                outcome
+            } else {
+                known
+            }
+        }
+
+    private fun trim() {
+        while (outcomes.size > OUTCOME_RETENTION) {
+            val oldest = outcomes.keys.firstOrNull() ?: break
+            outcomes.remove(oldest)
+            derived.remove(oldest)
+        }
     }
 
     /** The recorded outcome of an execution, if it is already known. */
@@ -79,6 +107,9 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
 
     /** Completes every waiter: the backend is closing and starts no new work. */
     fun completeAll(outcome: ExecutionOutcome) = synchronized(lock) {
+        // The executions this process issued and that never got an outcome are over now:
+        // a waiter that arrives later must not wait for an execution that will never report.
+        knownExecutions.filter { !outcomes.containsKey(it) }.forEach { publish(it, outcome) }
         waiters.values.forEach { it.complete(outcome) }
         waiters.clear()
     }

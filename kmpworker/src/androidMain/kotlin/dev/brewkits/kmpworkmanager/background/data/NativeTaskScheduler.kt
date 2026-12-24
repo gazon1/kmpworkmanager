@@ -332,7 +332,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         }
 
         if (result == ScheduleResult.ACCEPTED) {
-            coordinator.register(id, registered)
+            coordinator.register(id, registered, policy)
             val delayMs = when (trigger) {
                 is TaskTrigger.OneTime -> trigger.initialDelayMs
                 is TaskTrigger.Periodic -> trigger.initialDelayMs
@@ -784,7 +784,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // part of the task and a cancel has to reach them too. The pending follow-up is
         // dropped with them - a cancelled task must not run once more.
         workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(id))
-        coordinator.dropFollowUp(id)
+        coordinator.dropFollowUps(id)
         AlarmStore.remove(context, id)
         // Also cancel the actual PendingIntent from AlarmManager.
         // AlarmStore.remove() only removes the SharedPreferences metadata — the alarm
@@ -853,6 +853,9 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
 
     override fun cancelAll() {
         workManager.cancelAllWorkByTag(TAG_KMP_TASK)
+        // Everything is cancelled: the pending follow-ups are dropped with it, and the
+        // waiters of their executions are released.
+        coordinator.dropFollowUps()
     }
 
     override fun flushPendingProgress() {}
@@ -914,7 +917,8 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 deadlineMs = null,
                 tags = emptySet(),
                 isChain = true
-            )
+            ),
+            ExistingPolicy.REPLACE
         )
     }
 

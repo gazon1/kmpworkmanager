@@ -21,7 +21,11 @@ import java.util.concurrent.TimeUnit
  * is coalesced and happens shortly after the last change. The follow-ups - which are rare
  * and which a process death would lose - are written at once.
  *
- * The write itself never happens under the lock: a slow disk must not hold up the callers.
+ * **A write always carries the state of the moment of the write.** The write happens under
+ * the lock, together with the change it persists: a write that carried an *older* snapshot
+ * could land after a newer one and restore a follow-up that had been dropped in the meantime.
+ * The order of the writes is therefore the order of the changes, and the state on disk is
+ * never older than the last change.
  */
 internal class NativeExecutionStore(
     context: Context,
@@ -53,12 +57,9 @@ internal class NativeExecutionStore(
     }
 
     /** Forgets a task that is not registered any more. */
-    fun unregister(taskId: String) {
-        val snapshot = synchronized(lock) {
+    fun unregister(taskId: String) = synchronized(lock) {
             state = state.copy(registrations = state.registrations - taskId)
-            state
-        }
-        write(snapshot)
+            writeCurrent()
     }
 
     /** The registration of a task, if this process knows it. */
@@ -66,13 +67,21 @@ internal class NativeExecutionStore(
         state.registrations[taskId]?.toRegisteredTask()
     }
 
+    /**
+     * The generation of the registration of a task.
+     *
+     * The generation is the identity of a registration: every registration that replaces
+     * the previous one moves it on, and a pending follow-up belongs to the generation that
+     * reserved it. Zero means that the task is not registered at all.
+     */
+    fun generation(taskId: String): Long = synchronized(lock) {
+        state.registrations[taskId]?.generation ?: 0L
+    }
+
     /** Retains the one follow-up of a task. */
-    fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp) {
-        val snapshot = synchronized(lock) {
+    fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp) = synchronized(lock) {
             state = state.copy(followUps = state.followUps + (taskId to followUp))
-            state
-        }
-        write(snapshot)
+            writeCurrent()
     }
 
     /**
@@ -82,13 +91,14 @@ internal class NativeExecutionStore(
      * it the follow-up stays reserved and the caller only looks at it.
      */
     fun followUp(taskId: String, take: Boolean = false): PersistedFollowUp? {
-        val reserved = synchronized(lock) {
+        return synchronized(lock) {
             val found = state.followUps[taskId] ?: return@synchronized null
-            if (take) state = state.copy(followUps = state.followUps - taskId)
+            if (take) {
+                state = state.copy(followUps = state.followUps - taskId)
+                writeCurrent()
+            }
             found
-        } ?: return null
-        if (take) write(synchronized(lock) { state })
-        return reserved
+        }
     }
 
     /**
@@ -96,42 +106,48 @@ internal class NativeExecutionStore(
      *
      * A follow-up whose registration is gone must not start; a scheduler that closes drops
      * them all, because it starts no new work any more.
+     *
+     * The dropped follow-ups are handed back to the caller: the execution they handed out is
+     * over now, and only the caller knows the waiters that have to be released.
      */
-    fun dropFollowUps(taskId: String? = null) {
-        val snapshot = synchronized(lock) {
-            if (taskId == null) {
-                state = state.copy(followUps = emptyMap())
-            } else if (taskId in state.followUps) {
-                state = state.copy(followUps = state.followUps - taskId)
-            } else {
-                return@synchronized null
-            }
-            state
-        } ?: return
-        write(snapshot)
+    fun dropFollowUps(taskId: String? = null): List<PersistedFollowUp> = synchronized(lock) {
+        val dropped = when {
+            taskId == null -> state.followUps.values.toList()
+            taskId in state.followUps -> listOf(state.followUps.getValue(taskId))
+            else -> emptyList()
+        }
+        if (dropped.isNotEmpty()) {
+            state = state.copy(
+                followUps = if (taskId == null) emptyMap() else state.followUps - taskId
+            )
+            writeCurrent()
+        }
+        dropped
     }
 
     /** Writes everything that is still pending and stops the writer. */
     fun close() {
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
             pendingWrite?.cancel(false)
             pendingWrite = null
-            state
+            writeCurrent()
         }
-        write(snapshot)
         writer.shutdownNow()
     }
 
     private fun writeSafely() {
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
             pendingWrite = null
-            state
+            writeCurrent()
         }
-        write(snapshot)
     }
 
-    private fun write(snapshot: PersistedState) {
-        preferences.edit().putString(STATE_KEY, json.encodeToString(PersistedState.serializer(), snapshot)).apply()
+    /**
+     * Writes the state of the moment. The lock is held: the state that is written is the
+     * state that was changed, and the writes land in the order of the changes.
+     */
+    private fun writeCurrent() {
+        preferences.edit().putString(STATE_KEY, json.encodeToString(PersistedState.serializer(), state)).apply()
     }
 
     private fun readState(): PersistedState {
