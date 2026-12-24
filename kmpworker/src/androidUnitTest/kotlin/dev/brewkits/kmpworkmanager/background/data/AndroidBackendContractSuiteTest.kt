@@ -2,6 +2,7 @@ package dev.brewkits.kmpworkmanager.background.data
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.WorkManager
 import androidx.work.testing.WorkManagerTestInitHelper
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
@@ -9,6 +10,7 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.testing.BackendContractSuite
 import dev.brewkits.kmpworkmanager.testing.ContractSubject
+import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.test.runTest
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -43,7 +45,10 @@ class AndroidBackendContractSuiteTest {
 
     /** The Android backend, driven through the public scheduler API. */
     private class AndroidSubject(context: Context) : ContractSubject {
-        override val scheduler: BackgroundTaskScheduler = NativeTaskScheduler(context)
+        private val native = NativeTaskScheduler(context)
+        private val workManager = WorkManager.getInstance(context)
+
+        override val scheduler: BackgroundTaskScheduler = native
 
         /** The execution that the suite started last, per task. */
         private val executions = mutableMapOf<String, ExecutionId>()
@@ -72,10 +77,17 @@ class AndroidBackendContractSuiteTest {
             }
         }
 
-        override suspend fun finishWorker(id: String) {
+        override suspend fun finishWorkerWith(id: String, outcome: ExecutionOutcome) {
             val executionId = requireNotNull(executions[id]) { "No execution was started for $id" }
             // The worker reports the terminal outcome when it is over.
-            coordinator.onExecutionFinished(id, executionId.value, ExecutionOutcome.Succeeded("done"))
+            coordinator.onExecutionFinished(id, executionId.value, outcome)
+            // The work of the execution is over as well: WorkManager has to know it, or the
+            // next request would find it pending and be coalesced into it.
+            workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(id)).result.await()
+        }
+
+        override suspend fun closeBackend() {
+            native.closeCoordinator()
         }
     }
 
@@ -109,5 +121,30 @@ class AndroidBackendContractSuiteTest {
     @Test
     fun `an unknown execution id has a defined answer`() = runTest {
         suite().checkUnknownExecutionIsUnknown()
+    }
+
+    @Test
+    fun `a failed worker reports a failed execution`() = runTest {
+        suite().checkFailedExecutionIsReported()
+    }
+
+    @Test
+    fun `a cancelled execution reports a cancelled outcome`() = runTest {
+        suite().checkCancelledExecutionIsReported()
+    }
+
+    @Test
+    fun `cancelling one waiter leaves the execution alone`() = runTest {
+        suite().checkCancellingOneWaiterKeepsTheExecution()
+    }
+
+    @Test
+    fun `a later execution does not change an earlier outcome`() = runTest {
+        suite().checkLaterExecutionDoesNotChangeAnEarlierOutcome()
+    }
+
+    @Test
+    fun `a closed backend releases its waiters`() = runTest {
+        suite().checkCloseCompletesWaiters()
     }
 }

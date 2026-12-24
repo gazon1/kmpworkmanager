@@ -4,6 +4,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
@@ -11,7 +12,7 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.testing.BackendContractSuite
 import dev.brewkits.kmpworkmanager.testing.ContractSubject
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 
@@ -45,11 +46,30 @@ class JvmContractSuiteTest {
         }
 
         override suspend fun startWorker(id: String, executionId: ExecutionId) {
-            worker.started.await()
+            worker.started.receive()
         }
 
-        override suspend fun finishWorker(id: String) {
-            worker.release.complete(Unit)
+        override suspend fun finishWorkerWith(id: String, outcome: ExecutionOutcome) {
+            when (outcome) {
+                is ExecutionOutcome.Succeeded -> {
+                    worker.result = WorkerResult.Success(outcome.message)
+                    worker.release()
+                }
+
+                is ExecutionOutcome.Failed -> {
+                    // The failure is terminal: a retry would report a different outcome.
+                    worker.result = WorkerResult.Failure(outcome.message ?: "the worker failed", shouldRetry = false)
+                    worker.release()
+                }
+
+                // A cancellation stops the work. The engine reports the execution as
+                // cancelled - a cancelled worker never reports a success.
+                else -> scheduler.cancel(id)
+            }
+        }
+
+        override suspend fun closeBackend() {
+            runtime.close()
         }
     }
 
@@ -57,15 +77,34 @@ class JvmContractSuiteTest {
      * A worker that announces that it runs and then waits for the test to release it.
      *
      * The wait is what makes a second request land *while* the first execution is in flight.
+     * The channels - and not a pair of one-shot promises - are what lets one worker serve
+     * several executions: a second execution of the same task runs the same worker again.
      */
     private class GatedWorker : Worker {
-        val started = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
+        /** The attempts that started, one per execution. */
+        val started = Channel<Unit>(Channel.UNLIMITED)
+
+        /** The releases that let an attempt finish, one per execution. */
+        val releases = Channel<Unit>(Channel.UNLIMITED)
+
+        /** The result the next attempt reports. */
+        @Volatile
+        var result: WorkerResult = WorkerResult.Success("done")
+
+        /** Called when an attempt starts - the test uses it to move the clock. */
+        @Volatile
+        var onAttempt: () -> Unit = {}
 
         override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
-            started.complete(Unit)
-            release.await()
-            return WorkerResult.Success("done")
+            started.send(Unit)
+            onAttempt()
+            releases.receive()
+            return result
+        }
+
+        /** Lets the running attempt finish. */
+        suspend fun release() {
+            releases.send(Unit)
         }
     }
 
@@ -133,6 +172,61 @@ class JvmContractSuiteTest {
         val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
         try {
             suite(worker, runtime).checkUnknownExecutionIsUnknown()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a failed worker reports a failed execution`() = runTest {
+        val worker = GatedWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            suite(worker, runtime).checkFailedExecutionIsReported()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a cancelled execution reports a cancelled outcome`() = runTest {
+        val worker = GatedWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            suite(worker, runtime).checkCancelledExecutionIsReported()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `cancelling one waiter leaves the execution alone`() = runTest {
+        val worker = GatedWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            suite(worker, runtime).checkCancellingOneWaiterKeepsTheExecution()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a later execution does not change an earlier outcome`() = runTest {
+        val worker = GatedWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            suite(worker, runtime).checkLaterExecutionDoesNotChangeAnEarlierOutcome()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `a closed backend releases its waiters`() = runTest {
+        val worker = GatedWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        try {
+            suite(worker, runtime).checkCloseCompletesWaiters()
         } finally {
             runtime.close()
         }

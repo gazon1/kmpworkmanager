@@ -5,9 +5,14 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 /**
  * What the shared contract suite needs from the backend under test.
@@ -37,8 +42,26 @@ interface ContractSubject {
      */
     suspend fun startWorker(id: String, executionId: ExecutionId)
 
+    /**
+     * Lets a running worker finish with the given terminal outcome.
+     *
+     * The outcome is the one the *worker* reports: the backend has to pass it on to the
+     * caller that awaits the execution, without turning it into a message of its own.
+     */
+    suspend fun finishWorkerWith(id: String, outcome: ExecutionOutcome)
+
     /** Lets a running worker finish, successfully. */
-    suspend fun finishWorker(id: String)
+    suspend fun finishWorker(id: String) {
+        finishWorkerWith(id, ExecutionOutcome.Succeeded("done"))
+    }
+
+    /**
+     * Closes the backend under test.
+     *
+     * A closed backend starts no new work and leaves nobody waiting: the waiters of its
+     * running executions are completed or cancelled.
+     */
+    suspend fun closeBackend()
 }
 
 /**
@@ -176,8 +199,189 @@ class BackendContractSuite(private val subject: ContractSubject) {
         }
     }
 
+    /**
+     * A worker that fails reports a failed execution - and the message it reported.
+     *
+     * The outcome of an execution is not a boolean: a caller has to be able to tell a
+     * failure from a cancellation, and it has to learn *why* the work failed.
+     */
+    suspend fun checkFailedExecutionIsReported() {
+        val taskId = "kmp-contract-failed"
+        subject.registerIdleTask(taskId, WORKER_KEY)
+
+        val outcome = subject.scheduler.runNow(taskId)
+        check(outcome is RunNowOutcome.Started) {
+            "A run-now request against an idle task must start an execution, was $outcome"
+        }
+        val executionId = (outcome as RunNowOutcome.Started).executionId
+
+        subject.startWorker(taskId, executionId)
+        subject.finishWorkerWith(taskId, ExecutionOutcome.Failed(FAILURE_MESSAGE))
+
+        val result = subject.scheduler.awaitExecution(executionId)
+        check(result is ExecutionOutcome.Failed) {
+            "A failed worker must report a failed execution, was $result"
+        }
+        check((result as ExecutionOutcome.Failed).message == FAILURE_MESSAGE) {
+            "The message of the failure must survive, was ${result.message}"
+        }
+    }
+
+    /**
+     * An execution that is cancelled reports a cancelled execution.
+     *
+     * A cancellation is not a failure: the work did not fail, it was stopped. The caller
+     * has to be able to tell the two apart.
+     */
+    suspend fun checkCancelledExecutionIsReported() {
+        val taskId = "kmp-contract-cancelled"
+        subject.registerIdleTask(taskId, WORKER_KEY)
+
+        val outcome = subject.scheduler.runNow(taskId)
+        check(outcome is RunNowOutcome.Started) {
+            "A run-now request against an idle task must start an execution, was $outcome"
+        }
+        val executionId = (outcome as RunNowOutcome.Started).executionId
+
+        subject.startWorker(taskId, executionId)
+        subject.finishWorkerWith(taskId, ExecutionOutcome.Cancelled)
+
+        val result = subject.scheduler.awaitExecution(executionId)
+        check(result is ExecutionOutcome.Cancelled) {
+            "A cancelled execution must report a cancelled outcome, was $result"
+        }
+    }
+
+    /**
+     * Cancelling one waiter leaves the execution - and the other waiters - alone.
+     *
+     * The waiter is the caller's business: a caller that changes its mind must not stop
+     * the work that other callers are waiting for.
+     */
+    suspend fun checkCancellingOneWaiterKeepsTheExecution() {
+        val taskId = "kmp-contract-waiter-cancel"
+        subject.registerIdleTask(taskId, WORKER_KEY)
+
+        val outcome = subject.scheduler.runNow(taskId)
+        check(outcome is RunNowOutcome.Started) {
+            "A run-now request against an idle task must start an execution, was $outcome"
+        }
+        val executionId = (outcome as RunNowOutcome.Started).executionId
+
+        subject.startWorker(taskId, executionId)
+
+        val answer = coroutineScope {
+            val leaving = async { subject.scheduler.awaitExecution(executionId) }
+            val staying = async { subject.scheduler.awaitExecution(executionId) }
+            // Both waiters are waiting now - the one that leaves has really subscribed.
+            yield()
+            leaving.cancel()
+            // The work goes on: the execution is not cancelled with the waiter.
+            subject.finishWorker(taskId)
+            staying.await()
+        }
+        check(answer is ExecutionOutcome.Succeeded) {
+            "The execution must go on when one of its waiters leaves, was $answer"
+        }
+    }
+
+    /**
+     * A later execution does not change the outcome of an earlier one.
+     *
+     * This is the whole point of the execution identity: the caller that waits for *its*
+     * run reads the outcome of that run, not the outcome of whatever ran afterwards.
+     */
+    suspend fun checkLaterExecutionDoesNotChangeAnEarlierOutcome() {
+        val taskId = "kmp-contract-later-execution"
+        subject.registerIdleTask(taskId, WORKER_KEY)
+
+        val first = subject.scheduler.runNow(taskId)
+        check(first is RunNowOutcome.Started) {
+            "A run-now request against an idle task must start an execution, was $first"
+        }
+        val firstId = (first as RunNowOutcome.Started).executionId
+        subject.startWorker(taskId, firstId)
+        subject.finishWorkerWith(taskId, ExecutionOutcome.Succeeded("first"))
+
+        // The first execution is over. Its outcome is published only after the task is
+        // free again, so the next request starts an execution of its own.
+        val firstOutcome = subject.scheduler.awaitExecution(firstId)
+        check(firstOutcome is ExecutionOutcome.Succeeded) {
+            "The first execution must report its own outcome, was $firstOutcome"
+        }
+
+        val second = subject.scheduler.runNow(taskId)
+        check(second is RunNowOutcome.Started) {
+            "A run-now request after the first execution is over must start a second one, was $second"
+        }
+        val secondId = (second as RunNowOutcome.Started).executionId
+        check(secondId != firstId) {
+            "Two executions of one task must have two identities"
+        }
+        subject.startWorker(taskId, secondId)
+        subject.finishWorkerWith(taskId, ExecutionOutcome.Failed("second"))
+
+        val earlier = subject.scheduler.awaitExecution(firstId)
+        check(earlier is ExecutionOutcome.Succeeded) {
+            "The earlier execution must keep its own outcome, was $earlier"
+        }
+        val later = subject.scheduler.awaitExecution(secondId)
+        check(later is ExecutionOutcome.Failed) {
+            "The later execution must report its own outcome, was $later"
+        }
+    }
+
+    /**
+     * A closed backend leaves nobody waiting.
+     *
+     * The waiter of an execution that is still running when the backend closes has to be
+     * released: the backend either completes it with a terminal outcome or cancels it. What
+     * it must never do is leave it waiting for an outcome that will never arrive.
+     */
+    suspend fun checkCloseCompletesWaiters() {
+        val taskId = "kmp-contract-close"
+        subject.registerIdleTask(taskId, WORKER_KEY)
+
+        val outcome = subject.scheduler.runNow(taskId)
+        check(outcome is RunNowOutcome.Started) {
+            "A run-now request against an idle task must start an execution, was $outcome"
+        }
+        val executionId = (outcome as RunNowOutcome.Started).executionId
+
+        subject.startWorker(taskId, executionId)
+
+        val answer = coroutineScope {
+            val waiter = async { subject.scheduler.awaitExecution(executionId) }
+            yield()
+            subject.closeBackend()
+            // The timeout is the safety net of the check: a waiter that hangs fails the
+            // check instead of waiting for the test framework to give up.
+            withTimeout(CLOSE_TIMEOUT_MS) {
+                try {
+                    waiter.await()
+                } catch (cause: CancellationException) {
+                    // A backend that cancels its waiters when it closes is as good as one
+                    // that completes them: what matters is that the waiter is released.
+                    // The cancellation of the *caller* is a different thing and is not
+                    // swallowed here - it is rethrown.
+                    if (!currentCoroutineContext().isActive) throw cause
+                    null
+                }
+            }
+        }
+        check(answer == null || answer is ExecutionOutcome.Cancelled) {
+            "A closed backend must release the waiters of its executions, was $answer"
+        }
+    }
+
     companion object {
         /** The worker key the suite registers its tasks with. */
         const val WORKER_KEY = "kmp-contract-worker"
+
+        /** The message the failed worker of the suite reports. */
+        const val FAILURE_MESSAGE: String = "the worker failed"
+
+        /** How long a closed backend may take to release its waiters. */
+        const val CLOSE_TIMEOUT_MS: Long = 10_000L
     }
 }

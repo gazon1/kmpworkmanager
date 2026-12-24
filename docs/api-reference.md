@@ -430,6 +430,21 @@ Awaits the terminal outcome of one execution.
 - An identity that was never issued - or one that has already aged out of the retention
   window - answers with `Unknown` instead of waiting forever.
 
+**When the process is gone.** An execution outcome is a fact about a *process*: the worker
+that ran the execution reports it. What is left of it after the process was recreated
+depends on the backend, and the difference is part of the contract:
+
+| Backend | An execution of an earlier process |
+| --- | --- |
+| Android | The identity is the id of the WorkManager request, and WorkManager still knows it: the caller reattaches and gets the terminal outcome of the work. The report of the worker of *this* process is authoritative - the state of the work is only the fallback for an execution of an earlier process |
+| JVM backend | The outcomes live in the memory of the process: they are gone when it exits. The answer is `Unknown` - a defined answer instead of waiting forever. A caller that needs the outcome to survive a restart has to persist it itself |
+
+The retention window of the outcomes is 500 executions per backend: an outcome that has
+aged out of it answers with `Unknown`, like an identity that was never issued.
+
+Closing the backend completes the waiters of its executions with `Cancelled`, so a waiter
+never hangs forever - not even when the backend goes away.
+
 ```kotlin
 val request = scheduler.runNow("sync")
 val executionId = (request as? RunNowOutcome.Started)?.executionId ?: return
