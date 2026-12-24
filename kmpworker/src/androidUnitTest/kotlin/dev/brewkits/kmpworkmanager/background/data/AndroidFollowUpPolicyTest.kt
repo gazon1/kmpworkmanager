@@ -74,13 +74,13 @@ class AndroidFollowUpPolicyTest {
         )
 
         // The reservation is on disk: it is the durable half of the hand-over.
-        assertNotNull(
+        val reserved = assertNotNull(
             NativeExecutionStore(context, Any()).followUp("task"),
             "the reservation of the follow-up was not persisted"
         )
 
         // The follow-up is dropped.
-        store.dropFollowUps(listOf("task"))
+        assertEquals(listOf(reserved), store.dropFollowUps(listOf("task")))
 
         // The persisted state must not hold the dropped follow-up: a write that carries an
         // older snapshot of the state must never overwrite a newer one.

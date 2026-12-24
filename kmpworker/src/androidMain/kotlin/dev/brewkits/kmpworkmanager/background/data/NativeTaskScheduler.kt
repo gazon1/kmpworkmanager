@@ -348,7 +348,9 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         if (result == ScheduleResult.ACCEPTED) {
             // The coordinator is told the policy that was really applied: a one-time task
             // that was updated is a replacement, because WorkManager replaces its work.
-            coordinator.register(id, registered, effectivePolicy(trigger, policy))
+            if (!coordinator.register(id, registered, effectivePolicy(trigger, policy))) {
+                return ScheduleResult.REJECTED_OS_POLICY
+            }
             val delayMs = when (trigger) {
                 is TaskTrigger.OneTime -> trigger.initialDelayMs
                 is TaskTrigger.Periodic -> trigger.initialDelayMs
@@ -809,15 +811,13 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
 
 
     override fun cancel(id: String) {
+        // Fence the follow-up before cancelling its predecessor in WorkManager.
+        coordinator.cancelTasks { taskId, _ -> taskId == id }
         workManager.cancelUniqueWork(id)
         // The run-now executions of the task live under their own unique work name: they are
         // part of the task and a cancel has to reach them too. The pending follow-up is
         // dropped with them - a cancelled task must not run once more.
         workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(id))
-        // The registration of the task is cancelled as well: a cancelled task must not run
-        // any more, not even through a run-now request, and its pending follow-up must not
-        // start when the execution it waits for is over.
-        coordinator.cancelTasks { taskId, _ -> taskId == id }
         AlarmStore.remove(context, id)
         // Also cancel the actual PendingIntent from AlarmManager.
         // AlarmStore.remove() only removes the SharedPreferences metadata — the alarm
@@ -844,7 +844,6 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
      */
     override fun cancelByTag(tag: String) {
         Logger.i(LogTags.SCHEDULER, "Cancelling tasks by tag '$tag'")
-        workManager.cancelAllWorkByTag("user-$tag")
         // A follow-up that is only reserved is not a work of WorkManager yet: it carries no
         // tag there and would survive the cancellation. The reservations of the matching
         // tasks are invalidated here, and their tasks are cancelled as well - a task that
@@ -852,6 +851,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // An exact alarm does not run through WorkManager and carries no tag there: it is
         // not matched by a cancellation by tag (see the warning in enqueue()).
         coordinator.cancelTasks { _, task -> task.immediateSupported && tag in task.tags }
+        workManager.cancelAllWorkByTag("user-$tag")
     }
 
     /**
@@ -862,7 +862,6 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
      */
     override fun cancelByWorkerClass(workerClassName: String) {
         Logger.i(LogTags.SCHEDULER, "Cancelling tasks by worker class '$workerClassName'")
-        workManager.cancelAllWorkByTag("worker-$workerClassName")
         // The same as a cancellation by tag: a reserved follow-up is no work of WorkManager
         // and has to be invalidated by the backend itself.
         // An exact alarm runs through AlarmManager, not through WorkManager: it carries no
@@ -870,6 +869,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         coordinator.cancelTasks { _, task ->
             task.immediateSupported && task.workerClassName == workerClassName
         }
+        workManager.cancelAllWorkByTag("worker-$workerClassName")
     }
 
     /**
@@ -899,10 +899,10 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
     }
 
     override fun cancelAll() {
-        workManager.cancelAllWorkByTag(TAG_KMP_TASK)
         // Everything is cancelled: the pending follow-ups are dropped with it, the waiters of
         // their executions are released, and the registrations do not run any more.
         coordinator.cancelTasks { _, _ -> true }
+        workManager.cancelAllWorkByTag(TAG_KMP_TASK)
     }
 
     override fun flushPendingProgress() {}

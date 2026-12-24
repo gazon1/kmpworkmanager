@@ -51,6 +51,7 @@ import java.util.UUID
  * [NativeExecutionSlots] holds the occupied slots, [NativeOutcomeRegistry] holds the outcomes
  * and their waiters, and [NativeExecutionWork] talks to WorkManager.
  */
+@Suppress("TooManyFunctions") // The coordinator owns the entry points and the handoff protocol.
 internal class NativeExecutionCoordinator(
     context: Context,
     private val workManager: WorkManager
@@ -61,6 +62,7 @@ internal class NativeExecutionCoordinator(
     internal val outcomes = NativeOutcomeRegistry(lock)
     private val slots = NativeExecutionSlots(lock)
     internal val work = NativeExecutionWork(workManager, outcomes, scope, NativeWorkDataBuilder(context))
+    private var closed = false
 
     /**
      * The follow-ups that were started and are running or waiting for WorkManager.
@@ -128,8 +130,9 @@ internal class NativeExecutionCoordinator(
      * and the registration has to say the same, or a follow-up of the replaced registration
      * would still be started.
      */
-    fun register(taskId: String, task: RegisteredTask, policy: ExistingPolicy) {
+    fun register(taskId: String, task: RegisteredTask, policy: ExistingPolicy): Boolean {
         synchronized(lock) {
+            if (closed) return false
             val current = store.generation(taskId)
             val registration = store.registration(taskId)
             val generation = when {
@@ -142,13 +145,10 @@ internal class NativeExecutionCoordinator(
                 policy == ExistingPolicy.UPDATE || policy == ExistingPolicy.KEEP -> current
                 else -> current + 1L
             }
-            if (generation != current) {
-                // The follow-up of the previous generation must not start any more, and the
-                // work of a follow-up that was already started belongs to it as well.
-                store.dropFollowUps(listOf(taskId)).forEach { cancelExecution(it.executionId) }
-                startedFollowUps.remove(taskId)?.forEach { cancelExecution(it) }
-            }
-            store.register(taskId, task.copy(generation = generation, cancelled = false))
+            val removed = store.register(taskId, task.copy(generation = generation, cancelled = false)) ?: return false
+            removed.forEach { cancelExecution(it.executionId) }
+            if (generation != current) startedFollowUps.remove(taskId)?.forEach { cancelExecution(it) }
+            return true
         }
     }
 
@@ -168,15 +168,13 @@ internal class NativeExecutionCoordinator(
      */
     fun cancelTasks(matches: (taskId: String, task: RegisteredTask) -> Boolean) {
         synchronized(lock) {
+            if (closed) return
             val matching = store.registrations()
                 .filter { matches(it.key, it.value) }
                 .keys
-            // The pending follow-ups of the matching tasks are dropped in one step...
-            store.dropFollowUps(matching).forEach { cancelExecution(it.executionId) }
-            // ...the follow-ups that were already started are cancelled with them...
+            val removed = store.cancelRegistrations(matching) ?: return
+            removed.forEach { cancelExecution(it.executionId) }
             matching.forEach { taskId -> startedFollowUps.remove(taskId)?.forEach { cancelExecution(it) } }
-            // ...and the registrations themselves are cancelled: they must not run any more.
-            store.cancelRegistrations(matching)
         }
     }
 
@@ -191,6 +189,22 @@ internal class NativeExecutionCoordinator(
         outcomes.markKnown(executionId)
         outcomes.publish(executionId, ExecutionOutcome.Cancelled)
         work.cancel(executionId)
+    }
+
+    private fun canHandleReservation(taskId: String, followUp: PersistedFollowUp): Boolean =
+        !closed && !store.isBlocked(taskId) && store.followUp(taskId)?.executionId == followUp.executionId
+
+    /** Publishes the outcome of this exact reservation after its removal is confirmed. */
+    private fun discardFollowUp(taskId: String, followUp: PersistedFollowUp, outcome: ExecutionOutcome) {
+        if (!canHandleReservation(taskId, followUp)) return
+        val removed = store.dropFollowUps(listOf(taskId), followUp.executionId) ?: return
+        removed.forEach {
+            if (outcome == ExecutionOutcome.Cancelled) {
+                cancelExecution(it.executionId)
+            } else {
+                outcomes.publish(it.executionId, outcome)
+            }
+        }
     }
 
     // -- Run now ---------------------------------------------------------------
@@ -252,7 +266,7 @@ internal class NativeExecutionCoordinator(
                 ?: return RunNowDecision.Finished(RunNowOutcome.UnknownTask)
             // A cancelled task stays cancelled: running it now would undo the cancellation
             // the caller already observed.
-            val refusal = refusalOf(taskId, task)
+            val refusal = refusalOf(taskId, task, closed, store.isBlocked(taskId))
             if (refusal != null) {
                 return RunNowDecision.Finished(refusal)
             }
@@ -347,6 +361,7 @@ internal class NativeExecutionCoordinator(
         decisionBarrier?.invoke()
 
         synchronized(lock) {
+            if (closed || store.isBlocked(taskId)) return FollowUpDecision.Failed
             if (store.generation(taskId) != generation) {
                 // The registration was replaced or cancelled while the request was prepared:
                 // the request is stale and creates nothing.
@@ -474,6 +489,7 @@ internal class NativeExecutionCoordinator(
      */
     fun onExecutionStarted(taskId: String, executionId: String, immediate: Boolean): Boolean =
         synchronized(lock) {
+            if (closed) return@synchronized false
             val slot = slots.current(taskId)
             if (slot != null && slot.executionId != executionId) {
                 Logger.i(
@@ -507,6 +523,7 @@ internal class NativeExecutionCoordinator(
     suspend fun onExecutionFinished(taskId: String, executionId: String, outcome: ExecutionOutcome) {
         var reserved: PersistedFollowUp? = null
         synchronized(lock) {
+            if (closed) return
             outcomes.publish(executionId, outcome)
             slots.release(taskId, executionId)
             // The follow-up that started this execution is over: it is not a started
@@ -516,7 +533,7 @@ internal class NativeExecutionCoordinator(
                 if (started.isEmpty()) startedFollowUps.remove(taskId)
             }
             val pending = store.followUp(taskId)
-            if (pending != null && pending.waitsFor == executionId) {
+            if (pending != null && pending.waitsFor == executionId && !store.isBlocked(taskId)) {
                 if (store.generation(taskId) != pending.generation) {
                     // The follow-up belongs to a generation that is gone: a worker that is
                     // still winding down must not start the work of a replaced registration.
@@ -524,8 +541,7 @@ internal class NativeExecutionCoordinator(
                         LogTags.SCHEDULER,
                         "Task '" + taskId + "' was replaced - the follow-up of the old generation does not start"
                     )
-                    store.dropFollowUps(listOf(taskId)).forEach { cancelExecution(it.executionId) }
-                    startedFollowUps.remove(taskId)?.forEach { cancelExecution(it) }
+                    discardFollowUp(taskId, pending, ExecutionOutcome.Cancelled)
                     return
                 }
                 reserved = pending
@@ -560,6 +576,7 @@ internal class NativeExecutionCoordinator(
      */
     private suspend fun transferFollowUp(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean) {
         synchronized(lock) {
+            if (closed) return
             // The claim: only the first one hands a reservation over.
             when (store.claimTransfer(taskId, followUp, takeOver)) {
                 TransferClaim.CLAIMED -> Unit
@@ -569,114 +586,80 @@ internal class NativeExecutionCoordinator(
                 // hand-over that is not durable could be made twice. The waiter of the
                 // follow-up gets a terminal outcome all the same.
                 TransferClaim.FAILED -> {
-                    Logger.e(
-                        LogTags.SCHEDULER,
-                        "The follow-up of the task '" + taskId + "' could not be claimed"
-                    )
-                    outcomes.markKnown(followUp.executionId)
-                    outcomes.publish(
-                        followUp.executionId,
-                        ExecutionOutcome.Failed("The reservation of the follow-up could not be written", null)
-                    )
+                    reportReservationFailure(followUp)
                     return
                 }
             }
             transfersInFlight += followUp.executionId
         }
         try {
-            val result: TransferResult = synchronized(lock) {
-                when {
-                    // The registration was replaced or cancelled while the transfer was
-                    // prepared: the follow-up must not start.
-                    store.generation(taskId) != followUp.generation -> {
-                        outcomes.markKnown(followUp.executionId)
-                        outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
-                        store.completeTransfer(taskId, followUp.executionId)
-                        TransferResult.Over
-                    }
-                    else -> {
-                        val task = followUp.task.toRegisteredTask()
-                        val deadline = task.deadlineMs
-                        if (deadline != null && deadline < System.currentTimeMillis()) {
-                            // The follow-up is stale: it must not start. Its waiter learns
-                            // that it was skipped instead of waiting for an execution that
-                            // will never happen.
-                            outcomes.markKnown(followUp.executionId)
-                            outcomes.publish(
-                                followUp.executionId,
-                                ExecutionOutcome.Skipped("The deadline of the follow-up passed")
-                            )
-                            store.completeTransfer(taskId, followUp.executionId)
-                            TransferResult.Over
-                        } else {
-                            // The hand-over happens under the lock: a cancellation or a
-                            // replacement that arrives now cannot slip in between the
-                            // check and the work that WorkManager takes.
-                            val operation = runCatching {
-                                work.enqueue(taskId, task, followUp.executionId, followUp.origin)
-                            }.getOrElse { cause ->
-                                Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
-                                outcomes.markKnown(followUp.executionId)
-                                outcomes.publish(
-                                    followUp.executionId,
-                                    ExecutionOutcome.Failed(cause.message, cause)
-                                )
-                                null
-                            }
-                            if (operation == null) {
-                                TransferResult.Refused
-                            } else {
-                                slots.occupy(
-                                    taskId,
-                                    followUp.executionId,
-                                    immediate = followUp.origin == FollowUpOrigin.RUN_NOW
-                                )
-                                TransferResult.HandedOver(operation)
-                            }
-                        }
-                    }
-                }
+            val operation = enqueueClaimedFollowUp(taskId, followUp) ?: return
+            // Wait outside the lock for WorkManager to confirm it has taken the work.
+            val confirmed = runCatching {
+                operation.result.await()
+                true
+            }.getOrElse { cause ->
+                Logger.w(LogTags.SCHEDULER, "WorkManager did not take the work of the follow-up: " + cause.message)
+                false
             }
-            if (result is TransferResult.HandedOver) {
-                // Outside the lock: WorkManager confirms that it has taken the work. Only
-                // then is the reservation over.
-                val confirmed = runCatching {
-                    result.operation.result.await()
-                    true
-                }.getOrElse { cause ->
-                    Logger.w(
-                        LogTags.SCHEDULER,
-                        "WorkManager did not take the work of the follow-up: " + cause.message
+            synchronized(lock) {
+                if (!confirmed) slots.release(taskId, followUp.executionId)
+                if (closed || store.generation(taskId) != followUp.generation) return
+                if (confirmed) {
+                    completeHandoff(taskId, followUp)
+                    startedFollowUps.getOrPut(taskId) { mutableSetOf() } += followUp.executionId
+                } else {
+                    // The reservation stays recoverable and this process releases its waiter.
+                    outcomes.publish(
+                        followUp.executionId,
+                        ExecutionOutcome.Failed("WorkManager did not take the work of the follow-up", null)
                     )
-                    false
-                }
-                synchronized(lock) {
-                    if (confirmed) {
-                        if (!store.completeTransfer(taskId, followUp.executionId)) {
-                            // The reservation stays: the recovery of a later process finds the
-                            // work that WorkManager already has and removes it then. Nothing
-                            // is handed over twice.
-                            Logger.w(
-                                LogTags.SCHEDULER,
-                                "The reservation of the follow-up of '" + taskId + "' could not be removed"
-                            )
-                        }
-                        startedFollowUps.getOrPut(taskId) { mutableSetOf() } += followUp.executionId
-                    } else {
-                        // The work was not accepted: the reservation stays, so that the
-                        // recovery of a later process can hand it over again. The waiter of
-                        // the follow-up gets a terminal outcome all the same.
-                        outcomes.markKnown(followUp.executionId)
-                        outcomes.publish(
-                            followUp.executionId,
-                            ExecutionOutcome.Failed("WorkManager did not take the work of the follow-up", null)
-                        )
-                        slots.release(taskId, followUp.executionId)
-                    }
                 }
             }
         } finally {
             synchronized(lock) { transfersInFlight -= followUp.executionId }
+        }
+    }
+
+    /** The decision to enqueue and the enqueue itself are serialized with cancellation and replacement. */
+    private fun enqueueClaimedFollowUp(taskId: String, followUp: PersistedFollowUp): Operation? = synchronized(lock) {
+        if (!canHandleReservation(taskId, followUp)) return@synchronized null
+        if (store.generation(taskId) != followUp.generation) {
+            discardFollowUp(taskId, followUp, ExecutionOutcome.Cancelled)
+            return@synchronized null
+        }
+        val task = followUp.task.toRegisteredTask()
+        val deadline = task.deadlineMs
+        if (deadline != null && deadline < System.currentTimeMillis()) {
+            discardFollowUp(taskId, followUp, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
+            return@synchronized null
+        }
+        if (!store.confirmSnapshot()) {
+            reportReservationFailure(followUp)
+            return@synchronized null
+        }
+        val operation = runCatching {
+            work.enqueue(taskId, task, followUp.executionId, followUp.origin)
+        }.getOrElse { cause ->
+            Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
+            outcomes.publish(followUp.executionId, ExecutionOutcome.Failed(cause.message, cause))
+            return@synchronized null
+        }
+        slots.occupy(taskId, followUp.executionId, immediate = followUp.origin == FollowUpOrigin.RUN_NOW)
+        operation
+    }
+
+    private fun reportReservationFailure(followUp: PersistedFollowUp) {
+        outcomes.publish(
+            followUp.executionId,
+            ExecutionOutcome.Failed("The reservation of the follow-up could not be written")
+        )
+    }
+
+    /** WorkManager owns the execution. If cleanup fails, recovery can retry it by execution ID. */
+    private fun completeHandoff(taskId: String, followUp: PersistedFollowUp) {
+        if (!store.completeTransfer(taskId, followUp.executionId)) {
+            Logger.w(LogTags.SCHEDULER, "The reservation of the follow-up of '" + taskId + "' could not be removed")
         }
     }
 
@@ -713,19 +696,12 @@ internal class NativeExecutionCoordinator(
 
     /** Hands a single follow-up of an interrupted process over to WorkManager. */
     private suspend fun recoverFollowUp(taskId: String, followUp: PersistedFollowUp) {
-        if (store.generation(taskId) != followUp.generation) {
-            // The follow-up belongs to a generation that is gone: a registration that
-            // was replaced or cancelled must not get its work started after the fact.
-            Logger.i(
-                LogTags.SCHEDULER,
-                "Task '" + taskId + "' was replaced - the follow-up of the old generation does not start"
-            )
-            synchronized(lock) {
-                store.dropFollowUps(listOf(taskId))
-                outcomes.markKnown(followUp.executionId)
-                outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
+        synchronized(lock) {
+            if (!canHandleReservation(taskId, followUp)) return
+            if (store.generation(taskId) != followUp.generation) {
+                discardFollowUp(taskId, followUp, ExecutionOutcome.Cancelled)
+                return
             }
-            return
         }
 
         // The work of the follow-up itself: WorkManager may have taken it before the
@@ -735,7 +711,8 @@ internal class NativeExecutionCoordinator(
         val ownId = runCatching { UUID.fromString(followUp.executionId) }.getOrNull()
         if (ownId != null && workManager.getWorkInfoById(ownId).await() != null) {
             synchronized(lock) {
-                store.completeTransfer(taskId, followUp.executionId)
+                if (!canHandleReservation(taskId, followUp)) return
+                completeHandoff(taskId, followUp)
                 outcomes.markKnown(followUp.executionId)
             }
             return
@@ -764,10 +741,8 @@ internal class NativeExecutionCoordinator(
                 "The follow-up of the task '" + taskId + "' waits for an unknown execution - it is skipped"
             )
             synchronized(lock) {
-                store.dropFollowUps(listOf(taskId))
-                outcomes.markKnown(followUp.executionId)
-                outcomes.publish(
-                    followUp.executionId,
+                discardFollowUp(
+                    taskId, followUp,
                     ExecutionOutcome.Skipped("The execution the follow-up waited for is unknown")
                 )
             }
@@ -793,10 +768,20 @@ internal class NativeExecutionCoordinator(
     /** Releases every reservation: the backend is closing and starts no new work. */
     fun close() {
         synchronized(lock) {
-            store.dropFollowUps().forEach { cancelExecution(it.executionId) }
-            startedFollowUps.keys.toList().forEach { taskId ->
-                startedFollowUps.remove(taskId)?.forEach { cancelExecution(it) }
+            if (closed) return
+            closed = true
+            val removed = store.dropFollowUps()
+            val unresolved = if (removed == null) {
+                store.followUps().values.mapTo(mutableSetOf()) {
+                    reportReservationFailure(it)
+                    it.executionId
+                }
+            } else {
+                removed.forEach { cancelExecution(it.executionId) }
+                emptySet()
             }
+            startedFollowUps.values.flatten().filterNot { it in unresolved }.forEach(::cancelExecution)
+            startedFollowUps.clear()
             outcomes.completeAll(ExecutionOutcome.Cancelled)
             slots.clear()
         }
@@ -878,7 +863,14 @@ internal enum class FollowUpDecision {
  * A cancelled task, a chain and a task whose deadline has passed are refused - the same
  * way the JVM backend refuses them.
  */
-private fun refusalOf(taskId: String, task: RegisteredTask): RunNowOutcome.Rejected? = when {
+private fun refusalOf(
+    taskId: String,
+    task: RegisteredTask,
+    closed: Boolean,
+    blocked: Boolean
+): RunNowOutcome.Rejected? = when {
+    closed -> RunNowOutcome.Rejected(RunNowRejection.BACKEND_CLOSED)
+    blocked -> RunNowOutcome.Rejected(RunNowRejection.INVALID_REQUEST, "The task has an unconfirmed state change")
     task.cancelled -> RunNowOutcome.Rejected(
         RunNowRejection.INVALID_REQUEST,
         "The task '" + taskId + "' was cancelled"
@@ -985,18 +977,6 @@ internal enum class TransferClaim {
 
     /** The claim did not reach the disk: the hand-over must not happen. */
     FAILED
-}
-
-/** What became of the hand-over of a follow-up to WorkManager. */
-private sealed interface TransferResult {
-    /** WorkManager was asked to take the work; its operation confirms it. */
-    data class HandedOver(val operation: Operation) : TransferResult
-
-    /** The follow-up is over: it will not start. */
-    data object Over : TransferResult
-
-    /** WorkManager refused the work: the reservation stays recoverable. */
-    data object Refused : TransferResult
 }
 
 @Serializable

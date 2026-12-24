@@ -22,9 +22,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -109,8 +111,9 @@ class AndroidFollowUpHandoffTest {
     )
 
     @Test
-    fun `a reservation is on disk before the work is handed over`() {
+    fun `a reservation is on disk before the work is handed over`() = runTest {
         val coordinator = newCoordinator()
+        coordinator.recovery.await()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = coordinator.store.generation(TASK_ID)
 
@@ -133,6 +136,7 @@ class AndroidFollowUpHandoffTest {
     fun `a transfer that never reached WorkManager is handed over again`() = runTest {
         // The process that reserved the follow-up and died while it was handing it over.
         val first = newCoordinator()
+        first.recovery.await()
         first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = first.store.generation(TASK_ID)
         first.store.reserveFollowUp(
@@ -164,6 +168,7 @@ class AndroidFollowUpHandoffTest {
         // The process that reserved the follow-up handed it over and died before it could
         // remove the reservation.
         val first = newCoordinator()
+        first.recovery.await()
         first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = first.store.generation(TASK_ID)
         first.store.reserveFollowUp(
@@ -201,6 +206,7 @@ class AndroidFollowUpHandoffTest {
     fun `a follow-up whose execution is over is started by the recovery`() = runTest {
         // The process that ran the execution died before it could hand the follow-up over.
         val first = newCoordinator()
+        first.recovery.await()
         first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = first.store.generation(TASK_ID)
         val started = assertIs<RunNowOutcome.Started>(first.runNow(TASK_ID))
@@ -405,6 +411,7 @@ class AndroidFollowUpHandoffTest {
     @Test
     fun `a claim that could not be written does not hand the follow-up to WorkManager`() = runTest {
         val coordinator = newCoordinator()
+        coordinator.recovery.await()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = coordinator.store.generation(TASK_ID)
         coordinator.store.reserveFollowUp(
@@ -437,8 +444,131 @@ class AndroidFollowUpHandoffTest {
     }
 
     @Test
+    fun `failed cancellation leaves the follow-up pending and a successful retry survives recreation`() = runTest {
+        val first = newCoordinator()
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        assertTrue(first.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(first.runNow(TASK_ID)).executionId)
+        val generation = first.store.generation(TASK_ID)
+        first.store.durableWrite = { false }
+
+        try {
+            first.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            assertNull(first.outcomes.outcomeOf(queued.value), "an unconfirmed cancellation was published")
+            assertEquals(queued.value, first.store.followUp(TASK_ID)?.executionId)
+
+            // Storage is writable again, but the failed cancellation still fences handoff.
+            first.store.durableWrite = null
+            first.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            assertTrue(executionWorks(TASK_ID).isEmpty(), "the follow-up escaped a failed cancellation")
+            assertIs<RunNowOutcome.Rejected>(first.runNow(TASK_ID))
+
+            first.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            assertIs<ExecutionOutcome.Cancelled>(
+                withTimeout(AWAIT_TIMEOUT_MS) { first.awaitExecution(queued) }
+            )
+            first.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            assertEquals(generation + 1, first.store.generation(TASK_ID))
+            val restored = newCoordinator()
+            try {
+                restored.recovery.await()
+                assertNull(restored.store.followUp(TASK_ID))
+                assertEquals(true, restored.store.registration(TASK_ID)?.cancelled)
+                assertIs<RunNowOutcome.Rejected>(restored.runNow(TASK_ID))
+                assertTrue(executionWorks(TASK_ID).isEmpty())
+            } finally {
+                restored.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+
+    @Test
+    fun `replacement durably advances the generation and removes its old follow-up together`() = runTest {
+        val first = newCoordinator()
+        first.recovery.await()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        assertTrue(first.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(first.runNow(TASK_ID)).executionId)
+        val generation = first.store.generation(TASK_ID)
+        val replacement = registration().copy(inputJson = "replacement")
+        var committed: NativeExecutionStore? = null
+        first.store.awaitDurableWrite = { write ->
+            write.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS).also {
+                committed = NativeExecutionStore(context, Any())
+            }
+        }
+
+        try {
+            assertTrue(first.register(TASK_ID, replacement, ExistingPolicy.REPLACE))
+            val restored = assertNotNull(committed, "the replacement did not have a durable write")
+            try {
+                assertNull(restored.followUp(TASK_ID))
+                assertEquals(generation + 1, restored.generation(TASK_ID), "replacement was left to a later write")
+                assertEquals(replacement.inputJson, restored.registration(TASK_ID)?.inputJson)
+            } finally {
+                restored.close()
+            }
+            assertIs<ExecutionOutcome.Cancelled>(first.awaitExecution(queued))
+            first.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+        } finally {
+            first.close()
+        }
+    }
+
+    @Test
+    fun `a failed replacement fences its follow-up until a replacement is written`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.recovery.await()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+        val generation = coordinator.store.generation(TASK_ID)
+        val replacement = registration().copy(inputJson = "replacement")
+        coordinator.store.durableWrite = { false }
+
+        try {
+            val replaced = coordinator.register(TASK_ID, replacement, ExistingPolicy.REPLACE)
+            assertEquals(generation, coordinator.store.generation(TASK_ID), "the replacement was not committed")
+            assertFalse(replaced)
+            assertNull(coordinator.outcomes.outcomeOf(queued.value))
+            coordinator.store.durableWrite = null
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+            assertTrue(executionWorks(TASK_ID).isEmpty())
+
+            assertTrue(coordinator.register(TASK_ID, replacement, ExistingPolicy.REPLACE))
+            assertEquals(generation + 1, coordinator.store.generation(TASK_ID))
+            assertNull(coordinator.store.followUp(TASK_ID))
+            assertIs<ExecutionOutcome.Cancelled>(coordinator.awaitExecution(queued))
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `close releases waiters without reporting an unconfirmed cancellation`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.recovery.await()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        assertTrue(coordinator.onExecutionStarted(TASK_ID, RUNNING_ID, immediate = false))
+        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(coordinator.runNow(TASK_ID)).executionId)
+        coordinator.store.durableWrite = { false }
+
+        coordinator.close()
+
+        assertIs<ExecutionOutcome.Failed>(coordinator.awaitExecution(queued))
+        val restored = NativeExecutionStore(context, Any())
+        assertEquals(queued.value, restored.followUp(TASK_ID)?.executionId)
+        restored.close()
+    }
+
+    @Test
     fun `two completions in parallel hand the follow-up over once`() = runTest {
         val coordinator = newCoordinator()
+        coordinator.recovery.await()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = coordinator.store.generation(TASK_ID)
         coordinator.store.reserveFollowUp(
@@ -469,6 +599,7 @@ class AndroidFollowUpHandoffTest {
     @Test
     fun `a WorkManager that refuses the work leaves the reservation recoverable`() = runTest {
         val coordinator = newCoordinator()
+        coordinator.recovery.await()
         coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
         val generation = coordinator.store.generation(TASK_ID)
         coordinator.store.reserveFollowUp(
