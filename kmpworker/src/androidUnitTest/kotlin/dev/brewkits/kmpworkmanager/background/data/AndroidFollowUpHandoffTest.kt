@@ -495,7 +495,7 @@ class AndroidFollowUpHandoffTest {
         val generation = first.store.generation(TASK_ID)
         val replacement = registration().copy(inputJson = "replacement")
         var committed: NativeExecutionStore? = null
-        first.store.awaitDurableWrite = { write ->
+        first.store.awaitDurableWrite = { write, _ ->
             write.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS).also {
                 committed = NativeExecutionStore(context, Any())
             }

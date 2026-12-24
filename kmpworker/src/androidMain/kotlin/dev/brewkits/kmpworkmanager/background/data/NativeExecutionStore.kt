@@ -6,10 +6,12 @@ import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** The preferences the reservations of the executions are stored in. */
 private const val PREFERENCES = "kmp_execution_slots"
@@ -56,11 +58,10 @@ private fun readState(preferences: SharedPreferences): PersistedState {
  * the caller waits for its result. The registrations keep their coalesced write: a task
  * that is enqueued in a loop must not pay for a disk write every time.
  *
- * **A durable write that fails is not a durable write.** The state is published only when
- * the platform confirms that it is on disk: a write that returns false, that throws or that
- * runs into the timeout leaves the published state untouched. The write can still finish
- * after a timeout, so the writer restores the published snapshot in order, and a handoff
- * requires a confirmed commit before relying on that snapshot.
+ * **The result comes from the completed write.** A diagnostic timeout warns about a slow
+ * commit. The caller keeps the lock and waits for its result, even if interrupted, because
+ * the writer can still commit the transition. A false result or exception leaves the
+ * published snapshot intact.
  */
 @Suppress("TooManyFunctions") // Keep the state transitions and their writer under one lock.
 internal class NativeExecutionStore(
@@ -84,8 +85,8 @@ internal class NativeExecutionStore(
     /** The write of the registrations that is waiting for the last change to settle. */
     private var pendingWrite: ScheduledFuture<*>? = null
 
-    /** An unconfirmed write may have changed SharedPreferences or still be running. */
-    private var unconfirmedWrite: Future<Boolean>? = null
+    /** A failed commit can still have updated the SharedPreferences cache. */
+    private var snapshotNeedsConfirmation = false
 
     /** Tasks whose destructive transition still needs to be written. Guarded by the lock. */
     private val blockedTasks = mutableSetOf<String>()
@@ -104,9 +105,9 @@ internal class NativeExecutionStore(
     @Volatile
     internal var durableWrite: ((String) -> Boolean)? = null
 
-    /** Lets tests expire the wait after the writer reaches a controlled barrier. */
-    internal var awaitDurableWrite: (Future<Boolean>) -> Boolean = {
-        it.get(DURABLE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    /** Lets tests observe the wait and expire its diagnostic deadline at a controlled barrier. */
+    internal var awaitDurableWrite: (Future<Boolean>, Long?) -> Boolean = { write, timeoutMs ->
+        if (timeoutMs == null) write.get() else write.get(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
     /** Registers a task, returning the follow-up removed by replacement or null on failure. */
@@ -139,7 +140,7 @@ internal class NativeExecutionStore(
 
     /** Confirms the published snapshot before a handoff that otherwise needs no new commit. */
     fun confirmSnapshot(): Boolean = synchronized(lock) {
-        unconfirmedWrite == null || persist(state)
+        !snapshotNeedsConfirmation || persist(state)
     }
 
     fun isBlocked(taskId: String): Boolean = synchronized(lock) { taskId in blockedTasks }
@@ -328,16 +329,12 @@ internal class NativeExecutionStore(
      * follow-up that is handed to WorkManager has to be durable before WorkManager knows
      * about it, or a crash in between loses it.
      *
-     * A false result, an exception or a timeout leaves the published state untouched.
-     * A timeout leaves the result on disk unknown until the writer reconciles it.
-     *
      * The writer thread does not take the lock: it writes the encoded state of the moment,
      * which every change keeps up to date. A writer that needed the lock would deadlock
      * with the durable write, which waits for the writer while the lock is held.
      */
     private fun persist(newState: PersistedState): Boolean {
-        // The future can still be writing after the caller has stopped waiting.
-        if (unconfirmedWrite?.isDone == false || writer.isShutdown) return false
+        if (writer.isShutdown) return false
         // A queued coalesced write could otherwise run between commit and publication.
         // A coalesced write already in progress finishes before the durable write starts.
         pendingWrite?.cancel(false)
@@ -346,32 +343,49 @@ internal class NativeExecutionStore(
         val write = writer.submit<Boolean> {
             durableWrite?.invoke(encoded) ?: preferences.edit().putString(STATE_KEY, encoded).commit()
         }
-        val written = runCatching {
-            awaitDurableWrite(write)
-        }.getOrElse { cause ->
-            if (cause is InterruptedException) Thread.currentThread().interrupt()
-            Logger.w(LogTags.SCHEDULER, "The reservations could not be written: " + cause.message)
+        val written = try {
+            waitForCommit(write)
+        } catch (cause: ExecutionException) {
+            Logger.w(LogTags.SCHEDULER, "The reservations could not be written: " + cause.cause?.message)
             false
         }
         if (!written) {
-            // The unfinished write can still reach disk. The repair runs behind it on the
-            // same writer. A later durable transition also carries the full published state.
-            unconfirmedWrite = write
+            snapshotNeedsConfirmation = true
+            // The published registrations may still need their coalesced write.
             scheduleRegistrationWrite()
             Logger.w(LogTags.SCHEDULER, "The reservations could not be written to disk")
             return false
         }
         state = newState
         encodedState = encoded
-        unconfirmedWrite = null
+        snapshotNeedsConfirmation = false
         return true
+    }
+
+    private fun waitForCommit(write: Future<Boolean>): Boolean {
+        var timeoutMs: Long? = DURABLE_WRITE_TIMEOUT_MS
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    return awaitDurableWrite(write, timeoutMs)
+                } catch (_: TimeoutException) {
+                    Logger.w(LogTags.SCHEDULER, "The reservation write is slow, waiting for the commit to finish")
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+                timeoutMs = null
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 
     companion object {
         /** How long the registrations wait for the last change before they are written. */
         private const val WRITE_DELAY_MS = 250L
 
-        /** How long a durable write waits for the writer thread. */
+        /** When to report a slow durable write, and how long to wait for a registration flush on close. */
         private const val DURABLE_WRITE_TIMEOUT_MS = 5_000L
     }
 }

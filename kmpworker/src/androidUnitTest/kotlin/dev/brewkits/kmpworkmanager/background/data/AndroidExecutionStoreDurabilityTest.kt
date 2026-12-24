@@ -9,7 +9,10 @@ import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -24,10 +27,9 @@ import kotlin.test.assertTrue
  *
  * A follow-up that is handed to WorkManager has to be on the disk before WorkManager knows
  * about it: a reservation that is not written is a reservation that the next process does
- * not find, and the follow-up it holds is lost. A write that fails - with a false, with an
- * exception or with a timeout - therefore has to stop the transition it belongs to: the
- * state of the moment stays as it was, and the caller learns that the transition did not
- * happen.
+ * not find, and the follow-up it holds is lost. The caller waits for the writer to report
+ * the result even if the diagnostic timeout has elapsed. A false result or exception leaves
+ * the published state as it was.
  *
  * The registrations are the other way round: they are written with a delay, because a task
  * that is enqueued in a loop must not pay for a disk write every time.
@@ -37,6 +39,10 @@ import kotlin.test.assertTrue
 class AndroidExecutionStoreDurabilityTest {
 
     private lateinit var context: Context
+    private val transitionLock = Any()
+
+    private val preferences: SharedPreferences
+        get() = context.getSharedPreferences("kmp_execution_slots", Context.MODE_PRIVATE)
 
     @BeforeTest
     fun setup() {
@@ -46,6 +52,8 @@ class AndroidExecutionStoreDurabilityTest {
 
     /** A store of its own - the persisted state is the one of the moment. */
     private fun store(): NativeExecutionStore = NativeExecutionStore(context, Any())
+
+    private fun commit(encoded: String): Boolean = preferences.edit().putString("state", encoded).commit()
 
     /** The reservation of a follow-up, as it is persisted. */
     private fun followUp(executionId: String = EXECUTION_ID) = PersistedFollowUp(
@@ -111,7 +119,6 @@ class AndroidExecutionStoreDurabilityTest {
 
     @Test
     fun `a late durable write cannot replace a newer coalesced registration`() {
-        val preferences = context.getSharedPreferences("kmp_execution_slots", Context.MODE_PRIVATE)
         val registrationWritten = CountDownLatch(1)
         val observedPreferences = object : SharedPreferences by preferences {
             override fun edit(): SharedPreferences.Editor {
@@ -132,45 +139,140 @@ class AndroidExecutionStoreDurabilityTest {
         val observedContext = object : ContextWrapper(context) {
             override fun getSharedPreferences(name: String?, mode: Int) = observedPreferences
         }
-        val store = NativeExecutionStore(observedContext, Any())
-        val transferring = followUp("another-execution").copy(state = FollowUpState.TRANSFERRING)
-        assertTrue(store.reserveFollowUp("another-task", transferring))
-        val writeStarted = CountDownLatch(1)
-        val releaseWrite = CountDownLatch(1)
-        store.durableWrite = { encoded ->
-            writeStarted.countDown()
-            check(releaseWrite.await(5, TimeUnit.SECONDS))
-            preferences.edit().putString("state", encoded).commit()
-        }
-        store.awaitDurableWrite = { write ->
-            check(writeStarted.await(5, TimeUnit.SECONDS))
-            write.get(0, TimeUnit.MILLISECONDS)
-        }
+        val store = NativeExecutionStore(observedContext, transitionLock)
+        val recoveredAtCommit = CompletableFuture<PersistedFollowUp?>()
 
         try {
-            assertFalse(store.reserveFollowUp(TASK_ID, followUp()))
-            assertEquals(0L, writeStarted.count)
-            assertNull(store.followUp(TASK_ID))
-            assertEquals(TransferClaim.FAILED, store.claimTransfer("another-task", transferring, takeOver = true))
+            withDelayedReservation(store, write = { encoded ->
+                commit(encoded).also {
+                    // Reopen before this writer can run any further writes, as after a crash at commit.
+                    if (!recoveredAtCommit.isDone) recoveredAtCommit.complete(store().followUp(TASK_ID))
+                }
+            }) { reservation, releaseWrite ->
+                assertNull(store().followUp(TASK_ID), "the reservation appeared before commit")
+
+                val claimStarted = CountDownLatch(1)
+                val claim = FutureTask {
+                    claimStarted.countDown()
+                    store.claimTransfer(TASK_ID, followUp())
+                }
+                Thread(claim, "claim-follow-up").apply { isDaemon = true; start() }
+                assertTrue(claimStarted.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+                assertFalse(claim.isDone, "the claim overtook the reservation")
+
+                releaseWrite.countDown()
+                assertTrue(reservation.get(AWAIT_SECONDS, TimeUnit.SECONDS).accepted)
+                assertEquals(followUp(), recoveredAtCommit.get(AWAIT_SECONDS, TimeUnit.SECONDS))
+                assertEquals(TransferClaim.CLAIMED, claim.get(AWAIT_SECONDS, TimeUnit.SECONDS))
+            }
 
             val newer = registration(generation = 2)
-            store.register(TASK_ID, newer)
-            releaseWrite.countDown()
-            assertTrue(registrationWritten.await(5, TimeUnit.SECONDS))
+            store.register("another-task", newer)
+            assertTrue(registrationWritten.await(AWAIT_SECONDS, TimeUnit.SECONDS))
 
             val restored = store()
-            assertEquals(newer, restored.registration(TASK_ID), "the late write replaced the newer registration")
-            assertEquals(newer.generation, restored.generation(TASK_ID))
-            assertNull(restored.followUp(TASK_ID), "the coalesced write kept the timed-out reservation")
-            assertEquals(transferring, restored.followUp("another-task"))
-            restored.close()
+            assertEquals(newer, restored.registration("another-task"), "the late write replaced the newer registration")
+            assertEquals(newer.generation, restored.generation("another-task"))
+            assertEquals(followUp().copy(state = FollowUpState.TRANSFERRING), restored.followUp(TASK_ID))
+            assertTrue(store.completeTransfer(TASK_ID, EXECUTION_ID))
+            assertNull(store().followUp(TASK_ID))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `the diagnostic timeout waits for a failed write and the reservation can be retried`() {
+        checkDelayedFailure { false }
+    }
+
+    @Test
+    fun `the diagnostic timeout waits for a write that throws and the reservation can be retried`() {
+        checkDelayedFailure { throw IllegalStateException("the storage is full") }
+    }
+
+    private fun checkDelayedFailure(write: (String) -> Boolean) {
+        val store = NativeExecutionStore(context, transitionLock)
+        try {
+            withDelayedReservation(store, write = write) { reservation, releaseWrite ->
+                releaseWrite.countDown()
+                assertFalse(reservation.get(AWAIT_SECONDS, TimeUnit.SECONDS).accepted)
+                assertNull(store.followUp(TASK_ID))
+                assertNull(store().followUp(TASK_ID))
+            }
 
             store.durableWrite = null
-            store.awaitDurableWrite = { it.get(5, TimeUnit.SECONDS) }
-            assertEquals(TransferClaim.CLAIMED, store.claimTransfer("another-task", transferring, takeOver = true))
+            assertTrue(store.reserveFollowUp(TASK_ID, followUp()))
+            assertEquals(mapOf(TASK_ID to followUp()), store().followUps())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `an interrupted caller waits for the commit and retains its interrupt status`() {
+        val store = NativeExecutionStore(context, transitionLock)
+        try {
+            withDelayedReservation(store, interruptCaller = true, write = ::commit) { reservation, releaseWrite ->
+                releaseWrite.countDown()
+                assertEquals(
+                    ReservationResult(accepted = true, interrupted = true),
+                    reservation.get(AWAIT_SECONDS, TimeUnit.SECONDS)
+                )
+                assertEquals(followUp(), store().followUp(TASK_ID))
+            }
+        } finally {
+            store.close()
+        }
+    }
+
+    private data class ReservationResult(val accepted: Boolean, val interrupted: Boolean)
+
+    private fun withDelayedReservation(
+        store: NativeExecutionStore,
+        interruptCaller: Boolean = false,
+        write: (String) -> Boolean,
+        verify: (Future<ReservationResult>, CountDownLatch) -> Unit
+    ) {
+        val writeStarted = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val waitsForCompletion = CompletableFuture<Boolean>()
+        store.durableWrite = { encoded ->
+            writeStarted.countDown()
+            check(releaseWrite.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+            write(encoded)
+        }
+        store.awaitDurableWrite = { pending, timeoutMs ->
+            when {
+                timeoutMs == null -> {
+                    waitsForCompletion.complete(Thread.holdsLock(transitionLock))
+                    pending.get()
+                }
+                !waitsForCompletion.isDone -> {
+                    check(writeStarted.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+                    if (interruptCaller) Thread.currentThread().interrupt()
+                    pending.get(0, TimeUnit.MILLISECONDS)
+                }
+                else -> pending.get(timeoutMs, TimeUnit.MILLISECONDS)
+            }
+        }
+        val reservation = FutureTask {
+            try {
+                ReservationResult(store.reserveFollowUp(TASK_ID, followUp()), Thread.currentThread().isInterrupted)
+            } finally {
+                waitsForCompletion.complete(false)
+            }
+        }
+        Thread(reservation, "reserve-follow-up").apply { isDaemon = true; start() }
+        try {
+            assertTrue(
+                waitsForCompletion.get(AWAIT_SECONDS, TimeUnit.SECONDS),
+                "the reservation must wait for the writer under the transition lock"
+            )
+            assertFalse(reservation.isDone)
+            verify(reservation, releaseWrite)
         } finally {
             releaseWrite.countDown()
-            store.close()
         }
     }
 
@@ -266,6 +368,7 @@ class AndroidExecutionStoreDurabilityTest {
     }
 
     companion object {
+        private const val AWAIT_SECONDS = 5L
         private const val TASK_ID = "durability-task"
         private const val EXECUTION_ID = "66666666-6666-6666-6666-666666666666"
     }
