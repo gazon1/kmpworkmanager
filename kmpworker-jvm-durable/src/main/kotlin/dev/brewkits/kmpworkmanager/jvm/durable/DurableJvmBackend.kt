@@ -725,8 +725,44 @@ class DurableJvmBackend(
 
     // ── Cancellation ───────────────────────────────────────────────────────────────
 
+    /**
+     * Cancels a work item.
+     *
+     * The cancellation is **two writes**: the row of the scheduler first, the state of the work
+     * item in the metadata table afterwards. The two stores can not commit at once, so the
+     * cancellation is a **logical** operation that is settled after both writes. When one of
+     * them fails, the state of the database is read back before anything is written:
+     *
+     * - the row of the scheduler is gone and the state says that the work item is cancelled:
+     *   the cancellation is complete, although the storage reported an error;
+     * - the row of the scheduler is gone and the state still claims that the work item is
+     *   queued: the state is written again, so that the work item does not look active - and
+     *   the failure is reported to the caller;
+     * - the row of the scheduler is still there: the cancellation did not happen, and the
+     *   registration is left alone.
+     *
+     * The registration of the work item is never restored: a work item that was cancelled may
+     * not run again, and a worker may not run for a work item whose state is unknown.
+     *
+     * A storage failure is a failure of the operation - it never escapes this method.
+     */
     override fun cancel(id: String): BackendResult<Unit> {
         notReady()?.let { return it }
+        return try {
+            cancelWorkItem(id)
+        } catch (cancelled: CancellationException) {
+            // A cancellation is not a storage failure: the caller is told that its call was
+            // cancelled.
+            throw cancelled
+        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+            // A storage failure of the cancellation is a failure of the operation: the SPI
+            // method reports it, it does not throw it at the caller.
+            BackendResult.Failure(cause)
+        }
+    }
+
+    /** Cancels one work item. See [cancel] for the contract. */
+    private fun cancelWorkItem(id: String): BackendResult<Unit> {
         val scheduler = adapter ?: return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
         val names = store.taskNamesOf(id)
         if (names.any { it != DurableSchedulerAdapter.WORK_TASK }) {
@@ -744,19 +780,18 @@ class DurableJvmBackend(
         // cancellations of other work items never wait for it.
         return registrationGate.withMutationLock(id) {
             when (val result = scheduler.cancel(id)) {
-                is DurableSchedulerAdapter.WriteResult.Written -> {
-                    store.transaction { connection ->
-                        store.updateMeta(
-                            connection, id, DurableWorkState.CANCELLED, now = config.clock.millis()
-                        )
-                    }
-                    BackendResult.Success(Unit)
-                }
+                is DurableSchedulerAdapter.WriteResult.Written ->
+                    // The row of the scheduler is gone. The state of the work item has to say
+                    // so too.
+                    settleCancellation(id)
 
                 DurableSchedulerAdapter.WriteResult.NotFound -> {
-                    // Nothing was registered: the cancellation is acknowledged, because the caller
-                    // asked for a state that already holds.
-                    BackendResult.Success(Unit)
+                    // Nothing is registered: the cancellation is acknowledged, because the caller
+                    // asked for a state that already holds. The metadata may still claim that
+                    // the work item is queued - the process may have died between the removal
+                    // of the row and the write of the terminal state - and that claim is
+                    // settled here.
+                    settleAbsentRegistration(id)
                 }
 
                 DurableSchedulerAdapter.WriteResult.CurrentlyExecuting -> BackendResult.Rejected(
@@ -774,59 +809,229 @@ class DurableJvmBackend(
         }
     }
 
+    /**
+     * Writes the cancelled state of a work item whose row of the scheduler is already gone.
+     *
+     * The write of the state may fail - and the failure is **ambiguous**: the commit may have
+     * happened all the same, and an exception does not prove that it did not. The state is
+     * therefore read back before anything else is written:
+     *
+     * - the state says that the work item is cancelled: the cancellation is complete, and the
+     *   error of the storage is only a diagnostic;
+     * - the state still claims that the work item is queued: the state is written again, so
+     *   that the work item does not look active - the row of the scheduler is gone, so it
+     *   will not run either way - and the failure is reported to the caller.
+     */
+    private fun settleCancellation(id: String): BackendResult<Unit> {
+        try {
+            writeCancelledState(id)
+            return BackendResult.Success(Unit)
+        } catch (cancelled: CancellationException) {
+            // The state of the work item is settled all the same - and the cancellation is
+            // passed on to the caller: it is not a storage failure.
+            settleStateOfUnregisteredWorkItem(id)
+            throw cancelled
+        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+            val state = runCatching { store.metaOf(id) }.getOrNull()?.state
+            if (state == DurableWorkState.CANCELLED) {
+                // The commit did happen: the work item is cancelled, although the storage
+                // reported an error. The cancellation is complete.
+                log(
+                    Logger.Level.WARN,
+                    "The cancellation of '$id' reported an error, but the state of the work item " +
+                        "says that it is cancelled"
+                )
+                return BackendResult.Success(Unit)
+            }
+            // The state does not describe the cancellation. The work item is not registered any
+            // more, so it may not look queued: the state is written again.
+            settleStateOfUnregisteredWorkItem(id)
+            return BackendResult.Failure(cause)
+        }
+    }
+
+    /**
+     * Writes the cancelled state of a work item whose row of the scheduler is already gone.
+     *
+     * The write may fail as well - and then the metadata still claims that the work item is
+     * queued. The failure is a diagnostic: the caller is told about the failure of the
+     * cancellation, and the recovery settles the state of the work item on the next start.
+     */
+    private fun settleStateOfUnregisteredWorkItem(id: String) {
+        val settled = runCatching { writeCancelledState(id) }
+        if (settled.isFailure) {
+            log(
+                Logger.Level.WARN,
+                "The cancellation of '$id' failed and its state could not be settled either; " +
+                    "the work item is not registered, but its metadata still claims that it " +
+                    "is queued",
+                settled.exceptionOrNull()
+            )
+        }
+    }
+
+    /**
+     * Settles the state of a work item that is not registered any more.
+     *
+     * A metadata that claims that the work item is queued, without a registration of it: the
+     * process died between the removal of the row of the scheduler and the write of the
+     * terminal state. The work item will not run, so it may not look queued - the state is
+     * written again. The write of the state may fail as well, and then the failure is reported
+     * to the caller: the state of the database is not the state it asked for.
+     */
+    private fun settleAbsentRegistration(id: String): BackendResult<Unit> {
+        val meta = runCatching { store.metaOf(id) }.getOrNull()
+            ?: return BackendResult.Success(Unit)
+        if (meta.state != DurableWorkState.ENQUEUED) return BackendResult.Success(Unit)
+        return try {
+            writeCancelledState(id)
+            BackendResult.Success(Unit)
+        } catch (cancelled: CancellationException) {
+            logUnsettledState(id, cancelled)
+            throw cancelled
+        } catch (cause: @Suppress("TooGenericExceptionCaught") Throwable) {
+            logUnsettledState(id, cause)
+            // The work item does not look queued any more - and the caller learns that the
+            // state of the database is not the state it asked for.
+            BackendResult.Failure(cause)
+        }
+    }
+
+    /** Reports that the state of a work item that is not registered could not be settled. */
+    private fun logUnsettledState(id: String, cause: Throwable) {
+        log(
+            Logger.Level.WARN,
+            "The work item '$id' is not registered any more, and its state could not be " +
+                "settled: ${cause.message}",
+            cause
+        )
+    }
+
+    /** Writes the cancelled state of a work item. */
+    private fun writeCancelledState(id: String) {
+        store.transaction { connection ->
+            store.updateMeta(
+                connection = connection,
+                workId = id,
+                state = DurableWorkState.CANCELLED,
+                now = config.clock.millis()
+            )
+        }
+    }
+
+    /**
+     * Cancels many work items and reports what really happened.
+     *
+     * Every work item is cancelled on its own path - the mutation lock of its own work id -
+     * and a failure of one of them does not stop the others: the caller has to know which
+     * part of the cancellation happened.
+     */
+    private fun cancelEach(ids: List<String>): CancellationSummary {
+        var cancelled = 0
+        var running = 0
+        var refused = 0
+        var failure: Throwable? = null
+        ids.forEach { id ->
+            when (val result = cancel(id)) {
+                is BackendResult.Success -> cancelled++
+                is BackendResult.Rejected -> {
+                    if (result.reason == RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING) {
+                        running++
+                    } else {
+                        refused++
+                    }
+                }
+                is BackendResult.Failure -> if (failure == null) failure = result.cause
+                else -> Unit
+            }
+        }
+        return CancellationSummary(ids.size, cancelled, running, refused, failure)
+    }
+
+    /**
+     * The result of a cancellation of many work items.
+     *
+     * The cancellation of many work items is **partial** by nature: some of them may have been
+     * cancelled, some of them may have been running, and some of them may have failed. The
+     * summary carries all of it, so that the result of the operation is honest.
+     */
+    private class CancellationSummary(
+        val total: Int,
+        val cancelled: Int,
+        val running: Int,
+        val refused: Int,
+        val failure: Throwable?
+    )
+
+    /** The failure of a cancellation of many work items. */
+    private fun failureOf(summary: CancellationSummary, subject: String): BackendResult.Failure {
+        val cause = summary.failure
+        return BackendResult.Failure(
+            IllegalStateException(
+                "${summary.cancelled} of ${summary.total} $subject were cancelled, " +
+                    "${summary.running} were running, ${summary.refused} were refused, and the " +
+                    "cancellation of the rest failed: $cause"
+            ).apply { initCause(cause) },
+            retryable = true
+        )
+    }
+
     override fun cancelAll(): BackendResult<Unit> {
         notReady()?.let { return it }
         val ids = store.schedulerRows()
             .filter { it.taskName == DurableSchedulerAdapter.WORK_TASK }
             .map { it.taskInstance }
-        var running = 0
-        ids.forEach { id ->
-            when (cancel(id)) {
-                is BackendResult.Rejected -> running++
-                else -> Unit
-            }
-        }
-        return if (running > 0) {
-            BackendResult.Rejected(
+        val summary = cancelEach(ids)
+        return when {
+            summary.failure != null -> failureOf(summary, "work items")
+            summary.running > 0 -> BackendResult.Rejected(
                 RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
-                "$running of ${ids.size} work items were running and were not cancelled."
+                "${summary.running} of ${ids.size} work items were running and were not cancelled."
             )
-        } else {
-            BackendResult.Success(Unit)
+            summary.refused > 0 -> BackendResult.Rejected(
+                RejectionReason.INVALID_REQUEST,
+                "${summary.refused} of ${ids.size} work items were not cancelled: they are " +
+                    "registered under a task name this backend does not own."
+            )
+            else -> BackendResult.Success(Unit)
         }
     }
 
     override fun cancelByTag(tag: String): BackendResult<Unit> {
         notReady()?.let { return it }
         val ids = store.workIdsByTag(tag)
-        var running = 0
-        ids.forEach { id ->
-            if (cancel(id) is BackendResult.Rejected) running++
-        }
-        return if (running > 0) {
-            BackendResult.Rejected(
+        val summary = cancelEach(ids)
+        return when {
+            summary.failure != null -> failureOf(summary, "work items with the tag '$tag'")
+            summary.running > 0 -> BackendResult.Rejected(
                 RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
-                "$running of ${ids.size} work items with the tag '$tag' were running."
+                "${summary.running} of ${ids.size} work items with the tag '$tag' were running."
             )
-        } else {
-            BackendResult.Success(Unit)
+            summary.refused > 0 -> BackendResult.Rejected(
+                RejectionReason.INVALID_REQUEST,
+                "${summary.refused} of ${ids.size} work items with the tag '$tag' were not " +
+                    "cancelled: they are registered under a task name this backend does not own."
+            )
+            else -> BackendResult.Success(Unit)
         }
     }
 
     override fun cancelByWorkerKey(workerKey: String): BackendResult<Unit> {
         notReady()?.let { return it }
         val ids = store.workIdsByWorkerKey(workerKey)
-        var running = 0
-        ids.forEach { id ->
-            if (cancel(id) is BackendResult.Rejected) running++
-        }
-        return if (running > 0) {
-            BackendResult.Rejected(
+        val summary = cancelEach(ids)
+        return when {
+            summary.failure != null -> failureOf(summary, "work items of '$workerKey'")
+            summary.running > 0 -> BackendResult.Rejected(
                 RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING,
-                "$running of ${ids.size} work items of '$workerKey' were running."
+                "${summary.running} of ${ids.size} work items of '$workerKey' were running."
             )
-        } else {
-            BackendResult.Success(Unit)
+            summary.refused > 0 -> BackendResult.Rejected(
+                RejectionReason.INVALID_REQUEST,
+                "${summary.refused} of ${ids.size} work items of '$workerKey' were not cancelled: " +
+                    "they are registered under a task name this backend does not own."
+            )
+            else -> BackendResult.Success(Unit)
         }
     }
 
@@ -1550,6 +1755,38 @@ class DurableJvmBackend(
                     )
                 }
                 interrupted++
+            }
+
+        // The work items whose metadata claims that they are queued, but whose registration is
+        // gone: the process died between the removal of the row of the scheduler and the write
+        // of the terminal state - a cancellation that was in flight, or a run whose terminal
+        // state was lost. The work item can not be registered again: the payload is not part of
+        // the metadata, and a registration is never created out of a metadata row alone. It
+        // stays visible as unresolved work with its diagnostic - it may not look queued, and no
+        // worker may run for it.
+        //
+        // The reconciliation is idempotent: a metadata that is already unresolved is not
+        // touched again, and a work item that has a registration is left alone.
+        store.allMeta()
+            .filter { it.state == DurableWorkState.ENQUEUED }
+            .filter { meta ->
+                rows.none {
+                    it.taskName == DurableSchedulerAdapter.WORK_TASK && it.taskInstance == meta.workId
+                }
+            }
+            .forEach { meta ->
+                store.transaction { connection ->
+                    store.updateMeta(
+                        connection = connection,
+                        workId = meta.workId,
+                        state = DurableWorkState.UNRESOLVED,
+                        unresolvedReason = "The registration of the work item is gone; the work " +
+                            "item is not registered again and its outcome is unknown",
+                        finishedAt = meta.updatedAt,
+                        now = config.clock.millis()
+                    )
+                }
+                unresolved++
             }
 
         if (foreign > 0 || unresolved > 0 || interrupted > 0) {

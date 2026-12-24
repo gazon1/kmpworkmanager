@@ -42,6 +42,9 @@ class DurableStorageFailureTest {
     private val file = newDatabaseFile("storage-failure")
     private val dataSource = TestSqliteDataSource(file)
     private val failing = FailingDataSource(dataSource)
+    // The gate of the write of the **state** of a work item: the second write of a
+    // cancellation, and the place where the failures of the cancellation are injected.
+    private val stateGate = MetadataStateGate(dataSource)
     private val store = DurableStore(dataSource)
 
     private val backends = mutableListOf<DurableJvmBackend>()
@@ -49,11 +52,17 @@ class DurableStorageFailureTest {
     @AfterTest
     fun tearDown() {
         failing.enabled = false
+        stateGate.enabled = false
+        stateGate.blocking = false
         runBlocking { backends.forEach { it.close() } }
     }
 
     private fun backend(): DurableJvmBackend =
         DurableJvmBackend(failing, testConfig()).also { backends += it }
+
+    /** A backend whose storage can fail on the write of the state of a work item. */
+    private fun backendWithStateGate(config: DurableBackendConfig = testConfig()): DurableJvmBackend =
+        DurableJvmBackend(stateGate, config).also { backends += it }
 
     @Test
     fun `a storage failure during the enqueue is not reported as a success`() = runBlocking {
@@ -1315,6 +1324,306 @@ class DurableStorageFailureTest {
                 "work-1",
                 accepted.value.taskId,
                 "the registration after the deferred compensation belongs to another work item"
+            )
+        }
+    // ── The cancellation of a work item ─────────────────────────────────────────────────────
+    //
+    // A cancellation is **two writes**: the row of the scheduler first, the state of the work
+    // item in the metadata table afterwards. The two stores can not commit at once, so the
+    // tests below inject the failure of the second write - and the failure of the bulk
+    // operations, which have to report what really happened.
+
+    /**
+     * A failure of the state write after the removal of the row is a failure of the operation.
+     *
+     * The row of the scheduler is gone: the work item can not run any more. The metadata may
+     * not claim that it is queued - the state is settled - and the error of the storage is
+     * reported to the caller instead of being thrown at it.
+     */
+    @Test
+    fun `a failure of the state write after the removal of the row is reported as a failure`() =
+        runBlocking {
+            val host = RecordingHost()
+            val backend = backendWithStateGate()
+            backend.start(host)
+            backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+
+            // The second write of the cancellation fails.
+            stateGate.enabled = true
+            stateGate.workId = "work-1"
+            stateGate.failure = MetadataStateGate.Failure.STATEMENT
+
+            val result = backend.cancel("work-1")
+
+            assertIs<BackendResult.Failure>(
+                result,
+                "the failed cancellation was reported as a success: $result"
+            )
+            // The registration is gone: the work item can not run any more.
+            assertNull(rowOf("work-1"), "the cancelled registration is still registered")
+            // The work item does not look queued any more.
+            assertEquals(
+                DurableWorkState.CANCELLED,
+                store.metaOf("work-1")?.state,
+                "the work item still claims that it is queued"
+            )
+            // And no worker ran for it.
+            assertEquals(0, host.countOf("work-1"), "a worker ran for the cancelled work item")
+        }
+
+    /**
+     * The result of the commit of a write is ambiguous: an exception does not prove that the
+     * commit did not happen.
+     *
+     * The commit happened and the storage reported an error all the same: the state of the
+     * database is read back, and the cancellation is complete - and the registration of the
+     * cancelled work item is **not** restored.
+     */
+    @Test
+    fun `an ambiguous commit of the cancellation is read back from the database`() = runBlocking {
+        val host = RecordingHost()
+        val backend = backendWithStateGate()
+        backend.start(host)
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+
+        stateGate.enabled = true
+        stateGate.workId = "work-1"
+        stateGate.failure = MetadataStateGate.Failure.AFTER_COMMIT
+
+        val result = backend.cancel("work-1")
+
+        assertIs<BackendResult.Success<Unit>>(
+            result,
+            "the committed cancellation was reported as a failure: $result"
+        )
+        assertNull(rowOf("work-1"), "the cancelled registration is still registered")
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-1")?.state,
+            "the work item does not say that it is cancelled"
+        )
+        assertEquals(0, host.countOf("work-1"), "a worker ran for the cancelled work item")
+    }
+
+    /** A repeated cancellation is idempotent: the state stays cancelled. */
+    @Test
+    fun `a repeated cancellation is idempotent`() = runBlocking {
+        val backend = backendWithStateGate()
+        backend.start(RecordingHost())
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+
+        backend.cancel("work-1").value()
+        val second = backend.cancel("work-1")
+
+        assertIs<BackendResult.Success<Unit>>(
+            second,
+            "the repeated cancellation failed: $second"
+        )
+        assertNull(rowOf("work-1"), "the cancelled registration is still registered")
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-1")?.state,
+            "the repeated cancellation made the work item look queued again"
+        )
+    }
+
+    /**
+     * The cancellation of a work item that is running is refused: the registration and the
+     * state of the work item are left alone.
+     */
+    @Test
+    fun `the cancellation of a running work item leaves the registration alone`() = runBlocking {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockingHost = RecordingHost { request ->
+            started.countDown()
+            release.await(30, TimeUnit.SECONDS)
+            WorkerResult.Success("done")
+        }
+        val backend = backendWithStateGate()
+        backend.start(blockingHost)
+        try {
+            backend.enqueue(oneTime("work-1")).value()
+            assertTrue(started.await(30, TimeUnit.SECONDS), "the work item did not start")
+
+            val result = backend.cancel("work-1")
+
+            val refused = assertIs<BackendResult.Rejected>(
+                result,
+                "the running work item was cancelled: $result"
+            )
+            assertEquals(RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING, refused.reason)
+            // The registration of the running work item is untouched.
+            assertNotNull(rowOf("work-1"), "the running registration was removed")
+            assertNotEquals(
+                DurableWorkState.CANCELLED,
+                store.metaOf("work-1")?.state,
+                "the running work item was marked as cancelled"
+            )
+        } finally {
+            release.countDown()
+        }
+    }
+
+    /**
+     * A bulk cancellation continues after a failure and reports the partial outcome.
+     *
+     * The work item whose state write fails is the **first** one of the list: the work item
+     * behind it proves that the cancellation did not stop at the first error. The running work
+     * item is refused, and it is not cancelled.
+     */
+    @Test
+    fun `a bulk cancellation continues after a failure and reports the partial outcome`() =
+        runBlocking {
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val blockingHost = RecordingHost { request ->
+                started.countDown()
+                release.await(30, TimeUnit.SECONDS)
+                WorkerResult.Success("done")
+            }
+            val backend = backendWithStateGate()
+            backend.start(blockingHost)
+            try {
+                // The work item that runs: the cancellation of it is refused.
+                backend.enqueue(oneTime("work-running")).value()
+                assertTrue(started.await(30, TimeUnit.SECONDS), "the work item did not start")
+                // The work items that are only queued. The first one of them fails.
+                backend.enqueue(oneTime("work-1-failing", delayMillis = 60_000)).value()
+                backend.enqueue(oneTime("work-2-cancelled", delayMillis = 60_000)).value()
+
+                stateGate.enabled = true
+                stateGate.workId = "work-1-failing"
+                stateGate.failure = MetadataStateGate.Failure.STATEMENT
+
+                val result = backend.cancelAll()
+
+                assertIs<BackendResult.Failure>(
+                    result,
+                    "the partial cancellation was reported as a success: $result"
+                )
+                // The cancellation did not stop at the failure.
+                assertNull(
+                    rowOf("work-2-cancelled"),
+                    "the bulk cancellation stopped at the first failure"
+                )
+                assertEquals(
+                    DurableWorkState.CANCELLED,
+                    store.metaOf("work-2-cancelled")?.state,
+                    "the work item behind the failure still claims that it is queued"
+                )
+                // The work item whose state write failed does not look queued either.
+                assertNull(rowOf("work-1-failing"), "the failed cancellation left the row behind")
+                assertNotEquals(
+                    DurableWorkState.ENQUEUED,
+                    store.metaOf("work-1-failing")?.state,
+                    "the work item whose state write failed still claims that it is queued"
+                )
+                // The running work item was not cancelled.
+                assertNotNull(rowOf("work-running"), "the running registration was removed")
+                assertNotEquals(
+                    DurableWorkState.CANCELLED,
+                    store.metaOf("work-running")?.state,
+                    "the running work item was marked as cancelled"
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+
+    /** The cancellation by a tag uses the same path, and it does not stop at a failure. */
+    @Test
+    fun `the cancellation by a tag continues after a failure`() = runBlocking {
+        val backend = backendWithStateGate()
+        backend.start(RecordingHost())
+        backend.enqueue(oneTime("work-1", delayMillis = 60_000, tags = setOf("tag"))).value()
+        backend.enqueue(oneTime("work-2", delayMillis = 60_000, tags = setOf("tag"))).value()
+
+        stateGate.enabled = true
+        stateGate.workId = "work-1"
+        stateGate.failure = MetadataStateGate.Failure.STATEMENT
+
+        val result = backend.cancelByTag("tag")
+
+        assertIs<BackendResult.Failure>(
+            result,
+            "the partial cancellation was reported as a success: $result"
+        )
+        assertNull(rowOf("work-2"), "the cancellation by the tag stopped at the first failure")
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-2")?.state,
+            "the work item behind the failure still claims that it is queued"
+        )
+    }
+
+    /** The cancellation by a worker key uses the same path, and it does not stop at a failure. */
+    @Test
+    fun `the cancellation by a worker key continues after a failure`() = runBlocking {
+        val backend = backendWithStateGate()
+        backend.start(RecordingHost())
+        backend.enqueue(oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000)).value()
+        backend.enqueue(oneTime("work-2", workerKey = "worker-a", delayMillis = 60_000)).value()
+
+        stateGate.enabled = true
+        stateGate.workId = "work-1"
+        stateGate.failure = MetadataStateGate.Failure.STATEMENT
+
+        val result = backend.cancelByWorkerKey("worker-a")
+
+        assertIs<BackendResult.Failure>(
+            result,
+            "the partial cancellation was reported as a success: $result"
+        )
+        assertNull(rowOf("work-2"), "the cancellation by the worker key stopped at the first failure")
+        assertEquals(
+            DurableWorkState.CANCELLED,
+            store.metaOf("work-2")?.state,
+            "the work item behind the failure still claims that it is queued"
+        )
+    }
+
+    /**
+     * The cancellation of one work item does not block the cancellation of another one.
+     *
+     * The write of the state of the first work item waits, and the second work item is
+     * cancelled meanwhile: the coordination is local to the work id.
+     */
+    @Test
+    fun `a blocked cancellation does not block the cancellation of another work item`() =
+        runBlocking {
+            val backend = backendWithStateGate()
+            backend.start(RecordingHost())
+            backend.enqueue(oneTime("work-1", delayMillis = 60_000)).value()
+            backend.enqueue(oneTime("work-2", delayMillis = 60_000)).value()
+
+            stateGate.enabled = true
+            stateGate.workId = "work-1"
+            stateGate.blocking = true
+
+            val blocked = async(Dispatchers.IO) { backend.cancel("work-1") }
+            assertTrue(
+                stateGate.awaitReached(),
+                "the cancellation did not reach the write of the state"
+            )
+
+            val other = withTimeout(30_000) { backend.cancel("work-2") }
+            assertIs<BackendResult.Success<Unit>>(
+                other,
+                "the cancellation of the other work item was blocked: $other"
+            )
+            assertNull(rowOf("work-2"), "the other work item was not cancelled")
+
+            stateGate.release()
+            val settled = blocked.await()
+            assertIs<BackendResult.Success<Unit>>(
+                settled,
+                "the released cancellation failed: $settled"
+            )
+            assertEquals(
+                DurableWorkState.CANCELLED,
+                store.metaOf("work-1")?.state,
+                "the released cancellation did not settle the state"
             )
         }
 }

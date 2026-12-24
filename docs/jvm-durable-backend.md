@@ -162,6 +162,7 @@ separate task ([#70](https://github.com/gazon1/kmpworkmanager/issues/70)).
 | The work item is **not** registered | `Success` - the caller asked for a state that already holds. |
 | The work item was already cancelled | `Success` - the same reason. |
 | The work item is **running right now** | `Rejected(WORK_ITEM_CURRENTLY_EXECUTING)` - the work was **not** stopped, and the backend does not claim that it was. |
+| The storage fails while the cancellation is written | `Failure` - the storage error is reported to the caller instead of being thrown at it. The work item does not claim that it is queued any more. |
 
 SPI v1 has one cancel operation and one result type, so "not found" and "cancelled" cannot be
 told apart. The running case is the one that matters, and it gets its own reason
@@ -170,6 +171,22 @@ that did not happen.
 
 **Cooperative cancellation** - asking a running worker to stop - is not implemented in this
 release. A cancelled registration is never picked up again; a running one runs to its end.
+
+**A cancellation is two writes, and it is settled after both of them.** The row of the
+scheduler is removed first, the state of the work item in the metadata table afterwards - the
+two stores can not commit at once. When the second write fails, the state of the database is
+read back before anything else is written: a state that says `CANCELLED` means that the commit
+happened all the same - the cancellation is complete and the error of the storage is only a
+diagnostic - and a state that still says `ENQUEUED` is written again, so that the work item does
+not look active, and the failure is reported to the caller. The registration of the work item is
+**never** restored: a work item that was cancelled may not run again, and no worker runs for a
+work item whose state is unknown.
+
+**A cancellation of many work items is partial by nature.** The work items are cancelled one by
+one - through the same path as the cancellation of a single one - and a failure of one of them
+does not stop the others. The result reports what really happened: a failure of the storage is a
+`Failure` with the counts of the work items that were cancelled, that were running and that were
+refused, and a work item that is running is still `Rejected(WORK_ITEM_CURRENTLY_EXECUTING)`.
 
 **A cancellation and a registration of the same work item do not interleave.** Both write the
 same two things - the row of the scheduler and the metadata of the work item - and the backend
@@ -202,6 +219,7 @@ The reconciliation does one of three things per registration:
 | A row that is **newer** than its metadata (a crash between the two writes of a transition) | The metadata is refreshed from the row: the worker key, the payload version and the idempotency assertion of the registration that was really written. The state, the attempt counter and the chain checkpoint are kept - they belong to the library. |
 | Metadata in a terminal state (the process died before the row was removed) | The row is removed. A finished one-time item never runs again. |
 | Metadata says `RUNNING` but the row is gone | The item becomes `INTERRUPTED` with a reason. The outcome is unknown, and the item stays visible. |
+| Metadata says `ENQUEUED` but the row is gone | The item becomes `UNRESOLVED` with a reason: the registration is gone - the process died between the removal of the row and the write of the terminal state - and the work item is **not** registered again, because the payload is not part of the metadata. No worker runs for it, and it does not look queued any more. |
 | Metadata of a chain whose stage was running | The chain continues at its checkpoint. The interrupted stage is only repeated when every worker of it may be repeated - otherwise the chain becomes `INTERRUPTED` with a reason. |
 | The persisted state of a chain that cannot be interpreted | The chain runs **no worker**: it becomes `UNRESOLVED` with a reason, its payload bytes are kept in the quarantine table, and its registration is removed. |
 

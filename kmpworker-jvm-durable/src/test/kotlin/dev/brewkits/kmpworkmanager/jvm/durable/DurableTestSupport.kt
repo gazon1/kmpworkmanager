@@ -16,6 +16,7 @@ import java.io.File
 import java.io.PrintWriter
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
@@ -418,6 +419,176 @@ internal class MetadataWriteGate(
             }
             method.invoke(raw, *(args ?: emptyArray()))
         } as Connection
+    }
+
+    override fun getConnection(username: String?, password: String?): Connection = getConnection()
+
+    override fun getLogWriter(): PrintWriter? = null
+
+    override fun setLogWriter(out: PrintWriter?) = Unit
+
+    override fun setLoginTimeout(seconds: Int) = Unit
+
+    override fun getLoginTimeout(): Int = 0
+
+    override fun getParentLogger(): JavaLogger = JavaLogger.getLogger("gate")
+
+    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw SQLException("not a wrapper")
+
+    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+}
+
+/**
+ * A `DataSource` that intercepts the write of the **state** of a work item.
+ *
+ * The cancellation of a work item is two writes: the row of the scheduler and the state of the
+ * work item in the metadata table. The gate holds the second one, so that a test can decide
+ * what the storage does with it:
+ *
+ * - [Failure.STATEMENT] - the write fails: the state is not written at all;
+ * - [Failure.COMMIT] - the commit fails: the transaction is rolled back, the state is not
+ *   written;
+ * - [Failure.AFTER_COMMIT] - the commit happens and the storage reports an error all the
+ *   same: the **ambiguous** result of a commit, which an exception does not disprove;
+ * - blocking - the write waits: the process stays between the two writes, until it is killed.
+ *
+ * The gate holds **one** write: the first write of the work item that reaches it. The writes
+ * after it pass, so that the same gate can serve the repair of a failed cancellation.
+ */
+internal class MetadataStateGate(
+    private val delegate: DataSource,
+    /** The file that is written when the write blocks - the crash test waits for it. */
+    private val marker: File? = null
+) : DataSource {
+
+    /** What the storage does with the intercepted write. */
+    enum class Failure { NONE, STATEMENT, COMMIT, AFTER_COMMIT }
+
+    /** Whether the gate is armed. The tests switch it on after the startup. */
+    @Volatile
+    var enabled: Boolean = false
+
+    /** What the storage does with the intercepted write. */
+    @Volatile
+    var failure: Failure = Failure.NONE
+
+    /** Whether the write waits for the release instead of failing. */
+    @Volatile
+    var blocking: Boolean = false
+
+    /** Only the write of this work id is intercepted; `null` intercepts every write. */
+    @Volatile
+    var workId: String? = null
+
+    private val reached = CountDownLatch(1)
+    private val release = CountDownLatch(1)
+    private val intercepted = AtomicInteger(0)
+
+    /** Waits until a state write reached the gate. */
+    fun awaitReached(timeoutMillis: Long = 10_000): Boolean =
+        reached.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    /** Lets the blocked state write continue. */
+    fun release() {
+        release.countDown()
+    }
+
+    override fun getConnection(): Connection {
+        val raw = delegate.getConnection()
+        // The state write of this connection, when it is the one that is intercepted.
+        var stateWrite: StateWrite? = null
+        return java.lang.reflect.Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java)
+        ) { proxy, method, args ->
+            when {
+                method.name == "prepareStatement" && enabled && isStateWrite(args) -> {
+                    val write = StateWrite()
+                    stateWrite = write
+                    stateStatement(method.invoke(raw, *(args ?: emptyArray())) as PreparedStatement, write)
+                }
+
+                method.name == "commit" && stateWrite?.intercepted == true -> {
+                    when (failure) {
+                        Failure.COMMIT -> throw SQLException(
+                            "injected failure at the commit of the state of the work item"
+                        )
+
+                        Failure.AFTER_COMMIT -> {
+                            // The commit happens, and the storage reports an error all the same:
+                            // the result of the commit is ambiguous.
+                            method.invoke(raw, *(args ?: emptyArray()))
+                            throw SQLException(
+                                "injected failure after the commit of the state of the work item"
+                            )
+                        }
+
+                        else -> method.invoke(raw, *(args ?: emptyArray()))
+                    }
+                }
+
+                else -> method.invoke(raw, *(args ?: emptyArray()))
+            }
+        } as Connection
+    }
+
+    /** Whether the statement writes the state of a work item. */
+    private fun isStateWrite(args: Array<out Any?>?): Boolean {
+        val sql = args?.getOrNull(0) as? String ?: return false
+        return sql.contains("update ${DurableSchema.META_TABLE} set state = ?")
+    }
+
+    /** The state write of one connection. */
+    private class StateWrite {
+        /** Whether this write is the one the gate intercepts. */
+        var intercepted: Boolean = false
+    }
+
+    /**
+     * Wraps the statement of a state write, so that the gate knows which work item it writes.
+     *
+     * The work id is the last value that is bound to the statement, and the gate acts when the
+     * statement runs - not when it is prepared.
+     */
+    private fun stateStatement(statement: PreparedStatement, write: StateWrite): PreparedStatement {
+        val bound = StringBuilder()
+        return java.lang.reflect.Proxy.newProxyInstance(
+            PreparedStatement::class.java.classLoader,
+            arrayOf(PreparedStatement::class.java)
+        ) { proxy, method, args ->
+            when (method.name) {
+                "setString" -> {
+                    val value = args?.getOrNull(1) as? String
+                    if (value != null) {
+                        bound.setLength(0)
+                        bound.append(value)
+                    }
+                    method.invoke(statement, *(args ?: emptyArray()))
+                }
+
+                "executeUpdate" -> {
+                    val target = workId
+                    if ((target == null || bound.toString() == target) &&
+                        intercepted.getAndIncrement() == 0
+                    ) {
+                        write.intercepted = true
+                        reached.countDown()
+                        if (blocking) {
+                            marker?.writeText("blocked")
+                            // The write waits here: the crash test kills the process in this
+                            // window, and the other test releases it.
+                            release.await()
+                        }
+                        if (failure == Failure.STATEMENT) {
+                            throw SQLException("injected failure at the state of the work item")
+                        }
+                    }
+                    method.invoke(statement, *(args ?: emptyArray()))
+                }
+
+                else -> method.invoke(statement, *(args ?: emptyArray()))
+            }
+        } as PreparedStatement
     }
 
     override fun getConnection(username: String?, password: String?): Connection = getConnection()

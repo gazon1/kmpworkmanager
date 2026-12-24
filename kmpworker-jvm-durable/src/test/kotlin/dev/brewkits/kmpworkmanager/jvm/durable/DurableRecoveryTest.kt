@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -649,5 +650,85 @@ class DurableRecoveryTest {
         }
         assertEquals(1, host.countOfStep("step-1"), "the first stage did not run exactly once")
         assertEquals(1, host.countOfStep("step-2"), "the second stage did not run exactly once")
+    }
+    /**
+     * Writes a metadata row that claims that the work item is queued, without a registration
+     * of it.
+     *
+     * This is the state a process that died between the two writes of a cancellation leaves
+     * behind: the row of the scheduler is gone, and the metadata still says that the work item
+     * is waiting in the queue.
+     */
+    private fun writeQueuedMetaWithoutRegistration(workId: String) {
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "insert into kmp_work_meta (work_id, worker_key, payload_version, state, attempt, " +
+                    "is_idempotent, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, workId)
+                statement.setString(2, "worker")
+                statement.setInt(3, 1)
+                statement.setString(4, "ENQUEUED")
+                statement.setInt(5, 0)
+                statement.setInt(6, 1)
+                statement.setLong(7, System.currentTimeMillis())
+                statement.setLong(8, System.currentTimeMillis())
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    /**
+     * A work item whose registration is gone does not look queued any more.
+     *
+     * The process died between the removal of the row of the scheduler and the write of the
+     * terminal state. The work item can not be registered again - the payload is not part of the
+     * metadata - so it stays visible as unresolved work with its diagnostic, and no worker runs
+     * for it. The reconciliation is idempotent.
+     */
+    @Test
+    fun `a work item whose registration is gone becomes unresolved work`() = runBlocking {
+        // The schema has to exist before the metadata row is written.
+        val first = backend()
+        first.start(RecordingHost())
+        first.close()
+        writeQueuedMetaWithoutRegistration("work-1")
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        val meta = store.metaOf("work-1")
+        assertEquals(
+            DurableWorkState.UNRESOLVED,
+            meta?.state,
+            "the work item still claims that it is queued"
+        )
+        assertNotNull(meta?.unresolvedReason, "the unresolved work item has no diagnostic")
+        // There is no registration of it, so no worker runs for it.
+        assertEquals(0, host.countOf("work-1"), "a worker ran for the unresolved work item")
+
+        // The reconciliation is idempotent: the second start does not change the state and does
+        // not create a second work item.
+        backend.close()
+        val second = backend()
+        second.start(host)
+        val again = store.metaOf("work-1")
+        assertEquals(
+            DurableWorkState.UNRESOLVED,
+            again?.state,
+            "the second recovery changed the state of the work item"
+        )
+        assertEquals(
+            meta?.unresolvedReason,
+            again?.unresolvedReason,
+            "the second recovery changed the diagnostic of the work item"
+        )
+        assertEquals(
+            1,
+            store.allMeta().count { it.workId == "work-1" },
+            "the second recovery created a second work item"
+        )
+        assertEquals(0, host.countOf("work-1"), "a worker ran for the unresolved work item")
     }
 }

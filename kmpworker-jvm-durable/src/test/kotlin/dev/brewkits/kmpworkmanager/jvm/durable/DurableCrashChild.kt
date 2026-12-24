@@ -44,6 +44,8 @@ import kotlinx.serialization.json.buildJsonObject
  *   occurrences that are owed are persisted, and the replay continues after the restart;
  * - `transition` - the process dies between the two writes of a transition: the scheduler row
  *   of the replacement was committed, its metadata was not;
+ * - `cancel` - the process dies between the two writes of a cancellation: the row of
+ *   the scheduler is gone, the state of the work item is not written;
  * - `close` - the process closes the backend gracefully.
  *
  * The child communicates through marker files: the parent waits for a marker and then kills the
@@ -73,8 +75,14 @@ object DurableCrashChild {
         // The wrapper of the `chain-between` mode blocks the marker of the stage after the
         // first one: the process stays in the window between two stages until the parent
         // kills it.
+        // The wrapper of the `cancel` mode blocks the write of the **state** of the work
+        // item: the process stays between the two writes of a cancellation - the row of the
+        // scheduler is gone, the state is not written - until the parent kills it.
+        val stateGate = MetadataStateGate(blocking, File(markers, "blocked-state"))
         val dataSource: javax.sql.DataSource = if (mode == "chain-between") {
             StageMarkerBlockingDataSource(blocking, File(markers, "blocked-stage"), blockAt = 2)
+        } else if (mode == "cancel") {
+            stateGate
         } else {
             blocking
         }
@@ -179,6 +187,27 @@ object DurableCrashChild {
                         )
                     )
                 }
+            }
+
+            "cancel" -> {
+                // The work item is registered completely.
+                runBlocking {
+                    backend.enqueue(
+                        BackendTaskRequest(
+                            id = workId,
+                            trigger = TaskTrigger.OneTime(initialDelayMs = 60_000),
+                            workerKey = "worker",
+                            policy = ExistingPolicy.REPLACE,
+                            isIdempotent = idempotent
+                        )
+                    )
+                }
+                File(markers, "committed").writeText("committed")
+                // The cancellation removes the row of the scheduler, and the process dies
+                // before the state of the work item is written.
+                stateGate.enabled = true
+                stateGate.blocking = true
+                runBlocking { backend.cancel(workId) }
             }
 
             else -> runBlocking {

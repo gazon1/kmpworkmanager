@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -480,4 +481,58 @@ class DurableCrashTest {
             }
         }
     }
+    /**
+     * A cancellation that died between the two writes does not leave a work item that looks
+     * queued.
+     *
+     * The child removes the row of the scheduler and dies before the state of the work item is
+     * written. The metadata of the work item still claims that it is waiting in the queue, and
+     * there is no registration of it any more: the recovery has to settle the work item, and it
+     * has to do it idempotently.
+     */
+    @Test
+    fun `a cancellation that died between the two writes does not leave a queued work item`() =
+        runBlocking {
+            val markerDirectory = markers("cancel")
+            val child = launch("cancel", markerDirectory)
+            awaitMarker(markerDirectory, "committed")
+            awaitMarker(markerDirectory, "blocked-state")
+            kill(child)
+
+            // The state of the death: the registration is gone, the metadata still claims that
+            // the work item is queued.
+            assertNull(
+                store.schedulerRows().firstOrNull { it.taskInstance == "work-1" },
+                "the registration of the cancelled work item is still there"
+            )
+            assertEquals(
+                DurableWorkState.ENQUEUED,
+                store.metaOf("work-1")?.state,
+                "the state of the work item was written before the death"
+            )
+
+            val backend = backend()
+            val host = RecordingHost()
+            backend.start(host)
+
+            // The recovery settles the work item: it does not look queued any more.
+            assertNotEquals(
+                DurableWorkState.ENQUEUED,
+                store.metaOf("work-1")?.state,
+                "the work item still claims that it is queued after the recovery"
+            )
+            // And no worker runs for it: there is no registration of it.
+            assertEquals(0, host.countOf("work-1"), "a worker ran for the cancelled work item")
+
+            // The reconciliation is idempotent.
+            backend.close()
+            val second = backend()
+            second.start(host)
+            assertEquals(
+                1,
+                store.allMeta().count { it.workId == "work-1" },
+                "the second recovery created a second work item"
+            )
+            assertEquals(0, host.countOf("work-1"), "a worker ran for the cancelled work item")
+        }
 }
