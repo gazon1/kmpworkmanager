@@ -38,6 +38,8 @@ import kotlinx.serialization.json.buildJsonObject
  * - `chain-interrupted` - the second stage starts and the process dies **inside** it: the
  *   outcome of that stage is unknown. Whether that stage may be repeated is the `idempotent`
  *   argument of the child;
+ * - `chain-between` - the first stage completes, its checkpoint is committed, and the process
+ *   dies **between** two stages: no stage is running and the second stage did not start;
  * - `replay` - the process dies in the middle of the replay of the missed occurrences: the
  *   occurrences that are owed are persisted, and the replay continues after the restart;
  * - `transition` - the process dies between the two writes of a transition: the scheduler row
@@ -68,7 +70,14 @@ object DurableCrashChild {
         // The wrapper blocks the write of the metadata table when the mode needs a process
         // death between the two writes of a transition.
         val blocking = MetaBlockingDataSource(delegate, File(markers, "blocked"))
-        val dataSource: javax.sql.DataSource = blocking
+        // The wrapper of the `chain-between` mode blocks the marker of the stage after the
+        // first one: the process stays in the window between two stages until the parent
+        // kills it.
+        val dataSource: javax.sql.DataSource = if (mode == "chain-between") {
+            StageMarkerBlockingDataSource(blocking, File(markers, "blocked-stage"), blockAt = 2)
+        } else {
+            blocking
+        }
         val backend = DurableJvmBackend(
             dataSource,
             DurableBackendConfig(
@@ -104,7 +113,7 @@ object DurableCrashChild {
                 )
             }
 
-            "chain-restart", "chain-output", "chain-interrupted" -> {
+            "chain-restart", "chain-output", "chain-interrupted", "chain-between" -> {
                 // The chain is registered only when it is not registered yet: a child that
                 // continues a chain after a process death must not replace the registration -
                 // a replacement would reset the checkpoint of the chain.
@@ -273,6 +282,10 @@ private fun chainStepsOf(mode: String, idempotent: Boolean): List<List<TaskReque
             )
         )
     )
+    "chain-between" -> listOf(
+        listOf(TaskRequest(workerClassName = "step-1")),
+        listOf(TaskRequest(workerClassName = "step-2"))
+    )
     else -> listOf(
         listOf(TaskRequest(workerClassName = "step-1")),
         listOf(TaskRequest(workerClassName = "step-2", isIdempotent = idempotent))
@@ -344,6 +357,13 @@ private class CrashHost(
                 File(markers, "effect-" + request.workerKey).writeText("effect")
                 File(markers, "died").writeText("died")
                 Runtime.getRuntime().halt(DurableCrashChild.CRASH_EXIT_CODE)
+            }
+
+            "chain-between" -> {
+                // The first stage completes: its checkpoint is committed by the backend, and
+                // the marker of the second stage is blocked - the worker of the second stage
+                // never starts. The parent kills the process in that window.
+                File(markers, "ran-" + request.workerKey).writeText("ran")
             }
         }
         return WorkerResult.Success("done")

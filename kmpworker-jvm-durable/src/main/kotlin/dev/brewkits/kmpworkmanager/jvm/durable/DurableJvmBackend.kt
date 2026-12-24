@@ -1086,6 +1086,23 @@ class DurableJvmBackend(
                 // The registration exists but the metadata does not: a crash between the two
                 // writes. The metadata is recreated from the payload - the work item is not
                 // lost, and it is not registered twice.
+                //
+                // The exception is a registration that was **claimed** by a process whose
+                // bookkeeping was lost: the work item was handed to a worker, and the worker
+                // may have had its side effect. The chain checkpoint lives in the metadata
+                // table, so the progress of the chain is lost with it - the chain would run
+                // from its first stage again. That is only allowed when every stage of it may
+                // be repeated; a chain with a stage that may not be repeated is reported as
+                // interrupted work instead of being run again.
+                if (row.picked && !mayRunFromItsFirstStage(payload)) {
+                    markInterrupted(
+                        payload,
+                        "The registration was claimed by a process whose metadata was lost; " +
+                            "the progress of the work is unknown and the work was not run again"
+                    )
+                    interrupted++
+                    return@forEach
+                }
                 store.transaction { connection ->
                     store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
                 }
@@ -1298,6 +1315,48 @@ class DurableJvmBackend(
         // state, and the chain is not replayed.
         val stage = stages.getOrNull(running) ?: return false
         return stage.all { it.isIdempotent }
+    }
+
+    /**
+     * Whether the work item may be run again from its beginning.
+     *
+     * The checkpoint of a chain lives in the metadata table. A work item whose metadata was
+     * lost lost its progress with it, and a chain would run from its first stage again. That
+     * is only allowed when every stage of the chain may be repeated - the assertion of the
+     * caller covers the repeat of a stage whose outcome is unknown. A chain with a stage that
+     * may not be repeated is not run again.
+     *
+     * A single work item carries its own assertion in the payload, so it is decided there.
+     */
+    private fun mayRunFromItsFirstStage(payload: DurableWorkPayload): Boolean =
+        if (payload.chainSteps.isEmpty()) {
+            payload.isIdempotent
+        } else {
+            payload.chainSteps.all { stage -> stage.all { step -> step.isIdempotent } }
+        }
+
+    /**
+     * Reports a work item whose execution may have happened and whose outcome is unknown.
+     *
+     * The item stays visible as interrupted work - with its diagnostic - and its registration
+     * is removed: a registration whose bookkeeping is lost must not be claimed again, or the
+     * scheduler would run it over and over.
+     */
+    private fun markInterrupted(payload: DurableWorkPayload, reason: String) {
+        val now = config.clock.millis()
+        store.transaction { connection ->
+            store.upsertMetadata(connection, payload, DurableWorkState.INTERRUPTED)
+            store.updateMeta(
+                connection = connection,
+                workId = payload.workId,
+                state = DurableWorkState.INTERRUPTED,
+                unresolvedReason = reason,
+                finishedAt = now,
+                now = now
+            )
+            store.deleteSchedulerRow(connection, payload.workId)
+        }
+        log(Logger.Level.WARN, "The work item '${payload.workId}' is interrupted: $reason")
     }
 
     /**

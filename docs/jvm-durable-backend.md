@@ -126,6 +126,17 @@ A `REPLACE` and an `UPDATE` across **trigger kinds** are refused with an explici
 the trigger of a registration cannot change under the same id, because the engine's task
 identity is the work id.
 
+**The known limitation of `UPDATE` on a chain.** An update replaces the payload of the
+registration, and the payload of a chain carries its steps. The update keeps the schedule, the
+attempt counter and the **checkpoint** of the chain, but it **resets the output of the last
+confirmed stage** and the running marker, and it may replace the steps of the chain by a
+different list. The contract of an update of a chain - whether it replaces the chain or updates
+it in place, and what it does with the progress of a chain that already ran - is **not defined
+yet**. Until it is, an update of a chain that already made progress is a thing the consumer
+should not rely on: a checkpoint that does not match the new steps is read as damaged state and
+the chain is reported as unresolved work instead of running. This limitation is tracked as a
+separate task ([#70](https://github.com/gazon1/kmpworkmanager/issues/70)).
+
 ### Cancel
 
 | Situation | What the caller gets |
@@ -158,7 +169,8 @@ The reconciliation does one of three things per registration:
 
 | State found | What the recovery does |
 | --- | --- |
-| A row without metadata (a crash between the two writes) | The metadata is recreated from the payload. The work item is not lost and not registered twice. |
+| A row without metadata that was **never claimed** (a crash between the two writes) | The metadata is recreated from the payload. The work item is not lost and not registered twice. |
+| A row without metadata that **was claimed** (a crash between the two writes, after the engine handed the work item to a worker) | The work item may have run, and the chain checkpoint went with the lost metadata. A chain that contains a stage that may not be repeated is **not** run from its first stage again: it becomes `INTERRUPTED` with a reason and its registration is removed. A chain whose every stage may be repeated runs again from its first stage - the caller's assertion covers the repeat. |
 | A row that is **newer** than its metadata (a crash between the two writes of a transition) | The metadata is refreshed from the row: the worker key, the payload version and the idempotency assertion of the registration that was really written. The state, the attempt counter and the chain checkpoint are kept - they belong to the library. |
 | Metadata in a terminal state (the process died before the row was removed) | The row is removed. A finished one-time item never runs again. |
 | Metadata says `RUNNING` but the row is gone | The item becomes `INTERRUPTED` with a reason. The outcome is unknown, and the item stays visible. |
@@ -169,6 +181,34 @@ A registration whose payload cannot be decoded, or whose worker key the host doe
 is **quarantined**: the payload bytes and the reason are kept, the work item is not executed,
 and nothing is dropped silently. `DurableJvmBackend.unresolvedWork()` lists the quarantined
 items.
+
+#### The window between the two writes
+
+A registration is written in **two** stores: the scheduler row first, the metadata in its own
+transaction afterwards. The two cannot be written in one transaction - they live on two
+connections - and the row is the queue, so it has to exist before the metadata describes it.
+The window between them is real, and the consequences are bounded like this:
+
+- The engine polls the scheduler table on its own. A worker **can** start before the metadata
+  of the registration was written. The bookkeeping of that run - the state, the attempt counter
+  and the chain checkpoint - is written against a metadata row that does not exist yet, so it is
+  lost. The registration is not lost: the payload of the row is the whole truth about what was
+  registered.
+- The recovery of such a registration **distinguishes the two cases with the claim of the
+  engine**: a row that was never claimed never ran, so its metadata is recreated and the work
+  item runs. A row that **was** claimed was handed to a worker of a process that is gone, so
+  the outcome of that worker is unknown - and the missing metadata is **not** a proof that it
+  did not run.
+- A chain whose metadata was lost lost its **checkpoint** with it: the chain cannot continue
+  where it stopped, because the progress of a chain only exists in the metadata table. The
+  chain is therefore run again from its first stage only when every one of its stages may be
+  repeated. Otherwise it is reported as `INTERRUPTED`, with its diagnostic, and the consumer
+  decides what to do with it.
+
+This is the exact boundary of the limitation: the **progress** of a chain lives in the metadata
+table, and the registration row does not carry it. Making the progress survive the window needs
+a change of the registration protocol - it is a separate task
+([#69](https://github.com/gazon1/kmpworkmanager/issues/69)), not a detail of this release.
 
 ### The worst-case recovery delay
 
@@ -192,6 +232,17 @@ leaves an ambiguous state, and the work **may run again**.
   reported as `INTERRUPTED` with a reason.
 - A **chain** is decided by the stage that was interrupted: the assertion of the stage decides,
   not the assertion of the whole work item - see [Chains](#chains).
+
+The other half of the contract is what the library **cannot** do: a local database cannot make
+an external side effect exactly-once. If a stage may have had its side effect and its
+completion was not confirmed by a checkpoint, the stage may run again - the durable backend
+cannot promise that it does not, and it does not pretend otherwise. The idempotency of the
+external operation stays the responsibility of the worker implementation.
+
+An **unknown or contradictory** state is never read as a permission to repeat: a state that
+cannot be interpreted - a checkpoint outside of the chain, a running stage that contradicts the
+checkpoint, an output that cannot be read - is reported as unresolved work, and the work item
+runs no worker at all.
 
 ### Retry
 
@@ -228,6 +279,32 @@ the chain continues at its checkpoint.
 The crash window between the side effect of a stage and the commit of its checkpoint cannot be
 made atomic. A chain stage that repeats there is exactly the at-least-once case above: the
 caller's idempotency assertion of that stage has to cover it.
+
+#### The order of the writes of a stage
+
+The stage of a chain is written in this order, and every step of it is committed before the
+next one starts:
+
+```text
+the running marker of the stage  ->  the worker of the stage  ->  the checkpoint of the stage
+```
+
+The **running marker** is written before the first worker of the stage starts: it is the
+boundary of the execution whose outcome would be unknown if the process died inside the stage.
+The **checkpoint** - the number of confirmed stages and the output of the stage - is written in
+one write after the stage completed, and it clears the running marker. The four crash points
+follow from that order:
+
+| The process died | What the persisted state says | What the recovery does |
+| --- | --- | --- |
+| before the running marker | The previous checkpoint stands, no stage is running | The stage runs again. Nothing of it happened. |
+| after the running marker, before the worker | The stage is running | The stage may only be repeated when every worker of it may be repeated. |
+| after the side effect of the worker, before the checkpoint | The stage is running | The same: the outcome of the stage is unknown. |
+| after the checkpoint, before the next stage | The stage is confirmed, no stage is running | The chain continues at its checkpoint. The confirmed stage does not run again. |
+
+The last row is the state a process death **between** two stages leaves behind, and it is
+covered by a crash test: a real child JVM is killed in that window, and the chain continues at
+its checkpoint without running the confirmed stage again.
 
 The state of a chain is **read, not guessed**. A checkpoint that names a stage outside of the
 chain, a running stage that names no stage of the chain or contradicts its checkpoint, and an

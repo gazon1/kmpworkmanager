@@ -555,4 +555,99 @@ class DurableRecoveryTest {
         assertEquals(0, host.countOfStep("step-1"), "a confirmed stage ran again")
         assertEquals(0, host.countOfStep("step-2"), "a confirmed stage ran again")
     }
+
+    // ── The window between the two writes of a registration ────────────────────────────────
+
+    /**
+     * Writes a chain registration that a process claimed and whose metadata was lost.
+     *
+     * The row carries the claim of the dead process - the engine's evidence that the work item
+     * was handed to a worker - and the metadata table has no row for it: the process died
+     * between the two writes of the registration, and the checkpoint of the chain went with it.
+     */
+    private fun registerClaimedChainWithoutMetadata(
+        workId: String,
+        steps: List<List<DurableChainStep>>
+    ) {
+        val now = System.currentTimeMillis()
+        val payload = DurableWorkPayload(
+            workId = workId,
+            workerKey = steps.first().first().workerKey,
+            trigger = DurableTrigger.OneTime(0),
+            chainSteps = steps,
+            createdAtEpochMillis = now,
+            updatedAtEpochMillis = now
+        )
+        val bytes = DurablePayloadCodec.encode(payload).toByteArray(Charsets.UTF_8)
+        store.initialize()
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "insert into scheduled_tasks (task_name, task_instance, task_data, " +
+                    "execution_time, picked, picked_by, last_heartbeat, version) " +
+                    "values (?, ?, ?, ?, ?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, DurableSchedulerAdapter.WORK_TASK)
+                statement.setString(2, workId)
+                statement.setBytes(3, bytes)
+                statement.setTimestamp(4, Timestamp(System.currentTimeMillis()))
+                statement.setBoolean(5, true)
+                statement.setString(6, "dead-instance")
+                statement.setTimestamp(7, Timestamp(System.currentTimeMillis() - 60_000))
+                statement.setLong(8, 1)
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    @Test
+    fun `a chain whose metadata was lost is not run from its first stage again`() = runBlocking {
+        // The chain was claimed by a process that died before its metadata was written: the
+        // checkpoint of the chain is gone, and the second stage of the chain may not be
+        // repeated.
+        registerClaimedChainWithoutMetadata(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2", idempotent = false)))
+        )
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        // The chain runs no worker at all: the progress of the chain is unknown, and one of
+        // its stages may have had a side effect that was never confirmed.
+        awaitCondition(description = "the work item to be reported") {
+            store.metaOf("chain-1")?.state == DurableWorkState.INTERRUPTED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "the chain was run from its first stage")
+        assertEquals(0, host.countOfStep("step-2"), "the chain was run from its first stage")
+        assertEquals(
+            1,
+            backend.unresolvedWork().count { it.workId == "chain-1" },
+            "the interrupted chain was not reported as unresolved work"
+        )
+        // The registration is gone: a registration whose bookkeeping is lost must not be
+        // claimed again.
+        assertEquals(0, store.schedulerRows().count { it.taskInstance == "chain-1" })
+    }
+
+    @Test
+    fun `a chain whose metadata was lost runs again when every stage may be repeated`() = runBlocking {
+        // The same window, but every stage of the chain may be repeated: the chain runs from
+        // its first stage again. The checkpoint was lost with the metadata, and the caller's
+        // assertion covers the repeat.
+        registerClaimedChainWithoutMetadata(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2")))
+        )
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("chain-1")?.state == DurableWorkState.SUCCEEDED
+        }
+        assertEquals(1, host.countOfStep("step-1"), "the first stage did not run exactly once")
+        assertEquals(1, host.countOfStep("step-2"), "the second stage did not run exactly once")
+    }
 }

@@ -240,6 +240,76 @@ internal class MetaBlockingDataSource(
 }
 
 /**
+ * A `DataSource` that blocks the write of the running marker of a chain stage.
+ *
+ * The crash test of a process death **between** two stages of a chain needs the process to
+ * stop in exactly that window: the checkpoint of the first stage is committed, no stage is
+ * running, and the second stage has not started. The window is a few statements wide, so it
+ * cannot be hit by a sleep - the wrapper blocks the statement that would open the second
+ * stage, so that the process stays in the window until the parent kills it.
+ *
+ * The block happens *before* the statement runs: the marker of the stage is never written, and
+ * the persisted state stays the one of a process that died between two stages.
+ */
+internal class StageMarkerBlockingDataSource(
+    private val delegate: DataSource,
+    /** The file that is written when the block begins. */
+    private val marker: File,
+    /**
+     * The number of the running-marker write that is blocked.
+     *
+     * The first marker of a chain belongs to its first stage, so the marker of the stage after
+     * the first one is the second write.
+     */
+    private val blockAt: Int
+) : DataSource {
+
+    /** How many running markers were written - the ones that were blocked included. */
+    private val markers = AtomicInteger()
+
+    override fun getConnection(): Connection {
+        val raw = delegate.getConnection()
+        return java.lang.reflect.Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java)
+        ) { proxy, method, args ->
+            if (method.name == "prepareStatement") {
+                val sql = args?.getOrNull(0) as? String ?: ""
+                // The marker of a stage is the only write that puts a stage index into the
+                // running marker: the checkpoint of a stage clears it instead.
+                if (sql.contains(RUNNING_MARKER_WRITE) && markers.incrementAndGet() == blockAt) {
+                    marker.writeText("blocked")
+                    // The process waits here until it is killed: the marker is not written.
+                    while (true) Thread.sleep(50)
+                }
+            }
+            method.invoke(raw, *(args ?: emptyArray()))
+        } as Connection
+    }
+
+    override fun getConnection(username: String?, password: String?): Connection = getConnection()
+
+    override fun getLogWriter(): PrintWriter? = null
+
+    override fun setLogWriter(out: PrintWriter?) = Unit
+
+    override fun setLoginTimeout(seconds: Int) = Unit
+
+    override fun getLoginTimeout(): Int = 0
+
+    override fun getParentLogger(): JavaLogger = JavaLogger.getLogger("blocking")
+
+    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw SQLException("not a wrapper")
+
+    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+
+    companion object {
+        /** The fragment of the statement that writes the marker of a running stage. */
+        const val RUNNING_MARKER_WRITE: String = "running_step_index = ?"
+    }
+}
+
+/**
  * An execution host that records what it was asked to run.
  *
  * The host is the only bridge between the backend and the workers, so it is also the place where

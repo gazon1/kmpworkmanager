@@ -12,6 +12,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -364,6 +365,53 @@ class DurableCrashTest {
             merged["base"]?.jsonPrimitive?.content,
             "the input of the stage was lost by the process death"
         )
+    }
+
+    @Test
+    fun `a chain continues at its checkpoint after the process died between two stages`() = runBlocking {
+        val markerDirectory = markers("chain-between")
+        val child = launch("chain-between", markerDirectory)
+
+        // The child stops in the window between two stages: the checkpoint of the first stage
+        // is committed, no stage is running, and the second stage did not start. The parent
+        // waits for the marker of that window - it is a signal, not a sleep.
+        awaitMarker(markerDirectory, "blocked-stage")
+        kill(child)
+
+        // The state the process died in: the first stage is confirmed by its checkpoint and no
+        // stage is running.
+        assertEquals(
+            1,
+            store.metaOf("work-1")?.completedStepIndex,
+            "the checkpoint of the first stage was not committed"
+        )
+        assertNull(
+            store.runningStageOf("work-1"),
+            "the running marker was not cleared before the second stage started"
+        )
+
+        val backend = backend()
+        val host = RecordingHost()
+        backend.start(host)
+
+        // The chain continues at the second stage: the confirmed stage does not run again,
+        // and the stage that follows it runs exactly once.
+        awaitCondition(description = "the chain to continue") {
+            host.requests.any { it.workerKey == "step-2" }
+        }
+        assertEquals(
+            0,
+            host.requests.count { it.workerKey == "step-1" },
+            "the chain ran an already confirmed stage again"
+        )
+        assertEquals(
+            1,
+            host.requests.count { it.workerKey == "step-2" },
+            "the stage after the checkpoint did not run exactly once"
+        )
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("work-1")?.state == DurableWorkState.SUCCEEDED
+        }
     }
 
     @Test
