@@ -30,10 +30,17 @@ private fun encodeState(state: PersistedState): String =
 
 /** Reads the state that is on disk. */
 private fun readState(preferences: SharedPreferences): PersistedState {
-    val raw = preferences.getString(STATE_KEY, null) ?: return PersistedState()
-    return runCatching { stateJson.decodeFromString<PersistedState>(raw) }.getOrElse { cause ->
-        Logger.w(LogTags.SCHEDULER, "The stored reservations are unreadable: " + cause.message)
-        PersistedState()
+    val stored = preferences.all
+    if (STATE_KEY !in stored) return PersistedState()
+
+    return try {
+        val raw = requireNotNull(stored[STATE_KEY] as? String) { "Expected a JSON string" }
+        stateJson.decodeFromString<PersistedState>(raw)
+    } catch (cause: IllegalArgumentException) {
+        val message = "Could not restore Android execution state from $PREFERENCES/$STATE_KEY"
+        val failure = IllegalStateException(message, cause)
+        runCatching { Logger.w(LogTags.SCHEDULER, message) }.onFailure(failure::addSuppressed)
+        throw failure
     }
 }
 

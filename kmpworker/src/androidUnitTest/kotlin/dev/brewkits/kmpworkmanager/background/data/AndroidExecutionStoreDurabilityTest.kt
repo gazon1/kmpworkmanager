@@ -5,7 +5,14 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.testing.WorkManagerTestInitHelper
+import dev.brewkits.kmpworkmanager.KmpWorkManager
+import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.Worker
+import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.SerializationException
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -17,8 +24,11 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -61,6 +71,119 @@ class AndroidExecutionStoreDurabilityTest {
         waitsFor = null,
         origin = FollowUpOrigin.RUN_NOW,
         task = PersistedTask(workerClassName = "Sync", inputJson = "payload")
+    )
+
+    @Test
+    fun `an absent snapshot initializes an empty store`() {
+        assertFalse(preferences.contains("state"))
+        val store = store()
+        try {
+            assertTrue(store.registrations().isEmpty())
+            assertTrue(store.followUps().isEmpty())
+            assertEquals(0L, store.generation(TASK_ID))
+            assertFalse(preferences.contains("state"))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `a valid snapshot restores the reservation registration and generation tombstone`() {
+        val raw = persistSnapshot(FollowUpState.TRANSFERRING)
+        val restored = store()
+        try {
+            val task = registration(generation = GENERATION)
+            assertEquals(task, restored.registration(TASK_ID))
+            assertEquals(GENERATION, restored.generation(TASK_ID))
+            assertEquals(task.copy(cancelled = true), restored.registration(CANCELLED_TASK_ID))
+            assertEquals(GENERATION + 1, restored.generation(CANCELLED_TASK_ID))
+            assertEquals(reservation(FollowUpState.TRANSFERRING), restored.followUp(TASK_ID))
+            assertEquals(raw, preferences.getString("state", null))
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test
+    fun `malformed JSON aborts recovery and preserves the stored value`() {
+        assertUnreadable("""{"followUps":""")
+    }
+
+    @Test
+    fun `an unknown reservation state aborts recovery and preserves the snapshot`() {
+        val raw = persistSnapshot(FollowUpState.TRANSFERRING)
+        val state = "\"state\":\"TRANSFERRING\""
+        assertContains(raw, state)
+        assertUnreadable(raw.replace(state, "\"state\":\"UNSUPPORTED_STATE\""))
+    }
+
+    @Test
+    fun `a reservation without an execution ID aborts recovery and preserves the snapshot`() {
+        val raw = persistSnapshot(FollowUpState.RESERVED)
+        val executionId = "\"executionId\":\"$EXECUTION_ID\","
+        assertContains(raw, executionId)
+        assertUnreadable(raw.replace(executionId, ""))
+    }
+
+    @Test
+    fun `run now surfaces a recovery error before installing a native coordinator`() = runTest {
+        val raw = """{"followUps":"""
+        assertTrue(commit(raw))
+        assertEquals(raw, preferences.getString("state", null))
+        KmpWorkManager.initialize(context, object : WorkerFactory {
+            override fun createWorker(workerClassName: String): Worker? = null
+        })
+        try {
+            val instance = KmpWorkManager.getInstance()
+            val result = instance.runtime.operations.runNow(BackendRunNowRequest(TASK_ID))
+            assertRecoveryFailure(assertIs<BackendResult.Failure>(result).cause)
+            assertRecoveryFailure(assertFailsWith<IllegalStateException> {
+                instance.backgroundTaskScheduler.runNow(TASK_ID)
+            })
+            assertNull(NativeExecutionCoordinatorHolder.current())
+        } finally {
+            KmpWorkManager.shutdown()
+        }
+        assertEquals(raw, preferences.getString("state", null))
+    }
+
+    private fun assertUnreadable(raw: String) {
+        assertTrue(commit(raw))
+        assertEquals(raw, preferences.getString("state", null))
+        val failure = assertFailsWith<IllegalStateException> { store() }
+        assertRecoveryFailure(failure)
+        assertEquals(raw, preferences.getString("state", null))
+    }
+
+    private fun assertRecoveryFailure(cause: Throwable) {
+        val failure = assertIs<IllegalStateException>(cause)
+        assertContains(failure.message.orEmpty(), "restore Android execution state")
+        assertContains(failure.message.orEmpty(), "kmp_execution_slots/state")
+        assertIs<SerializationException>(failure.cause)
+    }
+
+    private fun persistSnapshot(state: FollowUpState): String {
+        val store = store()
+        try {
+            val task = registration(generation = GENERATION)
+            val reserved = reservation(FollowUpState.RESERVED)
+            assertNotNull(store.register(TASK_ID, task))
+            assertNotNull(store.register(CANCELLED_TASK_ID, task))
+            assertTrue(store.reserveFollowUp(TASK_ID, reserved))
+            if (state == FollowUpState.TRANSFERRING) {
+                assertEquals(TransferClaim.CLAIMED, store.claimTransfer(TASK_ID, reserved))
+            }
+            assertEquals(emptyList(), store.cancelRegistrations(listOf(CANCELLED_TASK_ID)))
+        } finally {
+            store.close()
+        }
+        return assertNotNull(preferences.getString("state", null))
+    }
+
+    private fun reservation(state: FollowUpState) = followUp().copy(
+        task = registration(generation = GENERATION).toPersisted(),
+        generation = GENERATION,
+        state = state
     )
 
     @Test
@@ -461,6 +584,8 @@ class AndroidExecutionStoreDurabilityTest {
     }
 
     companion object {
+        private const val GENERATION = 7L
+        private const val CANCELLED_TASK_ID = "cancelled-task"
         private const val AWAIT_SECONDS = 5L
         private const val TASK_ID = "durability-task"
         private const val EXECUTION_ID = "66666666-6666-6666-6666-666666666666"
