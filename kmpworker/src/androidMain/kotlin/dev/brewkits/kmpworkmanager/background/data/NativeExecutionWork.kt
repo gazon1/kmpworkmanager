@@ -72,11 +72,16 @@ internal class NativeExecutionWork(
                 when {
                     // The work is gone: nobody will ever finish it.
                     info == null -> {
-                        outcomes.record(executionId, ExecutionOutcome.Unknown)
+                        outcomes.recordIfAbsent(executionId, ExecutionOutcome.Unknown)
                         return@collect
                     }
                     info.state.isFinished -> {
-                        outcomes.record(executionId, info.toOutcome())
+                        // The state of the work is a fallback: the report of the worker wins.
+                        // The worker of an execution of this process reports it itself, so
+                        // the state of the work is only read when nobody will report.
+                        if (!outcomes.isOwned(executionId)) {
+                            outcomes.recordIfAbsent(executionId, info.toOutcome())
+                        }
                         return@collect
                     }
                 }

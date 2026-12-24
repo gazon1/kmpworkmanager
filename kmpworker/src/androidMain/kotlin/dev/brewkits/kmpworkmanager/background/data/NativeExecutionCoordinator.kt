@@ -226,6 +226,15 @@ internal class NativeExecutionCoordinator(
         // the others.
         val deferred = outcomes.waiterFor(executionId.value)
 
+        // The worker of an execution of *this* process reports the outcome itself, and that
+        // report is authoritative: it knows the message of a failure and tells a
+        // cancellation from a failure. The state of the WorkManager work is a fallback - it
+        // is the answer for an execution of an *earlier* process, which no worker of this
+        // process will report.
+        if (outcomes.isOwned(executionId.value)) {
+            return deferred.await()
+        }
+
         // An identity that was never issued is answered right away: nobody will ever
         // report an outcome for it, and a waiter must not wait for that.
         val workId = runCatching { UUID.fromString(executionId.value) }.getOrNull()
@@ -248,7 +257,8 @@ internal class NativeExecutionCoordinator(
         }
         if (info.state.isFinished) {
             val outcome = work.outcomeOf(info)
-            outcomes.record(executionId.value, outcome)
+            // The state of the work is a fallback: the report of the worker wins.
+            outcomes.recordIfAbsent(executionId.value, outcome)
             return outcome
         }
 
@@ -279,6 +289,9 @@ internal class NativeExecutionCoordinator(
             } else {
                 slots.occupy(taskId, executionId, immediate = immediate)
                 outcomes.markKnown(executionId)
+                // The worker of this process runs the execution from now on: it reports the
+                // outcome itself, and that report is the authoritative one.
+                outcomes.markOwned(executionId)
                 true
             }
         }

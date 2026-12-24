@@ -16,6 +16,16 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     /** The identities this process issued: the executions it started or reserved. */
     private val knownExecutions = LinkedHashSet<String>()
 
+    /**
+     * The identities whose worker of *this* process has started.
+     *
+     * The worker of such an execution reports its outcome itself, and that report is the
+     * authoritative one: it knows the message of a failure and tells a cancellation from a
+     * failure. The state of the WorkManager work is only a fallback - it is the answer for an
+     * execution of an *earlier* process, which no worker of this process will report.
+     */
+    private val ownedExecutions = LinkedHashSet<String>()
+
     /** The identities whose WorkManager work is already being watched. */
     private val watched = LinkedHashSet<String>()
 
@@ -27,6 +37,21 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
             outcomes.remove(oldest)
         }
         waiters.remove(executionId)?.complete(outcome)
+    }
+
+    /**
+     * Records an outcome that was *derived*, not reported - and only when the execution
+     * has no outcome yet.
+     *
+     * The outcome of an execution is terminal: it never changes after it has been reported.
+     * The report of the worker is authoritative; the outcome that WorkManager's state
+     * suggests is a fallback for an execution whose worker did not report (because the
+     * process died, for example). A fallback therefore never overwrites a report - it only
+     * fills a gap.
+     */
+    fun recordIfAbsent(executionId: String, outcome: ExecutionOutcome) = synchronized(lock) {
+        if (outcomes.containsKey(executionId)) return@synchronized
+        record(executionId, outcome)
     }
 
     /** The recorded outcome of an execution, if it is already known. */
@@ -42,6 +67,12 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
 
     /** Whether this process issued the identity. */
     fun isKnown(executionId: String): Boolean = synchronized(lock) { executionId in knownExecutions }
+
+    /** Remembers that the worker of this process has taken the execution. */
+    fun markOwned(executionId: String) = synchronized(lock) { ownedExecutions += executionId }
+
+    /** Whether the worker of this process has taken the execution. */
+    fun isOwned(executionId: String): Boolean = synchronized(lock) { executionId in ownedExecutions }
 
     /** Marks the identity as watched; returns false when it was watched already. */
     fun markWatched(executionId: String): Boolean = synchronized(lock) { watched.add(executionId) }

@@ -767,7 +767,10 @@ internal class JvmTaskEngine(
                 // The identity was handed out with the request that reserved this run:
                 // the execution has to carry exactly that identity, or the caller that
                 // awaits it would wait for an outcome that never arrives.
-                reservedExecutionId = followUp.executionId
+                reservedExecutionId = followUp.executionId,
+                // The slot of the task belongs to this run: it is given back when the
+                // execution reports its outcome.
+                slotToken = token
             )
         }
         // The execution is observable from the moment it is reserved: the slot exists even
@@ -1008,11 +1011,10 @@ internal class JvmTaskEngine(
 
     private suspend fun runExclusive(entry: Entry, generation: Int): Boolean {
         val token = acquireSlot(entry, generation) ?: return false
-        return try {
-            executeWithRetries(entry, generation)
-        } finally {
-            releaseSlot(entry, token)
-        }
+        // The slot is given back inside the execution: the outcome of the execution is
+        // reported only after the task is free again, so that a caller that reads the
+        // outcome knows that the next request starts a new execution.
+        return executeWithRetries(entry, generation, slotToken = token)
     }
 
     // ── Execution ─────────────────────────────────────────────────────────────────
@@ -1089,7 +1091,8 @@ internal class JvmTaskEngine(
         generation: Int,
         plan: JvmTaskPlan = entry.plan,
         publishState: Boolean = true,
-        reservedExecutionId: ExecutionId? = null
+        reservedExecutionId: ExecutionId? = null,
+        slotToken: CompletableDeferred<Unit>? = null
     ): Boolean {
         // The execution gets its identity before the worker starts: a caller that awaits it
         // while it is still running waits for the outcome instead of being told that the
@@ -1204,6 +1207,10 @@ internal class JvmTaskEngine(
                 }
             }
         } finally {
+            // The task is free again before the outcome is published: a caller that awaits
+            // the outcome and then asks for another run gets a new execution, not a
+            // coalesced one.
+            slotToken?.let { releaseSlot(entry, it) }
             // The outcome is published even when the execution was cancelled: a waiter must
             // never hang, not even on an execution that ended in a cancellation.
             completeExecution(executionId, finalOutcome)
