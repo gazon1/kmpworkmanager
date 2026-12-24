@@ -49,6 +49,16 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         outcomes[executionId] = published
         trim()
         waiters.remove(executionId)?.complete(published)
+        // The outcome is terminal: the identity of the execution does not have to be
+        // tracked any more, and the report that reaches it now is the authoritative one.
+        derived.remove(executionId)
+        // The identity of an execution that is over is neither known, nor owned, nor
+        // watched any more: without this, a long-lived process accumulates the identities
+        // of every execution it ever ran - the retention of the outcomes would bound one
+        // collection and leave the others growing.
+        knownExecutions.remove(executionId)
+        ownedExecutions.remove(executionId)
+        watched.remove(executionId)
         published
     }
 
@@ -68,6 +78,12 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
                 derived += executionId
                 trim()
                 waiters.remove(executionId)?.complete(outcome)
+                // The execution is over - but the identity stays in [derived]: the report
+                // of the worker of this process knows more than the state of the work, and
+                // it may still arrive.
+                knownExecutions.remove(executionId)
+                ownedExecutions.remove(executionId)
+                watched.remove(executionId)
                 outcome
             } else {
                 known
@@ -75,10 +91,14 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         }
 
     private fun trim() {
-        while (outcomes.size > OUTCOME_RETENTION) {
-            val oldest = outcomes.keys.firstOrNull() ?: break
+        val excess = outcomes.size - OUTCOME_RETENTION
+        if (excess <= 0) return
+        outcomes.keys.take(excess).forEach { oldest ->
             outcomes.remove(oldest)
             derived.remove(oldest)
+            knownExecutions.remove(oldest)
+            ownedExecutions.remove(oldest)
+            watched.remove(oldest)
         }
     }
 
@@ -104,6 +124,34 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
 
     /** Marks the identity as watched; returns false when it was watched already. */
     fun markWatched(executionId: String): Boolean = synchronized(lock) { watched.add(executionId) }
+
+    /**
+     * Completes the waiters of an execution that will never report and forgets them.
+     *
+     * An identity that was never issued has no outcome and no worker: the waiter gets the
+     * "unknown" answer right away, and the waiter record does not stay behind.
+     */
+    fun completeWaiter(executionId: String, outcome: ExecutionOutcome): ExecutionOutcome? =
+        synchronized(lock) {
+            val deferred = waiters.remove(executionId) ?: return@synchronized null
+            deferred.complete(outcome)
+            outcome
+        }
+
+    /**
+     * The size of the records of this registry.
+     *
+     * The tracking records are released together with the outcome of the execution they
+     * belong to, so they cannot grow beyond the number of the executions that are still
+     * running. The seam exists for the checks that watch the memory of a long-lived process.
+     */
+    internal fun sizes(): Map<String, Int> = synchronized(lock) {
+        mapOf(
+            "outcomes" to outcomes.size,
+            "tracked" to (knownExecutions + ownedExecutions + watched).size,
+            "waiters" to waiters.size
+        )
+    }
 
     /** Completes every waiter: the backend is closing and starts no new work. */
     fun completeAll(outcome: ExecutionOutcome) = synchronized(lock) {

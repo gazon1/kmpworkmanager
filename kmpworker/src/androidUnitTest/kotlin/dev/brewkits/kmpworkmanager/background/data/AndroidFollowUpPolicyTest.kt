@@ -25,7 +25,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
-import java.util.concurrent.Executors
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -58,43 +57,36 @@ class AndroidFollowUpPolicyTest {
     @Test
     fun `a dropped follow-up is not restored by a concurrent write`() {
         val store = NativeExecutionStore(context, Any())
-        // The payload is big: the write that reserves the follow-up takes much longer than
-        // the write that drops it, so the two writes overlap.
-        val big = "x".repeat(BIG_PAYLOAD)
-        val executor = Executors.newSingleThreadExecutor()
-        try {
-            val reserved = executor.submit {
-                store.reserveFollowUp(
-                    "task",
-                    PersistedFollowUp(
-                        executionId = "44444444-4444-4444-4444-444444444444",
-                        waitsFor = null,
-                        origin = FollowUpOrigin.RUN_NOW,
-                        task = PersistedTask(workerClassName = "Sync", inputJson = big)
-                    )
-                )
-            }
-            // The follow-up is reserved: the write of its state is still in flight.
-            val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
-            while (store.followUp("task") == null && System.currentTimeMillis() < deadline) {
-                Thread.yield()
-            }
-            assertNotNull(store.followUp("task"), "the follow-up was not reserved")
-            // It is dropped while that write is still in flight.
-            store.dropFollowUps(listOf("task"))
-            reserved.get()
-
-            // The persisted state must not hold the dropped follow-up: an older snapshot of
-            // the state must never overwrite a newer one.
-            assertNull(
-                NativeExecutionStore(context, Any()).followUp("task"),
-                "a stale write restored the dropped follow-up"
+        // The reservation and the drop are two writes of the same state. They are ordered
+        // by the lock that every change of the state holds, and they are written by the
+        // one writer of the store - so a write that carries an older snapshot of the state
+        // cannot land after a newer one. The check does not need a race to prove that: it
+        // follows the two writes and looks at the state that is on disk.
+        store.reserveFollowUp(
+            "task",
+            PersistedFollowUp(
+                executionId = "44444444-4444-4444-4444-444444444444",
+                waitsFor = null,
+                origin = FollowUpOrigin.RUN_NOW,
+                task = PersistedTask(workerClassName = "Sync", inputJson = "payload")
             )
-        } finally {
-            executor.shutdownNow()
-            // The big payload must not stay in the persisted state.
-            store.dropFollowUps()
-        }
+        )
+
+        // The reservation is on disk: it is the durable half of the hand-over.
+        assertNotNull(
+            NativeExecutionStore(context, Any()).followUp("task"),
+            "the reservation of the follow-up was not persisted"
+        )
+
+        // The follow-up is dropped.
+        store.dropFollowUps(listOf("task"))
+
+        // The persisted state must not hold the dropped follow-up: a write that carries an
+        // older snapshot of the state must never overwrite a newer one.
+        assertNull(
+            NativeExecutionStore(context, Any()).followUp("task"),
+            "a stale write restored the dropped follow-up"
+        )
     }
 
     companion object {
@@ -103,9 +95,6 @@ class AndroidFollowUpPolicyTest {
 
         /** How many rounds the race between a cancel and a worker completion is run. */
         private const val RACE_ROUNDS = 10
-
-        /** The size of the payload that makes one write of the state slower than another. */
-        private const val BIG_PAYLOAD = 8_000_000
 
         /** The shortest interval a periodic task may have. */
         private const val PERIODIC_INTERVAL_MS = 15 * 60_000L

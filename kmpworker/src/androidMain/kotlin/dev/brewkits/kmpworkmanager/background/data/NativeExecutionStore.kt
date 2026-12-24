@@ -1,6 +1,7 @@
 package dev.brewkits.kmpworkmanager.background.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.serialization.Serializable
@@ -8,6 +9,28 @@ import kotlinx.serialization.json.Json
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+
+/** The preferences the reservations of the executions are stored in. */
+private const val PREFERENCES = "kmp_execution_slots"
+
+/** The key of the persisted state. */
+private const val STATE_KEY = "state"
+
+/** The json of the persisted state of the executions. */
+private val stateJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+
+/** Encodes the state of the moment. */
+private fun encodeState(state: PersistedState): String =
+    stateJson.encodeToString(PersistedState.serializer(), state)
+
+/** Reads the state that is on disk. */
+private fun readState(preferences: SharedPreferences): PersistedState {
+    val raw = preferences.getString(STATE_KEY, null) ?: return PersistedState()
+    return runCatching { stateJson.decodeFromString<PersistedState>(raw) }.getOrElse { cause ->
+        Logger.w(LogTags.SCHEDULER, "The stored reservations are unreadable: " + cause.message)
+        PersistedState()
+    }
+}
 
 /**
  * The persisted reservations of the Android backend: the registered tasks and the pending
@@ -26,15 +49,32 @@ import java.util.concurrent.TimeUnit
  * could land after a newer one and restore a follow-up that had been dropped in the meantime.
  * The order of the writes is therefore the order of the changes, and the state on disk is
  * never older than the last change.
+ *
+ * **The follow-ups are written durably.** A follow-up is rare, and a process death loses
+ * it: the write that reserves it, the write that hands it over to WorkManager and the
+ * write that removes it after WorkManager has taken the work all wait until the state is
+ * on disk. The write itself runs on the writer thread - the caller does no disk I/O - and
+ * the caller waits for its result. The registrations keep their coalesced write: a task
+ * that is enqueued in a loop must not pay for a disk write every time.
  */
 internal class NativeExecutionStore(
     context: Context,
     private val lock: Any
 ) {
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
-    private var state: PersistedState = readState()
+    private var state: PersistedState = readState(preferences)
+
+    /**
+     * The encoded state of the moment.
+     *
+     * The writer writes this string instead of taking the lock: a durable write waits for
+     * the writer while the lock is held, and a writer that needs the lock would deadlock
+     * with it. Every change keeps the string up to date, so the coalesced write of the
+     * registrations can never carry an older snapshot than the last change.
+     */
+    @Volatile
+    private var encodedState: String = encodeState(state)
 
     /** The write of the registrations that is waiting for the last change to settle. */
     private var pendingWrite: ScheduledFuture<*>? = null
@@ -50,13 +90,19 @@ internal class NativeExecutionStore(
             // that is older than the last issued generation belongs to a lifecycle that is
             // over.
             val issued = maxOf(state.generations[taskId] ?: 0L, task.generation)
-            state = state.copy(
-                registrations = state.registrations + (taskId to task.toPersisted()),
-                generations = state.generations + (taskId to issued)
+            change(
+                state.copy(
+                    registrations = state.registrations + (taskId to task.toPersisted()),
+                    generations = state.generations + (taskId to issued)
+                ),
+                durably = false
             )
+            // The registrations are written with a delay: a task that is enqueued in a loop
+            // must not pay for a disk write every time. The write carries the state of the
+            // moment it runs in, so it can never restore an older snapshot.
             pendingWrite?.cancel(false)
             pendingWrite = writer.schedule(
-                { writeSafely() },
+                { preferences.edit().putString(STATE_KEY, encodedState).apply() },
                 WRITE_DELAY_MS,
                 TimeUnit.MILLISECONDS
             )
@@ -104,31 +150,70 @@ internal class NativeExecutionStore(
             val registration = state.registrations[taskId] ?: return@forEach
             generations[taskId] = (generations[taskId] ?: registration.generation) + 1L
         }
-        state = state.copy(registrations = registrations, generations = generations)
-        writeCurrent()
+        change(state.copy(registrations = registrations, generations = generations), durably = true)
     }
 
     /** Retains the one follow-up of a task. */
     fun reserveFollowUp(taskId: String, followUp: PersistedFollowUp) = synchronized(lock) {
-            state = state.copy(followUps = state.followUps + (taskId to followUp))
-            writeCurrent()
+        change(state.copy(followUps = state.followUps + (taskId to followUp)), durably = true)
     }
 
     /**
      * The follow-up of a task.
      *
-     * With [take] the follow-up is removed from the store and handed to the caller; without
-     * it the follow-up stays reserved and the caller only looks at it.
+     * The reservation stays in the store until WorkManager has taken its work: it is the
+     * durable half of the handoff, and a process that dies in between finds it again.
      */
-    fun followUp(taskId: String, take: Boolean = false): PersistedFollowUp? {
-        return synchronized(lock) {
-            val found = state.followUps[taskId] ?: return@synchronized null
-            if (take) {
-                state = state.copy(followUps = state.followUps - taskId)
-                writeCurrent()
+    fun followUp(taskId: String): PersistedFollowUp? = synchronized(lock) { state.followUps[taskId] }
+
+    /**
+     * Every follow-up the store knows, by the task it belongs to.
+     *
+     * A reservation stays in the store until WorkManager has taken its work: it is the
+     * durable half of the handoff, and a process that dies in between finds it again.
+     */
+    fun followUps(): Map<String, PersistedFollowUp> = synchronized(lock) { state.followUps.toMap() }
+
+    /**
+     * Claims the reservation of a task for its transfer to WorkManager.
+     *
+     * The claim is the durable transition that says "this reservation is being handed
+     * over". It is what keeps two callbacks - or a callback and the recovery of a process
+     * that died - from handing the same reservation over twice: only the first claim wins.
+     *
+     * [takeOver] claims a reservation whose transfer was already started. Only the
+     * recovery of a process that died does that - a transfer of this process is never
+     * taken over.
+     */
+    fun claimTransfer(taskId: String, followUp: PersistedFollowUp, takeOver: Boolean = false): Boolean =
+        synchronized(lock) {
+            val current = state.followUps[taskId] ?: return@synchronized false
+            if (current.executionId != followUp.executionId) return@synchronized false
+            when {
+                current.state == FollowUpState.RESERVED -> {
+                    change(
+                        state.copy(
+                            followUps = state.followUps + (taskId to current.copy(state = FollowUpState.TRANSFERRING))
+                        ),
+                        durably = true
+                    )
+                    true
+                }
+                current.state == FollowUpState.TRANSFERRING && takeOver -> true
+                else -> false
             }
-            found
         }
+
+    /**
+     * Removes the reservation of a task: WorkManager has taken its work.
+     *
+     * The removal is the last step of the handoff, and it is durable: a process that dies
+     * after it finds no reservation and no work to recover.
+     */
+    fun completeTransfer(taskId: String, executionId: String) = synchronized(lock) {
+        val current = state.followUps[taskId] ?: return@synchronized
+        if (current.executionId != executionId) return@synchronized
+        change(state.copy(followUps = state.followUps - taskId), durably = true)
     }
 
     /**
@@ -148,10 +233,12 @@ internal class NativeExecutionStore(
             else -> taskIds.mapNotNull { state.followUps[it] }
         }
         if (dropped.isNotEmpty()) {
-            state = state.copy(
-                followUps = if (taskIds == null) emptyMap() else state.followUps - taskIds.toSet()
+            change(
+                state.copy(
+                    followUps = if (taskIds == null) emptyMap() else state.followUps - taskIds.toSet()
+                ),
+                durably = true
             )
-            writeCurrent()
         }
         dropped
     }
@@ -161,39 +248,50 @@ internal class NativeExecutionStore(
         synchronized(lock) {
             pendingWrite?.cancel(false)
             pendingWrite = null
-            writeCurrent()
+            preferences.edit().putString(STATE_KEY, encodedState).apply()
         }
         writer.shutdownNow()
     }
 
-    private fun writeSafely() {
-        synchronized(lock) {
-            pendingWrite = null
-            writeCurrent()
-        }
-    }
-
     /**
-     * Writes the state of the moment. The lock is held: the state that is written is the
-     * state that was changed, and the writes land in the order of the changes.
+     * Replaces the state of the moment and writes it. The lock is held.
+     *
+     * A durable change waits until the state is on disk: the write runs on the writer
+     * thread - the caller does no disk I/O - and the caller waits for its result. A
+     * follow-up that is handed to WorkManager has to be durable before WorkManager knows
+     * about it, or a crash in between loses it.
+     *
+     * A change that does not have to survive a crash is only written by the coalesced write
+     * of the registrations: a task that is enqueued in a loop must not pay for a disk write
+     * every time.
+     *
+     * The writer thread does not take the lock: it writes the encoded state of the moment,
+     * which every change keeps up to date. A writer that needed the lock would deadlock
+     * with the durable write, which waits for the writer while the lock is held.
      */
-    private fun writeCurrent() {
-        preferences.edit().putString(STATE_KEY, json.encodeToString(PersistedState.serializer(), state)).apply()
-    }
-
-    private fun readState(): PersistedState {
-        val raw = preferences.getString(STATE_KEY, null) ?: return PersistedState()
-        return runCatching { json.decodeFromString<PersistedState>(raw) }.getOrElse { cause ->
-            Logger.w(LogTags.SCHEDULER, "The stored reservations are unreadable: " + cause.message)
-            PersistedState()
+    private fun change(newState: PersistedState, durably: Boolean) {
+        state = newState
+        encodedState = encodeState(newState)
+        if (!durably) return
+        val encoded = encodedState
+        val written = runCatching {
+            writer.submit<Boolean> {
+                preferences.edit().putString(STATE_KEY, encoded).commit()
+            }.get(DURABLE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        }.getOrElse { cause ->
+            Logger.w(LogTags.SCHEDULER, "The reservations could not be written: " + cause.message)
+            false
+        }
+        if (!written) {
+            Logger.w(LogTags.SCHEDULER, "The reservations could not be written to disk")
         }
     }
 
     companion object {
-        private const val PREFERENCES = "kmp_execution_slots"
-        private const val STATE_KEY = "state"
-
         /** How long the registrations wait for the last change before they are written. */
         private const val WRITE_DELAY_MS = 250L
+
+        /** How long a durable write waits for the writer thread. */
+        private const val DURABLE_WRITE_TIMEOUT_MS = 5_000L
     }
 }

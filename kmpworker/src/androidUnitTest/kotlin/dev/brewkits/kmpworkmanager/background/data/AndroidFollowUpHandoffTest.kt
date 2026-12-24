@@ -1,0 +1,309 @@
+package dev.brewkits.kmpworkmanager.background.data
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.WorkManagerTestInitHelper
+import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.UUID
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+
+/**
+ * The hand-over of a pending follow-up to WorkManager.
+ *
+ * The reservation of a follow-up has to survive the death of the process that made it:
+ * the work of the follow-up is only handed to WorkManager when the execution it waits for
+ * is over, and a process that dies between the reservation and the hand-over must not lose
+ * the follow-up.
+ *
+ * The hand-over is therefore a protocol with durable steps:
+ *
+ * 1. the reservation is claimed - the durable transition that says "this reservation is
+ *    being handed over";
+ * 2. WorkManager takes the work, and the acceptance is awaited;
+ * 3. the reservation is removed - durably - once WorkManager has confirmed the work.
+ *
+ * A process that died in the middle of it finds the reservation again and finishes the
+ * hand-over. The id of an execution is the id of its work, so a work that WorkManager
+ * already knows is never handed over a second time.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+class AndroidFollowUpHandoffTest {
+
+    private lateinit var context: Context
+
+    @BeforeTest
+    fun setup() {
+        context = ApplicationProvider.getApplicationContext()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    }
+
+    private val workManager: WorkManager
+        get() = WorkManager.getInstance(context)
+
+    /** A coordinator of a process - the same persisted state, a fresh set of records. */
+    private fun newCoordinator(): NativeExecutionCoordinator =
+        NativeExecutionCoordinator(context, workManager)
+
+    /**
+     * The death of the process that made the reservation.
+     *
+     * A process that dies does not clean up: the state of the process stays on disk, so
+     * that a new process finds the reservation again. The dead process stops writing it,
+     * though - its writer is shut down, so that the state of the dead process cannot
+     * overwrite the state of the new one.
+     */
+    private fun dies(coordinator: NativeExecutionCoordinator) {
+        coordinator.store.close()
+    }
+
+    /** The work that the executions of a task run under. */
+    private suspend fun executionWorks(taskId: String): List<WorkInfo> =
+        workManager.getWorkInfosForUniqueWorkFlow(NativeExecutionWork.executionWorkName(taskId)).first()
+
+    /** The registration of the task the tests work with. */
+    private fun registration() = RegisteredTask(
+        workerClassName = "Sync",
+        inputJson = "payload",
+        constraints = Constraints(),
+        deadlineMs = null,
+        tags = emptySet()
+    )
+
+    /** The reservation of a follow-up, as it is persisted. */
+    private fun followUp(
+        executionId: String,
+        waitsFor: String?,
+        generation: Long,
+        state: FollowUpState
+    ) = PersistedFollowUp(
+        executionId = executionId,
+        waitsFor = waitsFor,
+        origin = FollowUpOrigin.ENQUEUE,
+        task = PersistedTask(workerClassName = "Sync", inputJson = "payload"),
+        generation = generation,
+        state = state
+    )
+
+    @Test
+    fun `a reservation is on disk before the work is handed over`() {
+        val coordinator = newCoordinator()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = coordinator.store.generation(TASK_ID)
+
+        coordinator.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = null, generation = generation, state = FollowUpState.RESERVED)
+        )
+
+        // A new process reads the persisted state: the reservation is there.
+        val reloaded = NativeExecutionStore(context, Any())
+        val found = assertNotNull(reloaded.followUp(TASK_ID), "the reservation was not persisted")
+        assertEquals(FOLLOW_UP_ID, found.executionId)
+        coordinator.close()
+    }
+
+    @Test
+    fun `a transfer that never reached WorkManager is handed over again`() = runTest {
+        // The process that reserved the follow-up and died while it was handing it over.
+        val first = newCoordinator()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = null, generation = generation, state = FollowUpState.TRANSFERRING)
+        )
+        dies(first)
+
+        // A new process: the recovery finds the interrupted hand-over.
+        val second = newCoordinator()
+        second.recovery.await()
+
+        // The follow-up is handed over - once, under the execution id it handed out.
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the follow-up was not handed over with its own execution id: $works"
+        )
+        assertNull(
+            second.store.followUp(TASK_ID),
+            "the reservation was not removed after WorkManager took the work"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `a transfer that WorkManager already accepted is not handed over twice`() = runTest {
+        // The process that reserved the follow-up handed it over and died before it could
+        // remove the reservation.
+        val first = newCoordinator()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = null, generation = generation, state = FollowUpState.TRANSFERRING)
+        )
+        dies(first)
+
+        // WorkManager took the work before the process died.
+        workManager.enqueueUniqueWork(
+            NativeExecutionWork.executionWorkName(TASK_ID),
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<KmpWorker>().setId(UUID.fromString(FOLLOW_UP_ID)).build()
+        )
+
+        // A new process: the recovery finds the work WorkManager already has.
+        val second = newCoordinator()
+        second.recovery.await()
+
+        // The work was not created a second time - and the reservation is over.
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the recovery created a second work for the same follow-up: $works"
+        )
+        assertNull(
+            second.store.followUp(TASK_ID),
+            "the reservation of an accepted follow-up was not removed"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `a follow-up whose execution is over is started by the recovery`() = runTest {
+        // The process that ran the execution died before it could hand the follow-up over.
+        val first = newCoordinator()
+        first.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = first.store.generation(TASK_ID)
+        val started = assertIs<RunNowOutcome.Started>(first.runNow(TASK_ID))
+        first.store.reserveFollowUp(
+            TASK_ID,
+            followUp(
+                executionId = FOLLOW_UP_ID,
+                waitsFor = started.executionId.value,
+                generation = generation,
+                state = FollowUpState.RESERVED
+            )
+        )
+        // The execution is over: its work is finished in WorkManager.
+        workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(TASK_ID)).result.await()
+        dies(first)
+
+        // A new process: the recovery finds the follow-up whose execution is over.
+        val second = newCoordinator()
+        second.recovery.await()
+
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the follow-up of the finished execution was not started: $works"
+        )
+        assertNull(
+            second.store.followUp(TASK_ID),
+            "the reservation of the recovered follow-up was not removed"
+        )
+        second.close()
+    }
+
+    @Test
+    fun `two completions in parallel hand the follow-up over once`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = coordinator.store.generation(TASK_ID)
+        coordinator.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = RUNNING_ID, generation = generation, state = FollowUpState.RESERVED)
+        )
+
+        // Two callbacks of the same execution race: only one of them may hand the follow-up
+        // over.
+        val first = async(Dispatchers.Default) {
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+        }
+        val second = async(Dispatchers.Default) {
+            coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+        }
+        first.await()
+        second.await()
+
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the follow-up was handed over twice: $works"
+        )
+        coordinator.close()
+    }
+
+    @Test
+    fun `a WorkManager that refuses the work leaves the reservation recoverable`() = runTest {
+        val coordinator = newCoordinator()
+        coordinator.register(TASK_ID, registration(), ExistingPolicy.REPLACE)
+        val generation = coordinator.store.generation(TASK_ID)
+        coordinator.store.reserveFollowUp(
+            TASK_ID,
+            followUp(FOLLOW_UP_ID, waitsFor = RUNNING_ID, generation = generation, state = FollowUpState.RESERVED)
+        )
+
+        // WorkManager refuses the work of the follow-up.
+        coordinator.work.refuseWork = { throw IllegalStateException("WorkManager refused the work") }
+
+        coordinator.onExecutionFinished(TASK_ID, RUNNING_ID, ExecutionOutcome.Succeeded("done"))
+
+        // The waiter of the follow-up gets a terminal outcome - it does not wait forever.
+        assertIs<ExecutionOutcome.Failed>(
+            withTimeout(AWAIT_TIMEOUT_MS) { coordinator.awaitExecution(ExecutionId(FOLLOW_UP_ID)) },
+            "the waiter of the refused follow-up was left without an outcome"
+        )
+
+        // The reservation is still there: a later process can hand it over again.
+        val reserved = assertNotNull(
+            coordinator.store.followUp(TASK_ID),
+            "the reservation of the refused follow-up was lost"
+        )
+        assertEquals(FollowUpState.TRANSFERRING, reserved.state)
+
+        val recovering = newCoordinator()
+        recovering.recovery.await()
+        val works = executionWorks(TASK_ID)
+        assertEquals(
+            1,
+            works.count { it.id.toString() == FOLLOW_UP_ID },
+            "the reservation of the refused follow-up was not recoverable: $works"
+        )
+        coordinator.close()
+        recovering.close()
+    }
+
+    companion object {
+        private const val TASK_ID = "handoff-task"
+        private const val FOLLOW_UP_ID = "33333333-3333-3333-3333-333333333333"
+        private const val RUNNING_ID = "44444444-4444-4444-4444-444444444444"
+        private const val AWAIT_TIMEOUT_MS = 5_000L
+    }
+}

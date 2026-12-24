@@ -3,12 +3,14 @@ package dev.brewkits.kmpworkmanager.background.data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -20,7 +22,6 @@ import java.util.concurrent.TimeUnit
 internal class NativeExecutionWork(
     private val workManager: WorkManager,
     private val outcomes: NativeOutcomeRegistry,
-    private val slots: NativeExecutionSlots,
     private val scope: CoroutineScope,
     private val workData: NativeWorkDataBuilder
 ) {
@@ -29,14 +30,27 @@ internal class NativeExecutionWork(
      *
      * The work carries the identity of the execution in its input data, so the worker can
      * report the outcome under it and release the slot it occupies.
+     *
+     * The operation is what confirms that WorkManager has taken the work: a reservation that
+     * waits for this work may only be removed once the operation has succeeded.
      */
-    fun enqueue(taskId: String, task: RegisteredTask, executionId: String, origin: FollowUpOrigin) {
-        workManager.enqueueUniqueWork(
+    fun enqueue(taskId: String, task: RegisteredTask, executionId: String, origin: FollowUpOrigin): Operation {
+        // The seam the tests use to make WorkManager refuse the work.
+        refuseWork?.invoke()
+        return workManager.enqueueUniqueWork(
             executionWorkName(taskId),
             ExistingWorkPolicy.APPEND_OR_REPLACE,
             buildRequest(taskId, task, executionId, origin)
         )
     }
+
+    /**
+     * A seam for the tests: it is called right before the work is handed to WorkManager.
+     *
+     * A test uses it to make WorkManager refuse the work, the way a rejected request or a
+     * full disk would.
+     */
+    internal var refuseWork: (() -> Unit)? = null
 
     /**
      * The work request of an execution.
@@ -94,80 +108,25 @@ internal class NativeExecutionWork(
         val alreadyWatched = !outcomes.markWatched(executionId)
         if (alreadyWatched) return
         scope.launch {
-            workManager.getWorkInfoByIdFlow(workId).collect { info ->
-                when {
-                    // The work is gone: nobody will ever finish it.
-                    info == null -> {
-                        outcomes.publishDerived(executionId, ExecutionOutcome.Unknown)
-                        return@collect
-                    }
-                    info.state.isFinished -> {
-                        // The state of the work is a fallback: the report of the worker wins.
-                        // The worker of an execution of this process reports it itself, so
-                        // the state of the work is only read when nobody will report.
-                        if (!outcomes.isOwned(executionId)) {
-                            outcomes.publishDerived(executionId, info.toOutcome())
-                        }
-                        return@collect
-                    }
-                }
+            // The watcher follows the work until it is over: a work that reaches a terminal
+            // state - or a work that is gone - is the end of it. A watcher that never ends
+            // would keep the identity of every execution it ever watched, and a long-lived
+            // process would accumulate them all.
+            val info = workManager.getWorkInfoByIdFlow(workId)
+                .first { it == null || it.state.isFinished }
+            when {
+                // The work is gone: nobody will ever finish it.
+                info == null -> outcomes.publishDerived(executionId, ExecutionOutcome.Unknown)
+                // The state of the work is a fallback: the report of the worker wins.
+                // The worker of an execution of this process reports it itself, so
+                // the state of the work is only read when nobody will report.
+                !outcomes.isOwned(executionId) -> outcomes.publishDerived(executionId, info.toOutcome())
             }
         }
     }
 
     /** The outcome a finished work stands for. */
     fun outcomeOf(info: WorkInfo): ExecutionOutcome = info.toOutcome()
-
-    /**
-     * Starts the follow-up that waited for an execution that is over.
-     *
-     * The work it enqueues occupies the slot of the task again, so the follow-up does not
-     * overlap with the execution it waited for.
-     *
-     * [isCurrent] tells whether the reservation is still the one that belongs to the
-     * registration of the task; it is asked once more right before the work is handed to
-     * WorkManager, so that a follow-up of a replaced generation cannot start in between.
-     *
-     * Returns true when the work was handed to WorkManager.
-     */
-    fun startFollowUp(taskId: String, followUp: PersistedFollowUp, isCurrent: () -> Boolean): Boolean {
-        outcomes.markKnown(followUp.executionId)
-        if (!isCurrent()) {
-            // The registration was replaced while the follow-up was waiting: it must not
-            // run the payload of a registration that is gone.
-            outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
-            return false
-        }
-        val task = followUp.task.toRegisteredTask()
-        val deadline = task.deadlineMs
-        if (deadline != null && deadline < System.currentTimeMillis()) {
-            // The follow-up is stale: it must not start. Its waiter learns that it was
-            // skipped instead of waiting for an execution that will never happen.
-            outcomes.publish(followUp.executionId, ExecutionOutcome.Skipped("The deadline of the follow-up passed"))
-            return false
-        }
-        try {
-            // The last look before the work is handed to WorkManager: a registration that
-            // was replaced in the meantime must not get its payload executed.
-            if (!isCurrent()) {
-                outcomes.publish(followUp.executionId, ExecutionOutcome.Cancelled)
-                return false
-            }
-            enqueue(taskId, task, followUp.executionId, followUp.origin)
-            slots.occupy(taskId, followUp.executionId, immediate = followUp.origin == FollowUpOrigin.RUN_NOW)
-            return true
-        } catch (cause: IllegalStateException) {
-            failFollowUp(followUp, cause)
-        } catch (cause: IllegalArgumentException) {
-            failFollowUp(followUp, cause)
-        }
-        return false
-    }
-
-    private fun failFollowUp(followUp: PersistedFollowUp, cause: Exception) {
-        Logger.e(LogTags.SCHEDULER, "Could not start the follow-up of the task", cause)
-        outcomes.publish(followUp.executionId, ExecutionOutcome.Failed(cause.message, cause))
-    }
 
     /**
      * Cancels the work of an execution.
