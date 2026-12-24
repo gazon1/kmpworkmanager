@@ -94,10 +94,6 @@ The consumer test `a recurring task is armed with the published recurrence contr
 that the contract resolves from Maven - the sample compiles against the published artifacts
 only.
 
-The consumer test `a recurring task is armed with the published recurrence contract` proves
-that the contract resolves from Maven - the sample compiles against the published artifacts
-only.
-
 ## Run now and execution outcomes
 
 The published backend also exposes the portable run-now contract: a run-now starts a

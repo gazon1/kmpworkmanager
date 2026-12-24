@@ -250,8 +250,34 @@ backend's loops with it. The backend then refuses new work with
 `BackendResult.Rejected(BACKEND_NOT_READY)` instead of handing out a receipt for a task that
 can never run. The backend never cancels the caller's scope itself.
 
+## Consuming it locally
+
+The artifact is published as `dev.brewkits:kmpworkmanager-jvm`, and the JVM-specific variant
+as `dev.brewkits:kmpworkmanager-jvm-jvm`. Gradle selects the variant through the module
+metadata, so a consumer declares the *root* coordinate and Core comes in transitively:
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+}
+```
+
+The local workflow needs no signing key and no Maven Central publication:
+
+```sh
+./gradlew verifyMavenStaging      # publishes into build/maven-central-staging
+```
+
+`build/maven-central-staging` is then a plain local Maven repository - point a consumer at it
+and use the version from `VERSION_NAME` in `gradle.properties`. The repository contains an
+isolated consumer that does exactly this, and the check it runs proves that the JVM variant
+was selected and that Core was resolved transitively. It needs a JDK only: no Android SDK and
+no Apple tooling. See [the sample](../samples/jvm-backend/README.md) for the step-by-step
+workflow.
+
 ## See also
 
 - [Module README](../kmpworker-jvm/README.md) - coordinates, usage, samples.
 - [Core SPI and runtime](../kmpworker-core/README.md) - the contract this backend implements.
 - [SPI ADR](decisions/2026-12-23-platform-backend-spi.md) - why the capability contract exists.
+- [JVM backend sample](../samples/jvm-backend/README.md) - the local Maven consumer workflow.
