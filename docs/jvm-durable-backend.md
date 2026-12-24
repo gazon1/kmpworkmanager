@@ -297,14 +297,16 @@ follow from that order:
 
 | The process died | What the persisted state says | What the recovery does |
 | --- | --- | --- |
-| before the running marker | The previous checkpoint stands, no stage is running | The stage runs again. Nothing of it happened. |
+| before the running marker of the next stage - that is, **between** two stages | The previous stage is confirmed, no stage is running | The chain continues at its checkpoint: the next stage runs, and the confirmed stage does not run again. |
 | after the running marker, before the worker | The stage is running | The stage may only be repeated when every worker of it may be repeated. |
 | after the side effect of the worker, before the checkpoint | The stage is running | The same: the outcome of the stage is unknown. |
-| after the checkpoint, before the next stage | The stage is confirmed, no stage is running | The chain continues at its checkpoint. The confirmed stage does not run again. |
+| after the checkpoint of the last stage, before the terminal commit | Every stage is confirmed, no stage is running | The chain finishes without running a stage again. |
 
-The last row is the state a process death **between** two stages leaves behind, and it is
+The first row is the state a process death **between** two stages leaves behind, and it is
 covered by a crash test: a real child JVM is killed in that window, and the chain continues at
-its checkpoint without running the confirmed stage again.
+its checkpoint without running the confirmed stage again. A death **before** the running marker
+of the next stage leaves the very same state behind - the persisted state cannot tell the two
+apart, and it does not have to: the next stage did not start in either of them.
 
 The state of a chain is **read, not guessed**. A checkpoint that names a stage outside of the
 chain, a running stage that names no stage of the chain or contradicts its checkpoint, and an
