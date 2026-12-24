@@ -5,15 +5,15 @@ package dev.brewkits.kmpworkmanager.annotations
  *
  * **Usage:**
  * ```kotlin
- * // Android worker — no bgTaskId needed
+ * // Android worker
  * @Worker("SyncWorker")
  * class SyncWorker : AndroidWorker {
  *     override suspend fun doWork(input: String?): WorkerResult { ... }
  * }
  *
- * // iOS worker — supply bgTaskId for automatic Info.plist validation
- * @Worker("UploadWorker", bgTaskId = "com.example.upload-task")
- * class UploadWorker : IosWorker {
+ * // Portable worker — usable by the Android facade and the JVM backend alike
+ * @Worker("UploadWorker")
+ * class UploadWorker : Worker {
  *     override suspend fun doWork(input: String?): WorkerResult { ... }
  * }
  * ```
@@ -29,25 +29,18 @@ package dev.brewkits.kmpworkmanager.annotations
  *         providers[workerClassName]?.invoke()
  * }
  *
- * // IosWorkerFactoryGenerated.kt  (also implements BgTaskIdProvider)
- * class IosWorkerFactoryGenerated : IosWorkerFactory, BgTaskIdProvider {
- *     override val requiredBgTaskIds = setOf("com.example.upload-task")
- *     val providers: MutableMap<String, () -> IosWorker?> = mutableMapOf(
+ * // WorkerFactoryGenerated.kt  (portable — implements the Core SPI factory)
+ * class WorkerFactoryGenerated : WorkerFactory {
+ *     val providers: MutableMap<String, () -> Worker?> = mutableMapOf(
  *         "UploadWorker" to { UploadWorker() }
  *     )
- *     override fun createWorker(workerClassName: String): IosWorker? =
+ *     override fun createWorker(workerClassName: String): Worker? =
  *         providers[workerClassName]?.invoke()
  * }
  * ```
  *
- * When `IosWorkerFactoryGenerated` is passed to `KmpWorkManager.initialize()`, the library
- * automatically validates that all `bgTaskId` values are declared in
- * `Info.plist → BGTaskSchedulerPermittedIdentifiers` — failing fast at app startup
- * instead of silently misbehaving at runtime.
- *
  * **Benefits:**
  * - No manual factory boilerplate
- * - Automatic Info.plist BGTask ID validation (iOS)
  * - DI-framework-agnostic (override individual `providers` entries)
  * - Compile-time worker discovery
  *
@@ -59,9 +52,6 @@ package dev.brewkits.kmpworkmanager.annotations
  *   Defaults to the class simple name. Strongly recommended to set explicitly — if the
  *   class is renamed or obfuscated by ProGuard/R8, persisted tasks whose stored name
  *   matches the old simple name will silently fail to find the factory entry.
- * @param bgTaskId iOS `BGTaskSchedulerPermittedIdentifiers` entry required by this worker.
- *   Leave empty (`""`) for Android-only workers. When non-empty, `KmpWorkManager.initialize()`
- *   validates the ID against `Info.plist` at startup.
  * @param aliases Additional lookup keys that resolve to this worker. Use for safe migration
  *   when renaming a worker: add the old name as an alias so tasks already persisted in the
  *   queue with the old name continue to execute after the class is renamed.
@@ -80,6 +70,5 @@ package dev.brewkits.kmpworkmanager.annotations
 @Retention(AnnotationRetention.SOURCE)
 annotation class Worker(
     val name: String = "",
-    val bgTaskId: String = "",
     val aliases: Array<String> = []
 )

@@ -29,7 +29,7 @@ Task chains allow you to execute multiple background tasks in a specific order, 
 - **Error handling** - If one task fails, the chain stops
 - **Parallel execution** - Run independent tasks simultaneously
 - **Type-safe builder API** - Fluent, easy-to-read syntax
-- **Cross-platform** - Works on both Android and iOS
+- **Cross-platform** - Works on Android and on the JVM backend
 
 ---
 
@@ -515,7 +515,7 @@ scheduler
 Workers should return failure when they can't complete:
 
 ```kotlin
-class DownloadWorker : IosWorker {
+class DownloadWorker : Worker {
     override suspend fun doWork(input: String?): Boolean {
         return try {
             downloadFile(input)
@@ -629,7 +629,7 @@ scheduler
 Track progress by emitting events from each worker:
 
 ```kotlin
-class DownloadWorker : IosWorker {
+class DownloadWorker : Worker {
     override suspend fun doWork(input: String?): Boolean {
         return try {
             downloadFile(input)
@@ -704,30 +704,25 @@ WorkManager.getInstance(context)
 
 ---
 
-### iOS
+### JVM Desktop
 
-On iOS, task chains use a custom queue system with coroutines:
+On the JVM backend, a chain runs in the consumer's own process:
 
 ```kotlin
-// Internally uses ChainExecutor
+// The chain is executed by the backend's own executor
 val chain = TaskChain(...)
-chainQueue.add(chain)
-scheduleChainExecutorTask()
+scheduler.enqueueChain(chain)
 ```
 
 **Features:**
-- Custom implementation with coroutines
-- Supports sequential and parallel execution
-- Batch execution for efficiency (up to 3 tasks at once)
-- Automatic timeout handling
+- Sequential and parallel execution in the calling process
+- Cancellation propagates to the running worker
 
 **Limitations:**
-- BGAppRefreshTask: 25-second timeout per task
-- BGProcessingTask: Several minutes (for `isHeavyTask = true`)
-- Tasks only run when app is in background
-- iOS decides when to execute (opportunistic)
+- Nothing is persisted: a chain that is interrupted by a process exit does not resume
+- No OS execution budget applies - a long chain blocks the JVM's executor
 
-**Best Practices for iOS:**
+
 
 1. **Keep chains short** (max 3-5 tasks)
 2. **Use heavy task mode for long chains**:

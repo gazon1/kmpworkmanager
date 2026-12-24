@@ -27,11 +27,12 @@ kotlin {
         }
     }
 
+    // A real JVM target: the fake scheduler is a test double for the Core SPI, so it must
+    // be usable from a plain JVM (desktop) test suite — not only from an Android one.
+    jvm()
+
     // Support Maven Central requirements
     withSourcesJar()
-
-    // Legacy iOS sources are retained pending #27–#29. Supported builds use
-    // Android and the JVM Core dependency, which intentionally has no Native variant.
 
     sourceSets {
         val commonMain by getting {
@@ -39,7 +40,9 @@ kotlin {
                 // FakeBackgroundTaskScheduler implements BackgroundTaskScheduler and returns
                 // TaskChain/ExecutionRecord/etc. — those types are part of this module's own
                 // public API surface, so the dependency is `api`, not `implementation`.
-                api(project(":kmpworker"))
+                // The dependency is Core, not the Android facade: the fake must not drag
+                // AndroidX WorkManager into a plain JVM test suite.
+                api(project(":kmpworker-core"))
             }
         }
 
@@ -80,11 +83,13 @@ afterEvaluate {
                 // The module was renamed to `:kmpworker-testing-android` when the reusable
                 // conformance suite took over `:kmpworker-testing`, but the published
                 // coordinates of the test doubles did not change: the root publication stays
-                // `kmpworker-testing` and the Android variant stays `kmpworker-testing-android`.
-                artifactId = if (name == "kotlinMultiplatform") {
-                    "kmpworker-testing"
-                } else {
-                    "kmpworker-testing-android"
+                // `kmpworker-testing`, the Android variant stays `kmpworker-testing-android`
+                // and the JVM variant stays `kmpworker-testing-jvm`.
+                artifactId = when {
+                    name == "kotlinMultiplatform" -> "kmpworker-testing"
+                    name.startsWith("android") -> "kmpworker-testing-android"
+                    name.startsWith("jvm") -> "kmpworker-testing-jvm"
+                    else -> name
                 }
                 pom {
                     name.set("KMP WorkManager Testing")

@@ -35,7 +35,7 @@ assignees: ''
 ## Platform
 
 - [ ] Android
-- [ ] iOS
+- [ ] JVM (Desktop)
 - [ ] Both
 
 ## Affected Module

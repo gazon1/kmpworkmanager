@@ -12,7 +12,8 @@ Android and JVM Desktop are the supported first-party platforms; JVM backend
 authors consume Core directly.
 
 See the [root README](../README.md) for current installation instructions.
-The sections below document previous releases, including their historical iOS behavior.
+The sections below document previous releases. iOS was removed in 4.0.0 - see the
+[4.0.0 migration guide](../docs/MIGRATION_V4.0.0.md).
 
 ---
 
@@ -25,7 +26,7 @@ The library uses a **worker factory pattern** (introduced in v2.x) that replaces
 
 ### Key Changes
 - ✅ **Worker factory pattern** replaces hardcoded workers
-- ✅ **iOS Info.plist auto-reading** for task ID validation
+- **iOS Info.plist auto-reading** - removed in 4.0.0 (iOS is no longer a supported platform)
 - ❌ **`WorkerTypes` object removed** (define your own)
 - ❌ **`kmpWorkerModule()` removed in v3.3.0** — use `KmpWorkManager.initialize(workerFactory = …)`
 
@@ -62,7 +63,7 @@ KmpWorkManager.initialize(
 
 ## Features
 
-✅ **Unified API** - Single interface for both platforms
+**Unified API** - Single interface across the Android facade and the JVM backend
 ✅ **Multiple Trigger Types** - OneTime, Periodic, Exact, Windowed, ContentUri (Android)
 ✅ **Task Chains** - Sequential and parallel task execution with state restoration
 ✅ **Constraints** - Network, charging, battery, storage requirements
@@ -73,7 +74,7 @@ KmpWorkManager.initialize(
 ✅ **Self-Healing Architecture** - Automatic recovery from file corruption and race conditions (v2.2.0+)
 ✅ **O(1) Queue Performance** - 13-40x faster than v2.0 with intelligent compaction (v2.0.2+)
 ✅ **Optimized Maintenance** - Smart scheduling runs immediately if overdue (v2.2.0+)
-✅ **Timeout Protection** - Automatic timeout handling with iOS time-slicing (v2.1.4+)
+**Timeout Protection** - Automatic timeout handling per task type (v2.1.4+)
 ✅ **Production Ready** - 60+ tests including integration and stress tests (v2.2.0+)
 
 ## Installation
@@ -82,7 +83,7 @@ KmpWorkManager.initialize(
 
 ```kotlin
 commonMain.dependencies {
-    implementation("dev.brewkits:kmpworkmanager:2.4.3")
+    implementation("dev.brewkits:kmpworkmanager:4.0.0")
 }
 ```
 
@@ -90,7 +91,7 @@ commonMain.dependencies {
 
 ```toml
 [versions]
-kmpworkmanager = "2.4.3"
+kmpworkmanager = "4.0.0"
 
 [libraries]
 kmpworkmanager = { module = "dev.brewkits:kmpworkmanager", version.ref = "kmpworkmanager" }
@@ -124,20 +125,6 @@ class SyncWorker : AndroidWorker {
 }
 ```
 
-**iOS:**
-
-```kotlin
-// iosMain - SyncWorker.kt
-class SyncWorker : IosWorker {
-    override suspend fun doWork(input: String?): Boolean {
-        // Your sync logic (must complete within 25s)
-        delay(2000)
-        TaskEventBus.emit(TaskCompletionEvent("Sync", true, "✅ Synced"))
-        return true
-    }
-}
-```
-
 ### 3. Create Worker Factory
 
 **Android:**
@@ -146,21 +133,6 @@ class SyncWorker : IosWorker {
 // androidMain - MyWorkerFactory.kt
 class MyWorkerFactory : AndroidWorkerFactory {
     override fun createWorker(workerClassName: String): AndroidWorker? {
-        return when (workerClassName) {
-            MyWorkers.SYNC -> SyncWorker()
-            MyWorkers.UPLOAD -> UploadWorker()
-            else -> null
-        }
-    }
-}
-```
-
-**iOS:**
-
-```kotlin
-// iosMain - MyWorkerFactory.kt
-class MyWorkerFactory : IosWorkerFactory {
-    override fun createWorker(workerClassName: String): IosWorker? {
         return when (workerClassName) {
             MyWorkers.SYNC -> SyncWorker()
             MyWorkers.UPLOAD -> UploadWorker()
@@ -184,15 +156,6 @@ class MyApp : Application() {
             workerFactory = MyWorkerFactory()
         )
     }
-}
-```
-
-**iOS:**
-
-```kotlin
-// iOS - Setup.kt
-fun initKmpWorkManager() {
-    KmpWorkManager.initialize(workerFactory = MyWorkerFactory())
 }
 ```
 
@@ -394,7 +357,7 @@ class AnalyticsLogger : CustomLogger {
     }
 }
 Logger.setCustomLogger(AnalyticsLogger())   // platform output is bypassed
-Logger.setCustomLogger(null)                // restores Logcat / iOS unified logging
+Logger.setCustomLogger(null)                // restores Logcat
 ```
 
 The original `Throwable` is passed through to `CustomLogger.log` (not a pre-stringified stack trace).
@@ -409,128 +372,61 @@ On Android the facade registers a sink that writes to Logcat: the caller's tag b
 
 ## Platform Support Matrix
 
-| Feature | Android | iOS |
-|---------|---------|-----|
-| OneTime Tasks | ✅ WorkManager | ✅ BGTaskScheduler |
-| Periodic Tasks | ✅ 15min minimum | ✅ Re-schedules |
-| Exact Alarms | ✅ `AlarmManager` | ⚠️ Best-effort — notification only by default, code doesn't run unless tapped (`ExactAlarmIOSBehavior`, see `docs/iOS-EXACT-ALARM-GUIDE.md`) |
-| Task Chains | ✅ Continuation API | ✅ Custom queue |
-| Constraints (Network, Charging) | ✅ Full support | ✅ Basic support |
-| ContentUri Triggers | ✅ Supported | ❌ Android only |
-| Battery/Storage Triggers | ✅ Supported | ❌ Android only |
+| Feature | Android | JVM (Desktop) |
+|---------|---------|----------------|
+| OneTime Tasks | OK WorkManager | OK in-process timer |
+| Periodic Tasks | OK 15min minimum | OK in-process timer |
+| Exact Alarms | OK `AlarmManager` | Best effort - an in-process timer, no OS alarm service |
+| Task Chains | OK Continuation API | OK in-process chain runner |
+| Constraints (Network, Charging) | OK Full support | Partial - see the JVM backend capability table |
+| ContentUri Triggers | OK Supported | Android only |
+| Battery/Storage Triggers | OK Supported | Android only |
+| Device Idle | OK Supported | Android only |
 | Device Idle | ✅ Supported | ❌ Android only |
 
-## ⚠️ Important iOS Limitations
+## JVM Desktop Limitations
 
-### Opportunistic Scheduling
+The JVM backend runs **inside your own process**. It is not an operating-system
+scheduler, and it makes no promises that only an OS scheduler can keep:
 
-iOS background tasks are **opportunistic**, not guaranteed:
+- **No OS-managed scheduling**: the backend arms its own timers. Nothing wakes the
+  process to run a task later.
+- **No process-death survival**: a task that was armed and then lost with the process
+  never runs.
+- **No OS-managed background transfer**: the HTTP workers are ordinary calls.
+- **Best-effort timing**: an "exact" trigger is an in-process timer, so the delay
+  grows when the JVM is busy.
+- **Good for**: desktop tools, local services and CI - places where the process is
+  alive and the work is worth doing soon.
 
-- ❌ **No guarantees**: iOS decides when (or if) to run tasks based on:
-  - Device usage patterns
-  - Battery level
-  - Network availability
-  - Thermal state
-  - User engagement with your app
-
-- ⏰ **Timing is unpredictable**: Even if you schedule a task for "15 minutes from now", iOS may:
-  - Delay it for hours
-  - Never run it if the user rarely opens your app
-  - Bundle it with other tasks for efficiency
-
-- 🔋 **System prioritizes battery**: Background execution is severely limited to preserve battery life
-
-- 📱 **Best effort, not guaranteed**: Unlike Android's WorkManager which provides deterministic guarantees, iOS BGTaskScheduler is best-effort only
-
-### Platform Reliability Comparison
-
-| Aspect | Android (WorkManager) | iOS (BGTaskScheduler) |
-|--------|----------------------|----------------------|
-| **Scheduling** | Deterministic | Opportunistic |
-| **Reliability** | High (guaranteed execution) | Low (system-dependent) |
-| **Timing** | Predictable (within constraints) | Unpredictable |
-| **Use Case** | Critical operations ✅ | Nice-to-have operations only ⚠️ |
-
-### Best Practices for iOS
-
-❌ **DO NOT** rely on iOS background tasks for:
-- Time-critical operations
-- User-facing features that must complete
-- Financial transactions or important data sync
-- Anything that affects app functionality
-
-✅ **DO** use iOS background tasks for:
-- Opportunistic cache updates
-- Pre-fetching content
-- Non-critical sync operations
-- Nice-to-have optimizations
-
-✅ **Alternative strategies for critical operations**:
-- **Server-side scheduling**: Push notifications to trigger foreground work
-- **User-initiated**: Prompt user to keep app open for important operations
-- **Hybrid approach**: Use background tasks as optimization, but handle failures gracefully
-
-### Example: Handling iOS Uncertainty
+### Example: Handling JVM Uncertainty
 
 ```kotlin
-// ❌ BAD: Expecting iOS to reliably sync data
+// BAD: relying on a scheduled task to run after the desktop app is closed
 scheduler.enqueue(
     id = "critical-sync",
     trigger = TaskTrigger.Periodic(intervalMs = 900_000),
     workerClassName = "SyncWorker"
 )
-// User may lose data if iOS never runs this!
 
-// ✅ GOOD: Opportunistic optimization + fallback
-// 1. Schedule background sync (best effort)
-scheduler.enqueue(
-    id = "cache-refresh",
-    trigger = TaskTrigger.Periodic(intervalMs = 900_000),
-    workerClassName = "CacheRefreshWorker"
-)
-
-// 2. Always sync on app launch (guaranteed)
+// GOOD: do the important work in the foreground, and re-arm the opportunistic one
 class MyApp {
-    override fun onCreate() {
-        viewModelScope.launch {
-            dataRepository.syncNow() // Foreground sync
+    fun onStart() {
+        scope.launch {
+            repository.syncNow()
+            scheduler.enqueue(
+                id = "cache-refresh",
+                trigger = TaskTrigger.Periodic(intervalMs = 900_000),
+                workerClassName = "CacheRefreshWorker"
+            )
         }
     }
 }
-
-// 3. Notify user if critical operation needed
-if (hasPendingImportantData) {
-    showNotification("Please open app to complete sync")
-}
 ```
+
+See [docs/jvm-backend.md](../docs/jvm-backend.md) for the full capability table.
 
 ---
-
-## iOS Specific
-
-### Timeout Protection
-
-- **Single tasks**: 25 seconds (BGAppRefreshTask)
-- **Heavy tasks**: 55 seconds (BGProcessingTask)
-- **Chain tasks**: 20 seconds per task, 50s total
-
-### Info.plist Configuration
-
-```xml
-<key>BGTaskSchedulerPermittedIdentifiers</key>
-<array>
-    <string>kmp_chain_executor_task</string>
-    <string>your-task-id</string>
-</array>
-```
-
-### Batch Processing
-
-iOS processes up to 3 chains per BGTask invocation:
-
-```swift
-chainExecutor.executeChainsInBatch(maxChains: 3, totalTimeoutMs: 50_000)
-```
 
 ## Android Specific
 
@@ -549,14 +445,13 @@ android {
 
 `TaskTrigger.Exact` works out of the box via `AlarmManager.setExactAndAllowWhileIdle` — no
 subclassing needed. Requires the `SCHEDULE_EXACT_ALARM` permission on Android 12+ (see
-`docs/platform-setup.md`). On iOS, the same trigger is best-effort only — see
-`docs/iOS-EXACT-ALARM-GUIDE.md`.
+`docs/platform-setup.md`). On the JVM backend the same trigger is an in-process
+timer — best effort only, and it stops when the process exits.
 
 ## Requirements
 
 - **Kotlin**: 2.1.21+
 - **Android**: API 26+ (Android 8.0)
-- **iOS**: 13.0+
 
 ## Documentation
 
@@ -584,7 +479,7 @@ limitations under the License.
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+Contributions are welcome! Please read [CONTRIBUTING.md](../CONTRIBUTING.md) first.
 
 ## Support
 

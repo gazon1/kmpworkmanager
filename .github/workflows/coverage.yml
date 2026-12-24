@@ -18,14 +18,14 @@ on:
       - '.mailmap'
   workflow_dispatch:
 
-# This job runs on macOS. Without this, two merges in quick succession stack two full runs.
+# This job runs on Linux. Without this, two merges in quick succession stack two full runs.
 concurrency:
   group: coverage-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   coverage:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6

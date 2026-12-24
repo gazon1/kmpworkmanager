@@ -5,7 +5,7 @@ import androidx.compose.runtime.Composable
 /**
  * Expected function declaration for managing the 'Exact Alarm' permission state in a Compose context.
  * This is primarily relevant for Android 12+ where this permission is separate from basic notifications.
- * iOS implementation will likely default to true/granted as it uses local notifications.
+ * The JVM desktop implementation defaults to true/granted — it has no OS permission gate.
  *
  * @return ExactAlarmPermissionState containing the current status and request function.
  */

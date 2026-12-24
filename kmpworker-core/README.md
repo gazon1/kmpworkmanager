@@ -9,7 +9,7 @@ Declare the Core dependency in a JVM project.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-core:3.5.0")
+    implementation("dev.brewkits:kmpworkmanager-core:4.0.0")
 }
 ```
 
@@ -64,10 +64,11 @@ through the Android artifact. Core uses the portable `BackendRuntime` entry poin
 and `BackendConfiguration` plus an optional explicit logger/event store.
 
 The previous `Constraints.exactAlarmIOSBehavior` constructor/property and
-`BackendConfiguration.minFreeDiskSpaceBytes` cannot appear in Core. This is a breaking
-facade migration for the next major release. The Android facade retains the
-existing `KmpWorkManagerConfig` constructor, and portable Android constraints
-retain their meaning. The existing tolerant JSON configuration ignores the former iOS
-setting in persisted JSON. The legacy iOS sources and API snapshots are retained
-for the retirement work tracked by #27–#29. They are excluded from the active build
-graph because Core has no Native variant.
+`BackendConfiguration.minFreeDiskSpaceBytes` constructor/property were removed in 4.0.0:
+both settings were iOS-only, and the Core contract does not carry platform-specific
+policy. Recompile consumers against the new artifacts and drop those arguments when
+creating or copying constraints and backend configuration.
+
+The Android facade retains the existing `KmpWorkManagerConfig` constructor, and the
+portable Android constraints retain their meaning. The legacy iOS sources and API
+snapshots were retired together with the 4.0.0 platform change.

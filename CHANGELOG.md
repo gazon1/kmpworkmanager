@@ -5,6 +5,57 @@ All notable changes to KMP WorkManager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-23
+
+**BREAKING: the iOS backend is removed. The supported platforms are Android and JVM
+(Desktop) only.** 3.5.0 is the last iOS-compatible release. See
+[`docs/MIGRATION_V4.0.0.md`](docs/MIGRATION_V4.0.0.md) for the migration path and
+[`docs/release-notes/v4.0.0-RELEASE-NOTES.md`](docs/release-notes/v4.0.0-RELEASE-NOTES.md)
+for the release notes.
+
+### Added
+
+- New `kmpworker-core` artifact (`dev.brewkits:kmpworkmanager-core`) holding the
+  platform-neutral SPI, the shared domain model and the runtime. The platform artifacts
+  depend on it; Core depends on nothing platform-specific.
+- New `kmpworker-jvm` artifact (`dev.brewkits:kmpworkmanager-jvm`): a first-party,
+  in-process JVM Desktop backend with a `JvmTaskScheduler` facade over the shared SPI.
+- `kmpworker-http` now publishes a JVM variant backed by the OkHttp/Ktor JVM engine.
+- `composeApp` gained a Compose Desktop (`jvm()`) target that runs on the JVM backend.
+- Platform boundary guard `verifySupportedPlatforms` (with negative and positive
+  regression fixtures) fails the build when an Apple or Kotlin/Native dependency leaks
+  into the platform-neutral or supported artifacts.
+- `docs/future-backends/ios-backend-guide.md`: the contract, capability-mapping template
+  and production-readiness gate for a future, independent iOS backend.
+- `samples/ksp-consumer`: a standalone consumer build that compiles the published KSP
+  processor for both the JVM and the Android target and asserts the generated factories
+  resolve the annotated workers.
+
+### Changed
+
+- The published artifacts target **Android and JVM only**. Every module ships an explicit
+  Android/JVM variant; no Apple variant is published any more.
+- CI is Linux-only and authoritative for the supported matrix: Core, JVM, Android
+  unit/Robolectric/instrumented tests, HTTP, KSP consumer compilation, Compose Desktop and
+  the external consumer samples all run on `ubuntu-latest`.
+- The KSP processor now resolves the `@Worker` annotation by its qualified name, so a
+  consumer that has to alias the annotation (`import ...annotations.Worker as
+  WorkerAnnotation`) no longer fails the build.
+
+### Removed
+
+- **BREAKING** All iOS targets (`iosX64`, `iosArm64`, `iosSimulatorArm64`), the Kotlin/Native
+  framework export, the `iosMain`/`iosTest` source sets and the `iosApp/` Xcode project.
+- **BREAKING** The iOS-specific public API: `IosWorker`, `IosWorkerFactory`,
+  `IosWorkerFactoryGenerated`, `IosBackgroundTaskHandler`, the BGTaskScheduler registration
+  helpers, `IosLiveActivityBridge` and the App Group storage configuration.
+- **BREAKING** The iOS HTTP implementation: the Darwin Ktor engine, the iOS TLS-pinning
+  implementation and the background `URLSession` download/upload workers.
+- **BREAKING** `Constraints.exactAlarmIOSBehavior` and `BackendConfiguration.minFreeDiskSpaceBytes`
+  - both were excluded from the portable Core API.
+- **BREAKING** `FileCompressionConfig.allowIosUncompressedFallback` - the flag only ever
+  affected the removed iOS compression implementation and was ignored everywhere else.
+
 ## [3.5.0] - 2026-09-10
 
 ### Added
@@ -401,7 +452,7 @@ storage seam:
   the scheduler in more than one process against the same container — `ChainJobRegistry`, the
   progress-flush debounce buffer, and the dynamic queue's size counters are in-memory and
   process-local; exactly one process may run the scheduler, others must be read-only. See
-  [`docs/IOS_APP_GROUP_STORAGE.md`](docs/IOS_APP_GROUP_STORAGE.md) for the full contract,
+  `docs/IOS_APP_GROUP_STORAGE.md` (removed in 4.0.0) for the full contract,
   including what's explicitly out of scope (live cross-process notifications).
 - Also note: `BackgroundDownloadStateStore` (the completion-tracking store for background
   URLSession transfers) is **not** affected by `appGroupIdentifier` — it always writes to the

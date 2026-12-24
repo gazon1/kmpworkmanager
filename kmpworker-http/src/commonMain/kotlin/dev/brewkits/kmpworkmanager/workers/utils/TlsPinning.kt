@@ -36,8 +36,8 @@ import kotlin.concurrent.Volatile
  * Reaching the pinned host is also the only way to find out the pins are wrong, so verify
  * against a build that actually performs a request before shipping.
  *
- * @property hostname Host to pin, e.g. `api.example.com`. Matched exactly on iOS; on Android
- *   OkHttp additionally supports a `*.` wildcard prefix.
+ * @property hostname Host to pin, e.g. `api.example.com`. Matched exactly; OkHttp
+ *   additionally supports a `*.` wildcard prefix.
  * @property sha256Pins One or more `sha256/BASE64` pins. Any single match accepts the chain.
  */
 public data class CertificatePin(

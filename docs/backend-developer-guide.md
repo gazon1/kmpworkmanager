@@ -30,8 +30,9 @@ same version, under the group `dev.brewkits`.
 | Testing artifact | `dev.brewkits:kmpworkmanager-testing` | `kmpworker-testing` | The reusable, capability-aware conformance suite (this guide, section 8). Test-only. |
 
 There is also the legacy test-double artifact `dev.brewkits:kmpworker-testing` (module
-`kmpworker-testing-android`): `FakeBackgroundTaskScheduler` for code that talks to the old Android
-facade API. It is unrelated to the conformance suite and it is not needed by a backend author.
+`kmpworker-testing-android`, published for Android and for the JVM): `FakeBackgroundTaskScheduler`
+for code that talks to the old Android facade API. It is unrelated to the conformance suite and it
+is not needed by a backend author.
 
 ### Minimal dependency snippets
 
@@ -41,7 +42,7 @@ An **Android application** that uses the built-in Android backend:
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager:3.5.0")
+    implementation("dev.brewkits:kmpworkmanager:4.0.0")
 }
 ```
 
@@ -51,7 +52,7 @@ A **JVM Desktop application** that uses the built-in in-process JVM backend:
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:3.5.0")
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
 }
 ```
 
@@ -62,10 +63,10 @@ A **third-party backend author** - the backend is a library of its own that Core
 ```kotlin
 dependencies {
     // The backend implementation itself.
-    api("dev.brewkits:kmpworkmanager-core:3.5.0")
+    api("dev.brewkits:kmpworkmanager-core:4.0.0")
 
     // Test-only: the reusable conformance suite.
-    testImplementation("dev.brewkits:kmpworkmanager-testing:3.5.0")
+    testImplementation("dev.brewkits:kmpworkmanager-testing:4.0.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```
@@ -81,7 +82,7 @@ dependencies {
 ### Version alignment and compatibility
 
 Every artifact of a release carries the same version (`VERSION_NAME` in `gradle.properties`,
-`3.5.0` at the time of writing). Core validates the SPI major version of every backend it
+`4.0.0` at the time of writing). Core validates the SPI major version of every backend it
 starts: `BackendDescriptor.spiMajor` must equal `BACKEND_SPI_MAJOR` (currently `1`), otherwise
 the runtime refuses the backend with an `IllegalStateException`. A backend that declares a
 different SPI major is not compatible with that Core release - bump the backend, not the
@@ -588,7 +589,7 @@ of this repository are not released. Do not market multi-process support.
 
 ```kotlin
 dependencies {
-    testImplementation("dev.brewkits:kmpworkmanager-testing:3.5.0")
+    testImplementation("dev.brewkits:kmpworkmanager-testing:4.0.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```

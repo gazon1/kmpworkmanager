@@ -181,8 +181,7 @@ abstract class BaseKmpWorker : CoroutineWorker {
             // InputMerger (P1-D): when this step opted in via TaskRequest.mergeOutputFromPreviousStep,
             // the prerequisite step's WorkerResult.Success.data has been carried here by
             // WorkManager's default OverwritingInputMerger under KEY_STEP_OUTPUT. Merge it into
-            // the task's own inputJson using the shared ChainInputMerger so the result is
-            // byte-identical to what iOS's ChainExecutor produces for the same pair of values.
+            // the task's own inputJson using the shared ChainInputMerger.
             //
             // Absent output (previous worker returned data = null, or this is the first step)
             // leaves inputJson untouched rather than blanking it.
@@ -315,8 +314,8 @@ abstract class BaseKmpWorker : CoroutineWorker {
                     // Semantics: maxRetries=N → at most N+1 total runs (1 initial + N retries).
                     // runAttemptCount is 0-based, so retries are exhausted once runAttemptCount >= N.
                     // Absent key → -1 → uncapped (back-compat with existing WorkRequests).
-                    // Mirrors iOS DynamicTaskDispatcher.handleOneTimeResult (effectiveCap = 1 +
-                    // maxRetries) and the attemptCap ceiling used by the WorkerResult.Retry branch below.
+                    // The same effectiveCap = 1 + maxRetries formula as the attemptCap ceiling
+                    // used by the WorkerResult.Retry branch below.
                     val maxRetries = inputData.getInt(NativeTaskScheduler.KEY_MAX_RETRIES, -1)
                     val retriesExhausted = maxRetries in 0..runAttemptCount
                     val willRetry = result.shouldRetry && !retriesExhausted
@@ -346,7 +345,7 @@ abstract class BaseKmpWorker : CoroutineWorker {
 
                     // Honor attemptCap as a hard ceiling. runAttemptCount is 0-based, so
                     // attemptCap=3 means we accept runs 0, 1, 2 — retry only if (runAttemptCount + 1) < cap.
-                    // Precedence mirrors iOS handleOneTimeResult: the per-result attemptCap wins;
+                    // Precedence: the per-result attemptCap wins;
                     // otherwise fall back to Constraints.maxRetries (N retries → cap of N+1 total
                     // runs) stamped into inputData; otherwise uncapped (WorkManager quota governs).
                     val cap = result.attemptCap ?: run {
@@ -498,9 +497,8 @@ abstract class BaseKmpWorker : CoroutineWorker {
                                 // enqueueChain's KEY_CHAIN_ID stamp); falls back to this
                                 // WorkRequest's own WorkManager-assigned id for standalone tasks,
                                 // matching ExecutionRecord.chainId's documented "or auto-generated"
-                                // fallback. NOTE: unlike iOS's ChainExecutor, which writes one
-                                // aggregate record per chain, Android's WorkManager runs each chain
-                                // step through this class independently — so a multi-step chain on
+                                // fallback. NOTE: Android's WorkManager runs each chain step
+                                // through this class independently — so a multi-step chain on
                                 // Android produces one ExecutionRecord per step, all sharing the
                                 // same chainId, rather than a single record for the whole chain.
                                 chainId = chainId ?: id.toString(),

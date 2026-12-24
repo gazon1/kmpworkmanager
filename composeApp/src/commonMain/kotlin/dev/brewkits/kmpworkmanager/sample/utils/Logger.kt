@@ -14,9 +14,8 @@ import dev.brewkits.kmpworkmanager.sample.logs.LogStoreBridge
  * [dev.brewkits.kmpworkmanager.sample.logs.LogStore] keep working unchanged. The previous
  * hand-written expect/actual platform logger and per-log coroutine launch were removed:
  *
- *  - Kermit's [platformLogWriter] handles normal platform output (Logcat on Android, the
- *    unified logging system on iOS). iOS log text is passed to os_log as data, so `%` in
- *    messages is emitted literally rather than interpreted as a format string.
+ *  - Kermit's [platformLogWriter] handles normal platform output (Logcat on Android, stdout
+ *    on the JVM desktop target).
  *  - [LogStoreBridge] is a Kermit [co.touchlab.kermit.LogWriter] that forwards every record to
  *    the in-app [dev.brewkits.kmpworkmanager.sample.logs.LogStore] through a bounded, ordered
  *    queue with an explicit lifecycle.

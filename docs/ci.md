@@ -28,10 +28,15 @@ pull request number, so one pull request never cancels the checks of another.
 | Check name (as it appears in the GitHub UI) | Job | What it proves |
 |---|---|---|
 | `Common + KSP unit tests` | `common-tests` | Core, facade, HTTP, testing, JVM backend and conformance-suite checks plus the KSP processor tests. |
+| `HTTP JVM tests` | `http-jvm-tests` | The HTTP module on the plain JVM (OkHttp) engine: streaming, cancellation, timeouts, TLS mapping and partial-file cleanup. |
+| `KSP consumer compilation` | `ksp-consumer` | A standalone consumer compiles against the staged KSP processor and the generated worker factories resolve. |
+| `Compose Desktop build` | `compose-desktop` | The Compose demo still compiles for the JVM Desktop target. |
+| `Platform dependency boundary` | `platform-boundary` | No Apple / Kotlin-Native dependency leaks into the supported Android + JVM artifacts (Core, facade, HTTP, JVM backend, test doubles, conformance suite). |
 | `Published Core backend sample and conformance suite` | `external-backend` | The standalone consumer of #11 resolves the **staged** Core and testing artifacts and runs its own tests plus the published conformance suite - with `ANDROID_HOME` and `ANDROID_SDK_ROOT` unset. |
 | `Published JVM backend sample` | `jvm-backend` | The standalone JVM backend consumer of the staged publication. |
 | `Static analysis (detekt + binary compatibility)` | `static-analysis` | detekt and the binary-compatibility validator for every published module, plus the Android facade publication boundary check. |
 | `Publication verification (staged metadata)` | `publication-verification` | Every published artifact is staged and checked: coordinates, variants, Gradle module metadata and the dependency boundary. A missing artifact fails the job. |
+| `Release version rules` | `release-tooling` | The release script computes the next version and rejects an illegal one. |
 | `Android unit tests` | `android-unit-tests` | The Android facade and the HTTP module in their debug and release unit-test (Robolectric) variants. |
 | `Android instrumented (API 28)` ... `Android instrumented (API 35)` | `android-instrumented-tests` | The instrumented tests of the facade and of the demo app on the supported API levels (28, 30, 33, 35) on the Linux emulator with KVM. |
 | `Android instrumented tests (all API levels)` | `android-instrumented-gate` | A **stable** aggregate over the emulator matrix - it succeeds only when every API level passed. |
@@ -80,6 +85,9 @@ required check that no longer exists blocks every pull request. The stable aggre
     :kmpworker-testing-android:check :kmpworker-testing:check :kmpworker-jvm:check \
     -x :kmpworker:connectedAndroidTest -x :kmpworker-http:connectedAndroidTest
 ./gradlew :kmpworker-ksp:test
+./gradlew :kmpworker-http:jvmTest
+./gradlew verifySupportedPlatforms
+scripts/test-release-version.sh
 ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt :kmpworker-ksp:detekt \
     :kmpworker-annotations:detekt :kmpworker-testing-android:detekt \
     :kmpworker-testing:detekt :kmpworker-jvm:detekt

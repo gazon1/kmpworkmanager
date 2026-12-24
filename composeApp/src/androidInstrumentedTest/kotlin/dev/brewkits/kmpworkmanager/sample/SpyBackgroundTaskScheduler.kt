@@ -12,7 +12,7 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 /**
  * A [BackgroundTaskScheduler] that records every call instead of touching WorkManager —
  * used by UI tests that need to assert *what* the UI asked the scheduler to do (id,
- * trigger, constraints, tags) without a real WorkManager/BGTaskScheduler round-trip.
+ * trigger, constraints, tags) without a real WorkManager round-trip.
  *
  * Distinct from [dev.brewkits.kmpworkmanager.sample.FakeBackgroundTaskScheduler] (which is
  * silent, for previews) — this one is a test spy with assertable call history.
