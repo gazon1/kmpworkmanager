@@ -454,8 +454,8 @@ internal class MetadataWriteGate(
  *   same: the **ambiguous** result of a commit, which an exception does not disprove;
  * - blocking - the write waits: the process stays between the two writes, until it is killed.
  *
- * The gate holds **one** write: the first write of the work item that reaches it. The writes
- * after it pass, so that the same gate can serve the repair of a failed cancellation.
+ * By default the gate intercepts the first matching write and lets repair writes pass.
+ * A test can intercept every matching write to keep storage unavailable through the repair.
  */
 internal class MetadataStateGate(
     private val delegate: DataSource,
@@ -481,6 +481,9 @@ internal class MetadataStateGate(
     /** Only the write of this work id is intercepted; `null` intercepts every write. */
     @Volatile
     var workId: String? = null
+
+    @Volatile
+    var interceptEveryWrite: Boolean = false
 
     private val reached = CountDownLatch(1)
     private val release = CountDownLatch(1)
@@ -571,7 +574,7 @@ internal class MetadataStateGate(
                 "executeUpdate" -> {
                     val target = workId
                     if ((target == null || bound.toString() == target) &&
-                        intercepted.getAndIncrement() == 0
+                        (interceptEveryWrite || intercepted.getAndIncrement() == 0)
                     ) {
                         write.intercepted = true
                         reached.countDown()

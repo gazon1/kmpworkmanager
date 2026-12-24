@@ -1424,6 +1424,63 @@ class DurableStorageFailureTest {
             assertEquals(0, host.countOf("work-1"), "a worker ran for the cancelled work item")
         }
 
+    @Test
+    fun `startup marks work unresolved when every cancellation metadata write fails`() = runBlocking {
+        val host = RecordingHost()
+        val backend = backendWithStateGate()
+        backend.start(host)
+        backend.enqueue(
+            oneTime("work-1", delayMillis = 60_000, inputJson = "{\"v\":1}", tags = setOf("queued"))
+        ).value()
+        assertEquals("{\"v\":1}", payloadOf(assertNotNull(rowOf("work-1"))).inputJson)
+        val original = assertNotNull(store.metaOf("work-1"))
+        store.transaction { connection ->
+            store.updateMeta(
+                connection,
+                original.workId,
+                original.state,
+                error = "previous attempt failed",
+                now = original.updatedAt
+            )
+        }
+        val queued = assertNotNull(store.metaOf("work-1"))
+
+        stateGate.workId = "work-1"
+        stateGate.failure = MetadataStateGate.Failure.STATEMENT
+        stateGate.interceptEveryWrite = true
+        stateGate.enabled = true
+
+        val failure = assertIs<BackendResult.Failure>(backend.cancel("work-1"))
+        val cause = assertIs<SQLException>(failure.cause)
+        assertEquals("injected failure at the state of the work item", cause.message)
+        assertNull(rowOf("work-1"))
+        assertEquals(DurableWorkState.ENQUEUED, queued.state)
+        assertEquals(queued, store.metaOf("work-1"))
+        assertEquals(0, host.countOf("work-1"))
+        backend.close()
+
+        stateGate.enabled = false
+        val restarted = backendWithStateGate()
+        restarted.start(host)
+
+        val recovered = assertNotNull(store.metaOf("work-1"))
+        assertEquals(DurableWorkState.UNRESOLVED, recovered.state)
+        val diagnostic = restarted.unresolvedWork().single { it.workId == "work-1" }
+        assertTrue(diagnostic.reason.contains("registration of the work item is gone"))
+        assertEquals(diagnostic.reason, recovered.unresolvedReason)
+        assertEquals(queued.workerKey, recovered.workerKey)
+        assertEquals(queued.payloadVersion, recovered.payloadVersion)
+        assertEquals("previous attempt failed", recovered.lastError)
+        assertEquals(listOf("work-1"), store.workIdsByTag("queued"))
+        assertNull(rowOf("work-1"))
+
+        restarted.enqueue(oneTime("work-2")).value()
+        awaitCondition(description = "the restarted scheduler to execute new work") {
+            host.countOf("work-2") == 1
+        }
+        assertEquals(0, host.countOf("work-1"))
+    }
+
     /**
      * The result of the commit of a write is ambiguous: an exception does not prove that the
      * commit did not happen.

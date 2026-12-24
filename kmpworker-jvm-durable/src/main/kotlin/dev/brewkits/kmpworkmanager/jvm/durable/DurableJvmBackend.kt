@@ -850,8 +850,9 @@ class DurableJvmBackend(
      * Writes the cancelled state of a work item whose row of the scheduler is already gone.
      *
      * The write may fail as well - and then the metadata still claims that the work item is
-     * queued. The failure is a diagnostic: the caller is told about the failure of the
-     * cancellation, and the recovery settles the state of the work item on the next start.
+     * queued. The caller receives the cancellation failure. Once storage is writable again,
+     * startup reconciliation marks the orphaned metadata as unresolved and records the reason.
+     * The original payload was stored in the deleted scheduler row and is unavailable to recovery.
      */
     private fun settleStateOfUnregisteredWorkItem(id: String) {
         val settled = runCatching { writeCancelledState(id) }
