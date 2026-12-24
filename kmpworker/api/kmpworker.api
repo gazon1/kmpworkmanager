@@ -204,6 +204,10 @@ public abstract interface class dev/brewkits/kmpworkmanager/background/domain/An
 	public abstract fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/AndroidWorker;
 }
 
+public final class dev/brewkits/kmpworkmanager/background/domain/AndroidWorkerFactory$DefaultImpls {
+	public static fun supportedWorkerKeys (Ldev/brewkits/kmpworkmanager/background/domain/AndroidWorkerFactory;)Ljava/util/Set;
+}
+
 public final class dev/brewkits/kmpworkmanager/persistence/AndroidEventStore : dev/brewkits/kmpworkmanager/persistence/EventStore {
 	public fun <init> (Landroid/content/Context;Ldev/brewkits/kmpworkmanager/persistence/EventStoreConfig;)V
 	public synthetic fun <init> (Landroid/content/Context;Ldev/brewkits/kmpworkmanager/persistence/EventStoreConfig;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
@@ -257,11 +261,13 @@ public final class dev/brewkits/kmpworkmanager/workers/BuiltinWorkerRegistry : d
 	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/workers/BuiltinWorkerRegistry;
 	public fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
 	public final fun listWorkers ()Ljava/util/List;
+	public fun supportedWorkerKeys ()Ljava/util/Set;
 }
 
 public final class dev/brewkits/kmpworkmanager/workers/CompositeWorkerFactory : dev/brewkits/kmpworkmanager/background/domain/WorkerFactory {
 	public fun <init> ([Ldev/brewkits/kmpworkmanager/background/domain/WorkerFactory;)V
 	public fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
+	public fun supportedWorkerKeys ()Ljava/util/Set;
 }
 
 public final class dev/brewkits/kmpworkmanager/workers/builtins/FileCompressionWorker : dev/brewkits/kmpworkmanager/background/domain/Worker {

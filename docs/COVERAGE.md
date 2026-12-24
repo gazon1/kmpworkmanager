@@ -34,7 +34,7 @@ where they are until the backend's own baseline is taken.
 | `kmpworker-http` | 105 | 77.5% measured, **≥ 74%** (CI-enforced floor) | Kover |
 | `kmpworker` — `commonMain` | 485 | included in the Kover figures above | Kover, via the JVM/Android target |
 | `kmpworker-ksp` | 29 | not measured | — |
-| `kmpworker-testing` | 8 | not measured | — |
+| `kmpworker-testing-android` | 8 | not measured | — |
 
 The floors are declared in each module's `build.gradle.kts` (`kover { reports { verify { rule
 { minBound(...) } } } }`) and enforced by `koverVerify`, which runs as part of `./gradlew

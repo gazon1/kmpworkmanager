@@ -348,21 +348,19 @@ class UnsupportedSemanticsTest {
             BackendCapability.EXECUTION_HISTORY,
             BackendCapability.TASK_CHAINS,
             BackendCapability.CHAIN_PROGRESS,
+            BackendCapability.IMMEDIATE_EXECUTION,
             // The observation of one execution is an operation: a backend that cannot report
             // it says so instead of resolving every wait with a made-up answer.
             BackendCapability.EXECUTION_OUTCOME_OBSERVATION
         )
-        // Backend behaviour claims: they describe what the backend guarantees, not a request
-        // field the runtime can gate. IMMEDIATE_EXECUTION in particular is not a gate: a plain
-        // one-time task without a delay is not an "immediate execution" request.
+        // These claims describe backend behavior outside the ordinary task request.
         val behaviourOnly = setOf(
             // A calendar recurrence is a backend behaviour claim as well: no request field
             // of the SPI v1 model produces it.
             BackendCapability.CALENDAR_RECURRENCE,
             BackendCapability.PERSISTENT_SCHEDULE,
             BackendCapability.PROCESS_DEATH_RECOVERY,
-            BackendCapability.BOOT_RECOVERY,
-            BackendCapability.IMMEDIATE_EXECUTION
+            BackendCapability.BOOT_RECOVERY
         )
 
         assertEquals(

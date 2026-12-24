@@ -48,5 +48,6 @@ fun RejectionReason.toRunNowRejection(): RunNowRejection = when (this) {
     RejectionReason.OS_POLICY,
     RejectionReason.QUOTA,
     RejectionReason.STORAGE_UNAVAILABLE -> RunNowRejection.UNSUPPORTED
-    RejectionReason.UNKNOWN_TASK -> RunNowRejection.INVALID_REQUEST
+    RejectionReason.UNKNOWN_TASK,
+    RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING -> RunNowRejection.INVALID_REQUEST
 }

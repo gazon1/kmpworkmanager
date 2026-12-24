@@ -2,6 +2,7 @@ public final class dev/brewkits/kmpworkmanager/workers/HttpWorkerRegistry : dev/
 	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/workers/HttpWorkerRegistry;
 	public fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
 	public final fun listWorkers ()Ljava/util/List;
+	public fun supportedWorkerKeys ()Ljava/util/Set;
 }
 
 public final class dev/brewkits/kmpworkmanager/workers/builtins/HttpDownloadWorker : dev/brewkits/kmpworkmanager/background/domain/Worker {

@@ -33,6 +33,16 @@ dependencies {
 }
 ```
 
+The **durable** JVM backend is a separate, opt-in artifact: it persists its registrations in a
+database the caller owns and reconciles them when the application starts again.
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm-durable:4.0.0") // Durable JVM backend
+    implementation("org.xerial:sqlite-jdbc:3.55.0.0") // The consumer supplies the JDBC driver
+}
+```
+
 > **Optional: Koin.** Koin is *not* a dependency of this library. It lives in its own
 > artifact, which is only pulled in when an application asks for it:
 >
@@ -328,6 +338,12 @@ without an Android SDK and without Apple tooling. It is documented as
 [in-process only](docs/jvm-backend.md) - it does not claim OS-managed background transfer
 or process-death survival.
 
+**A durable JVM backend.** `kmpworker-jvm-durable` is the opt-in counterpart: it keeps the
+registrations in a database the **caller** owns, so a schedule survives the process. It is
+**at-least-once, never exactly-once**, it supports **one backend owner per database**, and it
+does not claim OS boot recovery. See [the durable JVM backend](docs/jvm-durable-backend.md)
+and [ADR-003](docs/decisions/2026-12-24-durable-jvm-backend.md).
+
 **Compose Desktop sample.** The sample app now has a `jvm()` target that runs against the
 JVM backend, next to the existing Android app target.
 
@@ -423,8 +439,10 @@ runs on Linux CI - there is no simulator-only or Apple-only test set any more.
 | `kmpworker` androidInstrumentedTest | device / emulator |
 | `kmpworker-http` commonTest / jvmTest | JVM |
 | `kmpworker-jvm` jvmTest | JVM |
+| `kmpworker-jvm-durable` test | JVM (own SQLite file, child processes) |
 | `kmpworker-ksp` test | JVM |
-| `kmpworker-testing` commonTest | JVM |
+| `kmpworker-testing-android` commonTest | JVM |
+| `kmpworker-testing` test (conformance suite) | JVM |
 
 > **Nine of the instrumented tests are diagnostics, not verification.**
 > `ChineseROMCompatibilityTest` inspects the device it runs on - manufacturer,
@@ -474,6 +492,9 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
 | [Koin Integration](docs/koin-integration.md) | Optional Koin adapter - Koin stays out of every other artifact |
+| [Durable JVM Backend](docs/jvm-durable-backend.md) | Opt-in durable JVM backend: [capability table](docs/jvm-durable-backend.md) and [sample](samples/jvm-durable-backend/README.md) |
+| [Backend Developer Guide](docs/backend-developer-guide.md) | How to implement, test and publish your own backend: artifacts, SPI, capability semantics, conformance suite, troubleshooting |
+| [CI](docs/ci.md) | The CI matrix, the required status checks and their local equivalents |
 | [KSP Consumer Sample](samples/ksp-consumer/README.md) | Published KSP processor against a standalone consumer (JVM + Android) |
 | [Future iOS Backend Guide](docs/future-backends/ios-backend-guide.md) | How an independent iOS backend would integrate with the Core SPI (not a supported platform) |
 | [API Reference](docs/api-reference.md) | Full public API |

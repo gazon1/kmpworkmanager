@@ -1,0 +1,14 @@
+# The rules of this module on top of the shared configuration.
+#
+# The conformance suite ships its test classes inside the published artifact, so they live in
+# `src/main/kotlin` - the default exclusions of detekt (which skip the test source sets) do
+# not apply to them. The names of the groups are sentences on purpose: they are the guarantee
+# a group checks, and they show up as the name of the test in every CI log.
+naming:
+  FunctionNaming:
+    active: false
+complexity:
+  # The suite is one class of independent groups: splitting it would spread the contract of
+  # a backend over several files for no gain.
+  LargeClass:
+    active: false

@@ -62,6 +62,20 @@ interface WorkerFactory {
      * Returns a new instance of the worker class, or null if not handled by this factory.
      */
     fun createWorker(workerClassName: String): Worker?
+
+    /**
+     * The worker keys this factory can resolve.
+     *
+     * The set is what lets a backend that recovers persisted work check **before** it runs
+     * anything whether the worker of a registration still exists: a work item whose worker key
+     * was renamed is unresolved work, and a backend reports it instead of running it blindly or
+     * dropping it.
+     *
+     * An empty set means "unknown": the factory does not publish its keys, and a backend then
+     * discovers a missing worker when the first execution fails instead of at startup. The
+     * default keeps every existing factory source-compatible.
+     */
+    fun supportedWorkerKeys(): Set<String> = emptySet()
 }
 
 /**

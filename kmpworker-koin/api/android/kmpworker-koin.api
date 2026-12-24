@@ -3,6 +3,7 @@ public final class dev/brewkits/kmpworkmanager/koin/KoinWorkerFactory : dev/brew
 	public synthetic fun <init> (Lorg/koin/core/Koin;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun createWorker (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/background/domain/Worker;
 	public final fun getKoinInstance ()Lorg/koin/core/Koin;
+	public fun supportedWorkerKeys ()Ljava/util/Set;
 }
 
 public final class dev/brewkits/kmpworkmanager/koin/KoinWorkerFactoryKt {

@@ -36,7 +36,9 @@ val boundaryModules = listOf(
     "kmpworker",
     "kmpworker-http",
     "kmpworker-jvm",
+    "kmpworker-jvm-durable",
     "kmpworker-testing",
+    "kmpworker-testing-android",
     "kmpworker-annotations",
     "kmpworker-ksp",
     "composeApp"
@@ -522,7 +524,7 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
     ),
     // The test doubles: a plain JVM consumer must be able to use them without AndroidX.
     BoundaryClasspath(
-        path = ":kmpworker-testing",
+        path = ":kmpworker-testing-android",
         configuration = "jvmRuntimeClasspath",
         allowAndroidX = false,
         allowAndroidArtifacts = false,
@@ -530,11 +532,32 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         forbiddenModules = androidFacadeCoordinates
     ),
     BoundaryClasspath(
-        path = ":kmpworker-testing",
+        path = ":kmpworker-testing-android",
         configuration = "debugRuntimeClasspath",
         allowAndroidX = true,
         allowAndroidArtifacts = true,
         forbiddenProjects = setOf(":kmpworker")
+    ),
+    // The durable JVM backend: a plain JVM artifact (kotlin("jvm")) that carries the
+    // scheduler engine. It must not drag the Android facade in, and it must not resolve an
+    // Android archive either - the engine is a JDBC library, not an Android one.
+    BoundaryClasspath(
+        path = ":kmpworker-jvm-durable",
+        configuration = "runtimeClasspath",
+        allowAndroidX = false,
+        allowAndroidArtifacts = false,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = androidFacadeCoordinates
+    ),
+    // The reusable conformance suite: a plain JVM artifact that a backend author
+    // depends on, so it must not drag the Android facade into a desktop classpath.
+    BoundaryClasspath(
+        path = ":kmpworker-testing",
+        configuration = "runtimeClasspath",
+        allowAndroidX = false,
+        allowAndroidArtifacts = false,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = androidFacadeCoordinates
     ),
     // The KSP processor: a plain JVM artifact (kotlin("jvm")), never an Android one.
     BoundaryClasspath(
@@ -1005,7 +1028,7 @@ val verifyPlatformBoundarySelfTest by tasks.registering {
             it.path == ":kmpworker-annotations" && it.configuration == "jvmRuntimeClasspath"
         }
         val testingJvmClasspath = boundaryClasspaths.first {
-            it.path == ":kmpworker-testing" && it.configuration == "jvmRuntimeClasspath"
+            it.path == ":kmpworker-testing-android" && it.configuration == "jvmRuntimeClasspath"
         }
         val kspClasspath = boundaryClasspaths.first { it.path == ":kmpworker-ksp" }
         val facadeClasspath = boundaryClasspaths.first { it.path == ":kmpworker" }

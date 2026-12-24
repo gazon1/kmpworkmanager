@@ -9,6 +9,12 @@ dependencies {
 }
 ```
 
+> **A durable variant exists.** `kmpworker-jvm-durable` is a **separate, opt-in** artifact that
+> persists its registrations in a database the caller owns and reconciles them when the
+> application starts again. It implements the same SPI, it does not change this backend, and
+> its guarantees are its own - see [the durable JVM backend](jvm-durable-backend.md) and
+> [ADR-003](decisions/2026-12-24-durable-jvm-backend.md).
+
 ## In-process semantics
 
 **Everything this backend schedules dies with the JVM process.** There is no schedule file, no
@@ -48,7 +54,7 @@ table: an absent capability means the operation is rejected with
 | `EXACT_TIME` | `BEST_EFFORT` | Runs at the requested instant while the process lives; no operating system wakes it. |
 | `WINDOWED` | `BEST_EFFORT` | Runs at the start of the window; the window end acts as the deadline. |
 | `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
-| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | One-time tasks start without waiting for a scheduler tick. |
+| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | `runNow()` can start a registered standalone task. |
 | `EXECUTION_OUTCOME_OBSERVATION` | `BEST_EFFORT` | The outcome of one execution can be awaited while the process lives; the outcomes are gone when it exits. |
 | `FOLLOW_UP_SCHEDULING` | `GUARANTEED` | Exactly one follow-up execution per task identity, started only after the running execution has physically exited. |
 | `TASK_TAGS` | `GUARANTEED` | Tags are held in memory for the lifetime of the process. |
@@ -273,6 +279,8 @@ workflow.
 
 ## See also
 
+- [The durable JVM backend](jvm-durable-backend.md) - the opt-in backend that persists its
+  registrations in a caller-owned database.
 - [Module README](../kmpworker-jvm/README.md) - coordinates, usage, samples.
 - [Core SPI and runtime](../kmpworker-core/README.md) - the contract this backend implements.
 - [SPI ADR](decisions/2026-12-23-platform-backend-spi.md) - why the capability contract exists.
