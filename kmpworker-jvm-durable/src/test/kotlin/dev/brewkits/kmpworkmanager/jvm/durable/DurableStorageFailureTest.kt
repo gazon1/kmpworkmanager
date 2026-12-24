@@ -2,9 +2,13 @@
 package dev.brewkits.kmpworkmanager.jvm.durable
 
 import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import java.io.File
 import java.sql.SQLException
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -12,6 +16,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -156,5 +161,220 @@ class DurableStorageFailureTest {
 
         assertFailsWith<SQLException> { backend.start(RecordingHost()) }
         assertFalse(missing.exists())
+    }
+
+    // ── The registration and the execution of the same work item ───────────────────
+
+    /**
+     * A registration is two writes: the row of the scheduler first, the metadata in its own
+     * transaction. The scheduler polls in between, so it may claim the row and call the
+     * execution handler before the metadata is committed. The execution waits for the
+     * registration: a worker that runs in that window has its side effect without the
+     * bookkeeping that describes it.
+     */
+    @Test
+    fun `a worker does not run before the metadata of its registration is committed`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val metadataAtEntry = AtomicReference<DurableMetaRow?>(null)
+        val host = RecordingHost(onExecute = { request ->
+            metadataAtEntry.set(store.metaOf(request.taskId))
+            dev.brewkits.kmpworkmanager.background.domain.WorkerResult.Success("done")
+        })
+        backend.start(host)
+        gate.enabled = true
+
+        val enqueue = async(Dispatchers.IO) { backend.enqueue(oneTime("work-1")) }
+        try {
+            assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+
+            // The scheduler claimed the registration while its metadata is not written yet.
+            awaitCondition(description = "the scheduler to claim the registration") {
+                store.schedulerRows().any { it.taskInstance == "work-1" && it.picked } ||
+                    host.countOf("work-1") > 0
+            }
+            // The execution reached the boundary of the registration - or it ran the worker
+            // already, which is the defect this test is about.
+            awaitCondition(description = "the execution to reach the registration boundary") {
+                backend.waitingExecutions() > 0 || host.countOf("work-1") > 0
+            }
+            assertEquals(
+                0,
+                host.countOf("work-1"),
+                "the worker ran before the metadata of its registration was committed"
+            )
+        } finally {
+            // The write continues in any case: a failed assertion must not leave the
+            // registration of the test behind.
+            gate.release()
+        }
+        val result = enqueue.await()
+        assertIs<BackendResult.Success<ScheduleReceipt>>(result, "the registration was not a success: $result")
+        awaitCondition(description = "the worker to run") { host.countOf("work-1") == 1 }
+        assertNotNull(
+            metadataAtEntry.get(),
+            "the worker ran without the metadata of its registration"
+        )
+        awaitCondition(description = "the work item to succeed") {
+            store.metaOf("work-1")?.state == DurableWorkState.SUCCEEDED
+        }
+    }
+
+    /**
+     * The registration failed: its metadata was not committed. The execution the scheduler
+     * started in the meantime must not run a worker - the work item has no bookkeeping, and
+     * the registration that was compensated away must not run either.
+     */
+    @Test
+    fun `a registration whose metadata commit fails does not run its worker`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+        gate.failTheWrite = true
+
+        val enqueue = async(Dispatchers.IO) { backend.enqueue(oneTime("work-1")) }
+        try {
+            assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+            awaitCondition(description = "the scheduler to claim the registration") {
+                store.schedulerRows().any { it.taskInstance == "work-1" && it.picked } ||
+                    host.countOf("work-1") > 0
+            }
+            // The execution reached the boundary of the registration - or it ran the worker
+            // already, which is the defect this test is about.
+            awaitCondition(description = "the execution to reach the registration boundary") {
+                backend.waitingExecutions() > 0 || host.countOf("work-1") > 0
+            }
+        } finally {
+            gate.release()
+        }
+        val result = enqueue.await()
+        assertIs<BackendResult.Failure>(result, "the failed registration was a success: $result")
+        awaitCondition(description = "the execution to leave the registration boundary") {
+            backend.waitingExecutions() == 0
+        }
+        assertEquals(
+            0,
+            host.countOf("work-1"),
+            "the worker ran although the registration of its work item did not commit"
+        )
+        awaitCondition(description = "the registration to be removed") {
+            store.schedulerRows().none { it.taskInstance == "work-1" }
+        }
+        assertEquals(
+            DurableWorkState.UNRESOLVED,
+            store.metaOf("work-1")?.state,
+            "the failed registration did not leave a diagnostic"
+        )
+
+        // The coordination is released: the next registration of the same work id runs.
+        gate.enabled = false
+        gate.failTheWrite = false
+        val next = backend.enqueue(oneTime("work-1"))
+        assertIs<BackendResult.Success<ScheduleReceipt>>(next, "the registration after the failed one failed: $next")
+        awaitCondition(description = "the worker to run") { host.countOf("work-1") == 1 }
+    }
+
+    /**
+     * The coordination is per work id: the registration of one work item does not hold the
+     * registration of another one.
+     */
+    @Test
+    fun `a pending registration does not hold the registration of another work id`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+
+        val enqueue = async(Dispatchers.IO) { backend.enqueue(oneTime("work-1")) }
+        try {
+            assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+            // The execution reached the boundary of the registration - or it ran the worker
+            // already, which is the defect this test is about.
+            awaitCondition(description = "the execution to reach the registration boundary") {
+                backend.waitingExecutions() > 0 || host.countOf("work-1") > 0
+            }
+            assertEquals(0, host.countOf("work-1"), "the worker of the pending work id ran")
+
+            // Another work id registers and runs while the first registration is pending.
+            val other = backend.enqueue(oneTime("work-2"))
+            assertIs<BackendResult.Success<ScheduleReceipt>>(other, "the other registration was blocked: $other")
+            awaitCondition(description = "the worker of the other work id to run") {
+                host.countOf("work-2") == 1
+            }
+        } finally {
+            gate.release()
+        }
+        val result = enqueue.await()
+        assertIs<BackendResult.Success<ScheduleReceipt>>(result)
+        awaitCondition(description = "the worker to run") { host.countOf("work-1") == 1 }
+    }
+
+    /**
+     * Two registrations of one work id race each other: the metadata has to describe the
+     * registration that is really in the database, and not one of the two intentions.
+     */
+    @Test
+    fun `two concurrent registrations of one work id leave one consistent registration`() = runBlocking {
+        val backend = DurableJvmBackend(dataSource, testConfig()).also { backends += it }
+        backend.start(RecordingHost())
+
+        val first = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", workerKey = "worker-a", delayMillis = 60_000))
+        }
+        val second = async(Dispatchers.IO) {
+            backend.enqueue(oneTime("work-1", workerKey = "worker-b", delayMillis = 60_000))
+        }
+        val results = listOf(first.await(), second.await())
+        assertTrue(
+            results.any { it is BackendResult.Success },
+            "neither registration of the work id succeeded: $results"
+        )
+
+        val row = store.schedulerRows().single { it.taskInstance == "work-1" }
+        val registered = DurablePayloadCodec.decode(String(row.taskData, Charsets.UTF_8))
+        assertEquals(
+            registered.workerKey,
+            store.metaOf("work-1")?.workerKey,
+            "the metadata describes another registration than the one in the database"
+        )
+    }
+
+    /**
+     * A registration that was cancelled closes the coordination as well: no execution waits
+     * for it forever, and the next registration of the same work id is not blocked.
+     */
+    @Test
+    fun `a cancelled registration does not leave the coordination closed`() = runBlocking {
+        val gate = MetadataWriteGate(dataSource)
+        val backend = DurableJvmBackend(gate, testConfig(threads = 2)).also { backends += it }
+        val host = RecordingHost()
+        backend.start(host)
+        gate.enabled = true
+
+        val enqueue = async(Dispatchers.IO) { backend.enqueue(oneTime("work-1")) }
+        assertTrue(gate.awaitReached(), "the metadata write did not reach the gate")
+        // The caller gives up on the registration while its metadata is written.
+        enqueue.cancel()
+        try {
+            // The execution of the work item waits at the boundary of the registration.
+            awaitCondition(description = "the execution to reach the registration boundary") {
+                backend.waitingExecutions() > 0
+            }
+        } finally {
+            gate.release()
+        }
+        // The cancelled registration closes the coordination as well: the execution does not
+        // wait for it forever.
+        awaitCondition(description = "the coordination to be released") {
+            backend.waitingExecutions() == 0
+        }
+        // The next registration is not blocked by the cancelled one.
+        gate.enabled = false
+        val next = backend.enqueue(oneTime("work-2"))
+        assertIs<BackendResult.Success<ScheduleReceipt>>(next, "the registration after the cancelled one failed: $next")
+        awaitCondition(description = "the worker to run") { host.countOf("work-2") == 1 }
     }
 }

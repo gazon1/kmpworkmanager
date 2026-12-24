@@ -19,6 +19,8 @@ import java.sql.DriverManager
 import java.sql.SQLException
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger as JavaLogger
 import javax.sql.DataSource
@@ -345,13 +347,106 @@ internal class RecordingHost(
     fun countOf(workId: String): Int = requests.count { it.taskId == workId }
 }
 
+/**
+ * A `DataSource` that holds the metadata write of a registration at its boundary.
+ *
+ * A registration is two writes: the row of the scheduler first, the metadata of the work item
+ * in its own transaction afterwards. This wrapper opens the window between them: the metadata
+ * write stops before its statement runs, so the row of the registration is visible to the
+ * scheduler while the metadata does not exist. The test decides when the write continues - and
+ * whether it fails at its commit.
+ *
+ * The gate holds **one** write: the first metadata write that reaches it. The writes after it
+ * pass, so that the same gate can serve a registration that follows the blocked one.
+ */
+internal class MetadataWriteGate(
+    private val delegate: DataSource
+) : DataSource {
+
+    /** Whether the gate is armed. The tests switch it on after the startup. */
+    @Volatile
+    var enabled: Boolean = false
+
+    /** Whether the metadata write fails when it continues. */
+    @Volatile
+    var failTheWrite: Boolean = false
+
+    private val reached = CountDownLatch(1)
+    private val release = CountDownLatch(1)
+    private val blocked = AtomicInteger(0)
+
+    /** Waits until a metadata write reached the gate. */
+    fun awaitReached(timeoutMillis: Long = 10_000): Boolean =
+        reached.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    /** Lets the blocked metadata write continue. */
+    fun release() {
+        release.countDown()
+    }
+
+    override fun getConnection(): Connection {
+        val raw = delegate.getConnection()
+        // Whether this connection holds the metadata write of the registration: only that
+        // write fails at its commit when the gate is told to fail it.
+        var holdsMetadata = false
+        return java.lang.reflect.Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java)
+        ) { proxy, method, args ->
+            if (enabled) {
+                when (method.name) {
+                    "prepareStatement" -> {
+                        val sql = args?.getOrNull(0) as? String ?: ""
+                        // The write of the metadata is the insert of the metadata table: the
+                        // reads of the metadata and the writes of the state are not held.
+                        if (sql.contains(DurableSchema.META_TABLE) && sql.contains("insert into")) {
+                            if (blocked.getAndIncrement() == 0) {
+                                holdsMetadata = true
+                                reached.countDown()
+                                // The write waits here: the row of the registration is visible
+                                // to the scheduler, the metadata is not written yet.
+                                release.await()
+                            }
+                        }
+                    }
+                    "commit" -> {
+                        if (holdsMetadata && failTheWrite) {
+                            throw SQLException("injected failure at the commit of the metadata")
+                        }
+                    }
+                }
+            }
+            method.invoke(raw, *(args ?: emptyArray()))
+        } as Connection
+    }
+
+    override fun getConnection(username: String?, password: String?): Connection = getConnection()
+
+    override fun getLogWriter(): PrintWriter? = null
+
+    override fun setLogWriter(out: PrintWriter?) = Unit
+
+    override fun setLoginTimeout(seconds: Int) = Unit
+
+    override fun getLoginTimeout(): Int = 0
+
+    override fun getParentLogger(): JavaLogger = JavaLogger.getLogger("gate")
+
+    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw SQLException("not a wrapper")
+
+    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+}
+
 /** The configuration of the tests: a fast engine, so that the tests do not have to wait long. */
 internal fun testConfig(
     heartbeat: Duration = Duration.ofMillis(200),
     // The engine refuses a limit below four: the lease has to survive a slow poll.
-    missedHeartbeats: Int = 4
+    missedHeartbeats: Int = 4,
+    // The number of threads of the scheduler engine. More than one thread is needed when one
+    // execution waits for a registration while another one has to run.
+    threads: Int = 1
 ): DurableBackendConfig = DurableBackendConfig(
-    threads = 1,
+    threads = threads,
     pollingInterval = Duration.ofMillis(50),
     heartbeatInterval = heartbeat,
     missedHeartbeatsLimit = missedHeartbeats,

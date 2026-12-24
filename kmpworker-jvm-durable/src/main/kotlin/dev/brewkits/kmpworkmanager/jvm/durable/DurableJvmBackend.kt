@@ -232,6 +232,15 @@ class DurableJvmBackend(
     private var adapter: DurableSchedulerAdapter? = null
     private var executor: JvmWorkExecutor? = null
 
+    /**
+     * The coordination between a registration and the execution it may trigger.
+     *
+     * The registration is two writes - the scheduler row and the metadata - and the scheduler
+     * polls in between. The gate makes the execution wait for the registration of its work id,
+     * so that no worker runs before the metadata of its registration is committed.
+     */
+    private val registrationGate = DurableRegistrationGate()
+
     /** The bridge between the engine's synchronous handler and Core's suspending workers. */
     private val bridgeJob = kotlinx.coroutines.SupervisorJob()
 
@@ -312,9 +321,42 @@ class DurableJvmBackend(
      * The receipt is returned **after** the commit: a caller that gets a receipt holds a
      * registration that is in the database. A storage failure is reported as a failure - never
      * as a success.
+     *
+     * The registration announces itself at the [registrationGate] before its row becomes
+     * visible to the scheduler: the scheduler may claim that row and call the execution
+     * handler before the metadata is committed, and the execution has to wait for the
+     * registration instead of running a worker without the bookkeeping that describes it. The
+     * announcement is closed in every case - a success, a storage failure, an exception and a
+     * cancellation alike - so that no execution waits forever.
      */
-    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // One branch per existing-work policy.
     private suspend fun register(
+        payload: DurableWorkPayload,
+        executionTime: Instant
+    ): BackendResult<ScheduleReceipt> {
+        val registration = registrationGate.begin(payload.workId)
+        var consistent = false
+        return try {
+            val result = registerNow(payload, executionTime)
+            // A rejected registration changed nothing: the registration that is in the database
+            // is still the one its metadata describes. Only a failed registration leaves the
+            // work item without the metadata that describes it.
+            consistent = result !is BackendResult.Failure
+            result
+        } finally {
+            registrationGate.complete(
+                registration,
+                if (consistent) {
+                    DurableRegistrationOutcome.CONSISTENT
+                } else {
+                    DurableRegistrationOutcome.INCONSISTENT
+                }
+            )
+        }
+    }
+
+    /** Writes the registration and its metadata. See [register] for the contract. */
+    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth") // One branch per existing-work policy.
+    private suspend fun registerNow(
         payload: DurableWorkPayload,
         executionTime: Instant
     ): BackendResult<ScheduleReceipt> {
@@ -409,7 +451,12 @@ class DurableJvmBackend(
                             // is kept: removing it would lose the work item that was already
                             // committed, and the recovery reconciles its metadata.
                             if (write.created) {
-                                runCatching { store.deleteSchedulerRowImmediately(payload.workId) }
+                                // The compensation removes the registration of the failed
+                                // enqueue - unless the scheduler claimed it in the meantime:
+                                // a claimed row belongs to the execution that is running, and
+                                // that execution removes it when it is done. The execution
+                                // does not run a worker: the registration did not commit.
+                                runCatching { store.deleteSchedulerRowIfNotPicked(payload.workId) }
                             }
                             return BackendResult.Failure(cause)
                         }
@@ -696,6 +743,15 @@ class DurableJvmBackend(
     // ── Diagnostics and retention ───────────────────────────────────────────────────
 
     /**
+     * How many executions wait at the registration boundary right now.
+     *
+     * An execution that waits there is an execution whose registration did not commit its
+     * metadata yet: the scheduler claimed the row of a registration that is still being
+     * written. The worker of such an execution does not run before the metadata is committed.
+     */
+    internal fun waitingExecutions(): Int = registrationGate.waitingCount()
+
+    /**
      * The work items this build could not resolve.
      *
      * A renamed worker key, an unsupported payload version or a corrupt record end up here:
@@ -777,16 +833,37 @@ class DurableJvmBackend(
         dueAtEpochMillis: Long,
         workerExecutor: JvmWorkExecutor
     ): DurableExecution {
-        val now = config.clock.millis()
+        // A worker runs only when the registration of its work item is committed. The scheduler
+        // polls between the two writes of a registration, so it may claim the row of a
+        // registration whose metadata is not written yet. The execution waits for that
+        // registration here: a worker that runs in that window has its side effect without the
+        // bookkeeping that describes it - and a registration that failed may even be compensated
+        // away while the worker is already running.
+        val registration = registrationGate.await(payload.workId)
         val meta = store.metaOf(payload.workId)
-        val attempt = meta?.attempt ?: payload.attempt
+        if (registration == DurableRegistrationOutcome.INCONSISTENT || meta == null) {
+            // The work item may not run: the metadata that describes it is missing, or the
+            // registration that wrote it did not commit. The work item is reported as unresolved
+            // with its diagnostic, and the registration is removed - a registration that may not
+            // run must not be claimed again.
+            val reason = if (registration == DurableRegistrationOutcome.INCONSISTENT) {
+                "The registration of '${payload.workId}' did not commit its metadata; " +
+                    "the work was not run"
+            } else {
+                "The registration of '${payload.workId}' has no metadata; the work was not run"
+            }
+            markUnresolved(payload, meta, reason, removeRegistration = false)
+            return DurableExecution(removeCompletion())
+        }
+        val now = config.clock.millis()
+        val attempt = meta.attempt
 
         // The persisted state of a chain is read **before** anything runs: a state that cannot
         // be interpreted is not guessed. A chain in such a state runs no worker at all - it is
         // reported as unresolved work, with the diagnostic that says what was wrong.
         val readableState = when (val chainState = chainStateOf(payload, meta)) {
             is ChainState.Damaged -> {
-                markChainUnresolved(payload, meta, chainState.reason, removeRegistration = false)
+                markUnresolved(payload, meta, chainState.reason, removeRegistration = false)
                 return DurableExecution(removeCompletion())
             }
             is ChainState.Readable -> chainState
@@ -807,10 +884,10 @@ class DurableJvmBackend(
         // A claim that follows a failed run is a **retry**, not a missed occurrence: the
         // retry keeps its own attempt counter and its own deadline, and it never counts as
         // an occurrence of the periodic cadence.
-        val isRetry = meta?.nextAttemptAt != null
+        val isRetry = meta.nextAttemptAt != null
         // The occurrences of a replay that is already running. They are persisted, so that a
         // process death in the middle of the replay resumes the replay instead of losing it.
-        val replayInProgress = (meta?.replayRemaining ?: 0) > 0
+        val replayInProgress = meta.replayRemaining > 0
         var replayOwed = 0
 
         if (payload.isPeriodic() && !isRetry) {
@@ -819,7 +896,7 @@ class DurableJvmBackend(
                 // the ones that were persisted - they are not computed again: the schedule
                 // moved when the process died, and a new computation would lose the
                 // occurrences that were already owed.
-                replayOwed = meta?.replayRemaining ?: 0
+                replayOwed = meta.replayRemaining
             } else {
                 val interval = payload.intervalMillis() ?: 0L
                 val decision = MissedRunPolicy.decide(
@@ -866,7 +943,7 @@ class DurableJvmBackend(
                 state = DurableWorkState.RUNNING,
                 startedAt = now,
                 replayRemaining = if (replayOwed > 0) replayOwed else null,
-                replayOccurrence = if (replayOwed > 0) (meta?.replayOccurrence ?: 0) else null,
+                replayOccurrence = if (replayOwed > 0) meta.replayOccurrence else null,
                 now = now
             )
         }
@@ -1123,7 +1200,7 @@ class DurableJvmBackend(
             // its registration is removed, so that the engine does not claim it again.
             val chainState = chainStateOf(payload, meta)
             if (chainState is ChainState.Damaged) {
-                markChainUnresolved(payload, meta, chainState.reason, removeRegistration = !row.picked)
+                markUnresolved(payload, meta, chainState.reason, removeRegistration = !row.picked)
                 unresolved++
                 return@forEach
             }
@@ -1226,7 +1303,7 @@ class DurableJvmBackend(
         // damaged state - the chain is not replayed, it is reported as unresolved work.
         val chainState = chainStateOf(payload, meta)
         if (chainState is ChainState.Damaged) {
-            markChainUnresolved(payload, meta, chainState.reason, removeRegistration = false)
+            markUnresolved(payload, meta, chainState.reason, removeRegistration = false)
             return DurableSchedulerAdapter.DeadDecision.Cancel
         }
         val replayable = mayRunAgain(payload)
@@ -1476,15 +1553,15 @@ class DurableJvmBackend(
     ): Boolean = stages.getOrNull(completedStepIndex)?.any { it.mergeOutputFromPreviousStep } ?: false
 
     /**
-     * Reports a chain whose persisted state cannot be interpreted.
+     * Reports a work item whose persisted state cannot be interpreted.
      *
-     * The chain runs no worker: a worker that gets an input the library cannot vouch for may
+     * The work item runs no worker: a worker that gets an input the library cannot vouch for may
      * have a side effect nobody asked for. The diagnostic is kept, the payload bytes are
      * preserved in the quarantine table, and the registration is removed - a registration
      * whose state cannot be interpreted must not be claimed again, or the scheduler would run
      * it over and over.
      */
-    private fun markChainUnresolved(
+    private fun markUnresolved(
         payload: DurableWorkPayload,
         meta: DurableMetaRow?,
         reason: String,
@@ -1514,7 +1591,7 @@ class DurableJvmBackend(
                 now = now
             )
         }
-        log(Logger.Level.WARN, "The chain '${payload.workId}' is unresolved: $reason")
+        log(Logger.Level.WARN, "The work item '${payload.workId}' is unresolved: $reason")
     }
 
     /** The payload of a registration as it is stored right now, or null when there is none. */

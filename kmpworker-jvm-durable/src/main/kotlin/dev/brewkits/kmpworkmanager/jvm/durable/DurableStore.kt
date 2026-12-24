@@ -648,6 +648,29 @@ class DurableStore(
         }
     }
 
+    /**
+     * Removes the scheduler row of a work item, unless the scheduler claimed it.
+     *
+     * This is the compensation of a failed registration, and it is the compensation of a
+     * registration that the scheduler claimed in the meantime: a claimed row belongs to the
+     * execution that is running, and that execution removes the row when it is done. A
+     * compensation that deleted a claimed row would leave the scheduler without a
+     * registration - its heartbeat would fail, and its execution would be reported as dead
+     * although the process is alive.
+     */
+    internal fun deleteSchedulerRowIfNotPicked(workId: String, taskName: String = schedulerTable) {
+        read { connection ->
+            connection.prepareStatement(
+                "delete from ${taskName} where task_name = ? and task_instance = ? and picked = ?"
+            ).use { statement ->
+                statement.setString(1, DurableSchedulerAdapter.WORK_TASK)
+                statement.setString(2, workId)
+                statement.setBoolean(3, false)
+                statement.executeUpdate()
+            }
+        }
+    }
+
     /** Removes the scheduler row of a work item. */
     fun deleteSchedulerRow(connection: Connection, workId: String, taskName: String = schedulerTable) {
         connection.prepareStatement("delete from ${taskName} where task_name = ? and task_instance = ?").use {
