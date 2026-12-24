@@ -593,6 +593,24 @@ class DurableStore(
         payloadBytes: ByteArray,
         now: Long
     ) {
+        quarantinePayload(connection, workId, reason, payloadBytes, now)
+        deleteSchedulerRow(connection, workId)
+    }
+
+    /**
+     * Preserves the payload bytes of a work item in the quarantine table.
+     *
+     * The scheduler row is not touched: the caller decides when the registration goes away.
+     * A work item whose persisted state cannot be interpreted keeps its payload, so that the
+     * consumer can repair the item and register it again.
+     */
+    internal fun quarantinePayload(
+        connection: Connection,
+        workId: String,
+        reason: String,
+        payloadBytes: ByteArray,
+        now: Long
+    ) {
         connection.prepareStatement(
             """
             insert into ${DurableSchema.QUARANTINE_TABLE} (work_id, reason, payload, quarantined_at)
@@ -609,7 +627,6 @@ class DurableStore(
             statement.setLong(4, now)
             statement.executeUpdate()
         }
-        deleteSchedulerRow(connection, workId)
     }
 
     /**

@@ -163,6 +163,7 @@ The reconciliation does one of three things per registration:
 | Metadata in a terminal state (the process died before the row was removed) | The row is removed. A finished one-time item never runs again. |
 | Metadata says `RUNNING` but the row is gone | The item becomes `INTERRUPTED` with a reason. The outcome is unknown, and the item stays visible. |
 | Metadata of a chain whose stage was running | The chain continues at its checkpoint. The interrupted stage is only repeated when every worker of it may be repeated - otherwise the chain becomes `INTERRUPTED` with a reason. |
+| The persisted state of a chain that cannot be interpreted | The chain runs **no worker**: it becomes `UNRESOLVED` with a reason, its payload bytes are kept in the quarantine table, and its registration is removed. |
 
 A registration whose payload cannot be decoded, or whose worker key the host does not support,
 is **quarantined**: the payload bytes and the reason are kept, the work item is not executed,
@@ -227,6 +228,15 @@ the chain continues at its checkpoint.
 The crash window between the side effect of a stage and the commit of its checkpoint cannot be
 made atomic. A chain stage that repeats there is exactly the at-least-once case above: the
 caller's idempotency assertion of that stage has to cover it.
+
+The state of a chain is **read, not guessed**. A checkpoint that names a stage outside of the
+chain, a running stage that names no stage of the chain or contradicts its checkpoint, and an
+output that cannot be read as a JSON object are damaged state: the chain runs no worker at all,
+and it is reported as unresolved work with a diagnostic. A damaged checkpoint is never clamped
+into the chain - clamping it would run stages that are confirmed already, or would claim a
+chain that never ran. An output that cannot be read is never read as "no output": the stage that
+merges it would run with another input than it would have run with. The stages that do not need
+the output are not restricted by it.
 
 ## The missed-run policy
 

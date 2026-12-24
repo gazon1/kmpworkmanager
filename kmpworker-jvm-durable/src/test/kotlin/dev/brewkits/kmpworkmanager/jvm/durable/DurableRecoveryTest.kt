@@ -233,4 +233,326 @@ class DurableRecoveryTest {
         assertEquals(DurableWorkState.ENQUEUED, meta!!.state)
         assertEquals(listOf("work-1"), store.workIdsByTag("nightly"))
     }
+
+    // ── The damaged state of a chain ──────────────────────────────────────────────────────
+
+    /**
+     * A step of a chain, as it is persisted.
+     */
+    private fun step(
+        workerKey: String,
+        inputJson: String? = null,
+        mergeOutput: Boolean = false,
+        idempotent: Boolean = true
+    ): DurableChainStep = DurableChainStep(
+        workerKey = workerKey,
+        inputJson = inputJson,
+        mergeOutputFromPreviousStep = mergeOutput,
+        isIdempotent = idempotent
+    )
+
+    /**
+     * Registers a chain in the database, without running it.
+     *
+     * The rows are the ones the backend writes - the payload of the chain and its metadata -
+     * so that a test can put a chain into a state the backend would never produce and let the
+     * recovery read it. The registration is due in [dueInMillis], so that the engine does not
+     * claim it while the test prepares its state.
+     */
+    private fun registerChain(
+        workId: String,
+        steps: List<List<DurableChainStep>>,
+        dueInMillis: Long = 60_000
+    ) {
+        val now = System.currentTimeMillis()
+        val payload = DurableWorkPayload(
+            workId = workId,
+            workerKey = steps.first().first().workerKey,
+            trigger = DurableTrigger.OneTime(0),
+            chainSteps = steps,
+            createdAtEpochMillis = now,
+            updatedAtEpochMillis = now
+        )
+        val bytes = DurablePayloadCodec.encode(payload).toByteArray(Charsets.UTF_8)
+        // The schema of the library: the rows below are written before the backend starts.
+        store.initialize()
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "insert into scheduled_tasks (task_name, task_instance, task_data, " +
+                    "execution_time, picked, version) values (?, ?, ?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, DurableSchedulerAdapter.WORK_TASK)
+                statement.setString(2, workId)
+                statement.setBytes(3, bytes)
+                statement.setTimestamp(4, Timestamp(System.currentTimeMillis() + dueInMillis))
+                statement.setBoolean(5, false)
+                statement.setLong(6, 1)
+                statement.executeUpdate()
+            }
+            store.upsertMetadata(connection, payload, DurableWorkState.ENQUEUED)
+        }
+    }
+
+    /** Writes the checkpoint of a chain into its metadata. */
+    private fun setCompletedStepIndex(workId: String, value: Int) {
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "update kmp_work_meta set completed_step_index = ? where work_id = ?"
+            ).use { statement ->
+                statement.setInt(1, value)
+                statement.setString(2, workId)
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    /** Writes the stage that was running into the metadata of a chain. */
+    private fun setRunningStepIndex(workId: String, value: Int) {
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "update kmp_work_meta set running_step_index = ? where work_id = ?"
+            ).use { statement ->
+                statement.setInt(1, value)
+                statement.setString(2, workId)
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    /** Writes the output of the last completed stage into the metadata of a chain. */
+    private fun setChainOutput(workId: String, value: String) {
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "update kmp_work_meta set chain_output = ? where work_id = ?"
+            ).use { statement ->
+                statement.setString(1, value)
+                statement.setString(2, workId)
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    /** The number of executions of a chain step. */
+    private fun RecordingHost.countOfStep(workerKey: String): Int =
+        requests.count { it.workerKey == workerKey }
+
+    @Test
+    fun `a chain with a negative checkpoint does not run`() = runBlocking {
+        registerChain("chain-1", listOf(listOf(step("step-1")), listOf(step("step-2"))))
+        setCompletedStepIndex("chain-1", -1)
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "a stage of the damaged chain ran")
+        assertEquals(0, host.countOfStep("step-2"), "a stage of the damaged chain ran")
+
+        val unresolved = backend.unresolvedWork()
+        assertEquals(1, unresolved.size, "the damaged chain was not reported: $unresolved")
+        assertEquals("chain-1", unresolved.first().workId)
+    }
+
+    @Test
+    fun `a chain with a checkpoint beyond its stages does not run`() = runBlocking {
+        registerChain("chain-1", listOf(listOf(step("step-1")), listOf(step("step-2"))))
+        setCompletedStepIndex("chain-1", 3)
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "a stage of the damaged chain ran")
+        assertEquals(0, host.countOfStep("step-2"), "a stage of the damaged chain ran")
+        assertTrue(
+            store.metaOf("chain-1")?.state != DurableWorkState.SUCCEEDED,
+            "the damaged chain was reported as a success"
+        )
+    }
+
+    @Test
+    fun `a chain with an unknown running stage is not run again`() = runBlocking {
+        registerChain(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2", idempotent = false)))
+        )
+        setRunningStepIndex("chain-1", 7)
+        // The process died while the chain was running.
+        simulateInterruptedExecution("chain-1")
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "a stage of the damaged chain ran")
+        assertEquals(0, host.countOfStep("step-2"), "the stage of the damaged chain ran again")
+
+        val unresolved = backend.unresolvedWork()
+        assertEquals(1, unresolved.size, "the damaged chain was not reported: $unresolved")
+        assertTrue(
+            unresolved.first().reason.contains("stage"),
+            "the reason does not name the stage: ${unresolved.first().reason}"
+        )
+    }
+
+    @Test
+    fun `a chain whose running stage contradicts its checkpoint does not run`() = runBlocking {
+        registerChain("chain-1", listOf(listOf(step("step-1")), listOf(step("step-2"))))
+        setCompletedStepIndex("chain-1", 1)
+        // The stage that was running is the one the checkpoint already confirms.
+        setRunningStepIndex("chain-1", 0)
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "a confirmed stage of the damaged chain ran")
+        assertEquals(0, host.countOfStep("step-2"), "a stage of the damaged chain ran")
+    }
+
+    @Test
+    fun `a chain whose output is not valid JSON does not run the stage that merges it`() = runBlocking {
+        registerChain(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2", mergeOutput = true)))
+        )
+        setCompletedStepIndex("chain-1", 1)
+        setChainOutput("chain-1", "this is not json")
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-2"), "the stage that merges the output ran")
+
+        val unresolved = backend.unresolvedWork()
+        assertEquals(1, unresolved.size, "the damaged chain was not reported: $unresolved")
+        assertTrue(
+            unresolved.first().reason.contains("output"),
+            "the reason does not name the output: ${unresolved.first().reason}"
+        )
+    }
+
+    @Test
+    fun `a chain whose output is not an object does not run the stage that merges it`() = runBlocking {
+        registerChain(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2", mergeOutput = true)))
+        )
+        setCompletedStepIndex("chain-1", 1)
+        setChainOutput("chain-1", "[1,2,3]")
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-2"), "the stage that merges the output ran")
+    }
+
+    @Test
+    fun `a chain that is claimed after its state was damaged does not run`() = runBlocking {
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        // The registration appears after the startup: the recovery does not see it, the
+        // engine claims it - and the claim must not run a worker of the damaged chain.
+        registerChain(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2"))),
+            dueInMillis = 0
+        )
+        setCompletedStepIndex("chain-1", 5)
+
+        awaitCondition(description = "the damaged chain to become unresolved") {
+            store.metaOf("chain-1")?.state == DurableWorkState.UNRESOLVED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "a stage of the damaged chain ran")
+        assertEquals(0, host.countOfStep("step-2"), "a stage of the damaged chain ran")
+    }
+
+    @Test
+    fun `a chain continues with the output of its checkpoint`() = runBlocking {
+        registerChain(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2", mergeOutput = true))),
+            dueInMillis = 0
+        )
+        setCompletedStepIndex("chain-1", 1)
+        setChainOutput("chain-1", """{"token":"abc123"}""")
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("chain-1")?.state == DurableWorkState.SUCCEEDED
+        }
+        val request = host.requests.first { it.workerKey == "step-2" }
+        assertTrue(
+            request.inputJson?.contains("abc123") == true,
+            "the restored output did not reach the next stage: ${request.inputJson}"
+        )
+    }
+
+    @Test
+    fun `a chain without an output continues with the input of its stage`() = runBlocking {
+        registerChain(
+            "chain-1",
+            listOf(
+                listOf(step("step-1")),
+                listOf(step("step-2", inputJson = """{"base":"x"}""", mergeOutput = true))
+            ),
+            dueInMillis = 0
+        )
+        setCompletedStepIndex("chain-1", 1)
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("chain-1")?.state == DurableWorkState.SUCCEEDED
+        }
+        val request = host.requests.first { it.workerKey == "step-2" }
+        assertEquals("""{"base":"x"}""", request.inputJson, "the input of the stage changed")
+    }
+
+    @Test
+    fun `a fully confirmed chain finishes without running a stage again`() = runBlocking {
+        registerChain(
+            "chain-1",
+            listOf(listOf(step("step-1")), listOf(step("step-2"))),
+            dueInMillis = 0
+        )
+        setCompletedStepIndex("chain-1", 2)
+
+        val host = RecordingHost()
+        val backend = backend()
+        backend.start(host)
+
+        awaitCondition(description = "the chain to finish") {
+            store.metaOf("chain-1")?.state == DurableWorkState.SUCCEEDED
+        }
+        assertEquals(0, host.countOfStep("step-1"), "a confirmed stage ran again")
+        assertEquals(0, host.countOfStep("step-2"), "a confirmed stage ran again")
+    }
 }

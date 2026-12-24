@@ -781,6 +781,17 @@ class DurableJvmBackend(
         val meta = store.metaOf(payload.workId)
         val attempt = meta?.attempt ?: payload.attempt
 
+        // The persisted state of a chain is read **before** anything runs: a state that cannot
+        // be interpreted is not guessed. A chain in such a state runs no worker at all - it is
+        // reported as unresolved work, with the diagnostic that says what was wrong.
+        val readableState = when (val chainState = chainStateOf(payload, meta)) {
+            is ChainState.Damaged -> {
+                markChainUnresolved(payload, meta, chainState.reason, removeRegistration = false)
+                return DurableExecution(removeCompletion())
+            }
+            is ChainState.Readable -> chainState
+        }
+
         // Work that is past its deadline is stale: it is skipped, not failed, and it is not
         // revived by a replay either.
         if (payload.deadlineEpochMillis != null && now >= payload.deadlineEpochMillis) {
@@ -860,7 +871,7 @@ class DurableJvmBackend(
             )
         }
 
-        val plan = planFor(payload, meta)
+        val plan = planFor(payload, readableState)
         val outcome = workerExecutor.execute(plan, attempt) { progress ->
             when (progress) {
                 is JvmChainProgress.StageStarted -> {
@@ -1089,6 +1100,16 @@ class DurableJvmBackend(
                     store.refreshMetadata(connection, payload)
                 }
             }
+            // The persisted state of a chain is read before the work item is handed back to
+            // the scheduler: a state that cannot be interpreted is damaged state, and the
+            // chain is not run. It is reported as unresolved work - with its diagnostic - and
+            // its registration is removed, so that the engine does not claim it again.
+            val chainState = chainStateOf(payload, meta)
+            if (chainState is ChainState.Damaged) {
+                markChainUnresolved(payload, meta, chainState.reason, removeRegistration = !row.picked)
+                unresolved++
+                return@forEach
+            }
             if (meta.state.isTerminal()) {
                 // The work item is over - the process died between the commit of the terminal
                 // state and the removal of the registration. The registration is removed now,
@@ -1183,6 +1204,14 @@ class DurableJvmBackend(
         val constraints = constraintsOf(payload.retryPolicy)
         val executor = this.executor
         val canRetry = executor != null && executor.canRetry(constraints, attempt, null)
+        // The persisted state of a chain is read before the replay decision: an unknown stage
+        // is not a proof that the work may be repeated. A state that cannot be interpreted is
+        // damaged state - the chain is not replayed, it is reported as unresolved work.
+        val chainState = chainStateOf(payload, meta)
+        if (chainState is ChainState.Damaged) {
+            markChainUnresolved(payload, meta, chainState.reason, removeRegistration = false)
+            return DurableSchedulerAdapter.DeadDecision.Cancel
+        }
         val replayable = mayRunAgain(payload)
         return if (replayable && canRetry) {
             store.transaction { connection ->
@@ -1264,7 +1293,10 @@ class DurableJvmBackend(
             // The process died between two stages: nothing of the chain was running.
             return true
         }
-        val stage = stages.getOrNull(running) ?: return true
+        // The state of the chain was checked before: the running stage is a stage of the
+        // chain. An index that names no stage is not a proof of idempotency - it is damaged
+        // state, and the chain is not replayed.
+        val stage = stages.getOrNull(running) ?: return false
         return stage.all { it.isIdempotent }
     }
 
@@ -1281,6 +1313,150 @@ class DurableJvmBackend(
             "The execution was interrupted in a chain stage that may not be repeated; the " +
                 "outcome of that stage is unknown and the chain was not replayed"
         }
+
+    // ── The state of a chain ───────────────────────────────────────────────────────────────
+
+    /**
+     * The verdict about the persisted state of a chain.
+     *
+     * The state of a chain is **persisted**: the checkpoint, the output of the last confirmed
+     * stage and the stage that was running. A state that cannot be interpreted is not a state
+     * the library may guess its way through - it is damaged state, and the chain must not run.
+     */
+    private sealed interface ChainState {
+
+        /** The persisted state can be interpreted. */
+        data class Readable(
+            /** The number of stages the checkpoint confirms. */
+            val completedStepIndex: Int,
+            /** The output of the last confirmed stage, restored from the checkpoint. */
+            val previousOutput: JsonObject?
+        ) : ChainState
+
+        /** The persisted state is damaged: the chain must not run. */
+        data class Damaged(val reason: String) : ChainState
+    }
+
+    /** The output of the last confirmed stage of a chain, as it is persisted. */
+    private sealed interface PersistedOutput {
+        /** There is no output: the chain has no confirmed stage, or its stage returned none. */
+        data object Absent : PersistedOutput
+
+        /** The output is there and it is a JSON object: it can be restored. */
+        data class Restored(val output: JsonObject) : PersistedOutput
+
+        /** The output is there but it cannot be read as the JSON object of a stage. */
+        data class Damaged(val reason: String) : PersistedOutput
+    }
+
+    /**
+     * Reads the persisted state of a chain.
+     *
+     * The state is read, not guessed:
+     *
+     * - the checkpoint names the stages that are confirmed. It has to name a stage of the
+     *   chain: a checkpoint outside of the chain is damaged state;
+     * - the running stage names the stage whose outcome would be unknown if the process died
+     *   inside it. It has to be a stage of the chain, and it has to be the stage the checkpoint
+     *   does not confirm yet: any other combination is damaged state;
+     * - the output of the last confirmed stage has to be readable when the next stage merges
+     *   it. An output that cannot be read is not "no output": the stage that merges it would
+     *   run with another input than it would have run with.
+     */
+    private fun chainStateOf(payload: DurableWorkPayload, meta: DurableMetaRow?): ChainState {
+        val stages = payload.chainSteps
+        if (stages.isEmpty()) {
+            // Not a chain: there is no checkpoint and no output to interpret.
+            return ChainState.Readable(completedStepIndex = 0, previousOutput = null)
+        }
+        val completed = meta?.completedStepIndex ?: 0
+        if (completed < 0 || completed > stages.size) {
+            return ChainState.Damaged(
+                "The chain checkpoint names $completed confirmed stages, but the chain has " +
+                    "${stages.size} stages"
+            )
+        }
+        val running = store.runningStageOf(payload.workId)
+        if (running != null) {
+            if (running < 0 || running >= stages.size) {
+                return ChainState.Damaged(
+                    "The chain names stage $running as the stage that was running, but the " +
+                        "chain has ${stages.size} stages"
+                )
+            }
+            if (running != completed) {
+                return ChainState.Damaged(
+                    "The chain names stage $running as the stage that was running, but its " +
+                        "checkpoint confirms $completed stages"
+                )
+            }
+        }
+        return when (val output = restoredChainOutput(payload.workId)) {
+            is PersistedOutput.Damaged ->
+                if (mergesPreviousOutput(stages, completed)) {
+                    ChainState.Damaged(output.reason)
+                } else {
+                    // The remaining stages do not need the output: the chain continues.
+                    ChainState.Readable(completed, previousOutput = null)
+                }
+            is PersistedOutput.Restored -> ChainState.Readable(completed, output.output)
+            PersistedOutput.Absent -> ChainState.Readable(completed, previousOutput = null)
+        }
+    }
+
+    /**
+     * Whether the stage that follows the checkpoint merges the output of the stage before it.
+     *
+     * Only the first stage of the remaining chain can need the restored output: the stages
+     * after it merge the output of their own predecessor, which the executor produces in the
+     * same run.
+     */
+    private fun mergesPreviousOutput(
+        stages: List<List<DurableChainStep>>,
+        completedStepIndex: Int
+    ): Boolean = stages.getOrNull(completedStepIndex)?.any { it.mergeOutputFromPreviousStep } ?: false
+
+    /**
+     * Reports a chain whose persisted state cannot be interpreted.
+     *
+     * The chain runs no worker: a worker that gets an input the library cannot vouch for may
+     * have a side effect nobody asked for. The diagnostic is kept, the payload bytes are
+     * preserved in the quarantine table, and the registration is removed - a registration
+     * whose state cannot be interpreted must not be claimed again, or the scheduler would run
+     * it over and over.
+     */
+    private fun markChainUnresolved(
+        payload: DurableWorkPayload,
+        meta: DurableMetaRow?,
+        reason: String,
+        removeRegistration: Boolean
+    ) {
+        val now = config.clock.millis()
+        store.transaction { connection ->
+            store.quarantinePayload(
+                connection = connection,
+                workId = payload.workId,
+                reason = reason,
+                payloadBytes = DurablePayloadCodec.encode(payload).toByteArray(Charsets.UTF_8),
+                now = now
+            )
+            if (removeRegistration) {
+                store.deleteSchedulerRow(connection, payload.workId)
+            }
+            if (meta == null) {
+                store.upsertMetadata(connection, payload, DurableWorkState.UNRESOLVED)
+            }
+            store.updateMeta(
+                connection = connection,
+                workId = payload.workId,
+                state = DurableWorkState.UNRESOLVED,
+                unresolvedReason = reason,
+                finishedAt = now,
+                now = now
+            )
+        }
+        log(Logger.Level.WARN, "The chain '${payload.workId}' is unresolved: $reason")
+    }
 
     /** The payload of a registration as it is stored right now, or null when there is none. */
     private fun currentPayloadOf(workId: String): DurableWorkPayload? {
@@ -1381,7 +1557,7 @@ class DurableJvmBackend(
     }
 
     /** The runtime plan of a persisted payload: the same model the in-process backend uses. */
-    private fun planFor(payload: DurableWorkPayload, meta: DurableMetaRow?): JvmTaskPlan {
+    private fun planFor(payload: DurableWorkPayload, state: ChainState.Readable): JvmTaskPlan {
         val constraints = constraintsOf(payload.retryPolicy)
         if (payload.chainSteps.isEmpty()) {
             return JvmSinglePlan(
@@ -1400,8 +1576,10 @@ class DurableJvmBackend(
         // stage the checkpoint names and carries its position, so that the checkpoint of the
         // next stage counts the stages that are really done: an index relative to the
         // remaining stages would name an earlier stage after the second restart.
-        val completedStepIndex = (meta?.completedStepIndex ?: 0)
-            .coerceIn(0, payload.chainSteps.size)
+        // The checkpoint was read before: it names a stage of the chain, or the chain is not
+        // run at all. It is not clamped into the chain - a clamped checkpoint would run
+        // stages that are confirmed already, or would claim a chain that never ran.
+        val completedStepIndex = state.completedStepIndex
         val remaining = payload.chainSteps.drop(completedStepIndex)
         return JvmChainPlan(
             id = payload.workId,
@@ -1423,20 +1601,36 @@ class DurableJvmBackend(
             firstStepIndex = completedStepIndex,
             // The output of the stage before the first stage of the plan: the checkpoint
             // restored it, and the stage that merges the previous output needs it.
-            previousOutput = restoredChainOutput(payload.workId)
+            previousOutput = state.previousOutput
         )
     }
 
     /**
-     * The output of the last completed stage of a chain, restored from the checkpoint.
+     * The output of the last confirmed stage of a chain, as it is persisted.
      *
-     * The output is stored as the JSON of the object the worker returned. An output that cannot
-     * be read is treated as no output at all - the chain continues, and the stage that merges
-     * the previous output gets the input it would get without a predecessor.
+     * The output is stored as the JSON of the object the worker returned. Three states are told
+     * apart: there is no output at all, the output is there and it can be read, and the output
+     * is there but it cannot be read. The last one is damaged state: it is not read as "no
+     * output", because the stage that merges the output would run with another input than it
+     * would have run with.
      */
-    private fun restoredChainOutput(workId: String): JsonObject? {
-        val stored = store.chainOutputOf(workId) ?: return null
-        return runCatching { Json.parseToJsonElement(stored) as? JsonObject }.getOrNull()
+    @Suppress("SwallowedException", "TooGenericExceptionCaught") // The type of the exception is the decision.
+    private fun restoredChainOutput(workId: String): PersistedOutput {
+        val stored = store.chainOutputOf(workId) ?: return PersistedOutput.Absent
+        val element = try {
+            Json.parseToJsonElement(stored)
+        } catch (cause: Throwable) {
+            // The type of the exception is the decision: a broken output is damaged state,
+            // and the diagnostic says that it is broken. The message of the exception is not
+            // repeated: the output is the worker's own data.
+            return PersistedOutput.Damaged(
+                "The output of the last confirmed stage of the chain is not valid JSON"
+            )
+        }
+        val output = element as? JsonObject ?: return PersistedOutput.Damaged(
+            "The output of the last confirmed stage of the chain is not a JSON object"
+        )
+        return PersistedOutput.Restored(output)
     }
 
     private fun retryPolicyOf(constraints: Constraints): DurableRetryPolicy = DurableRetryPolicy(
