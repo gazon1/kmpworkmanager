@@ -36,6 +36,63 @@ const PUBLISHED_JITPACK_COORDINATES = [
     "kmpworker-testing",
 ];
 
+// The version of the frozen baseline the release fixtures start from.
+//
+// The fixtures simulate a repository that sits on the baseline tag and releases the
+// next version from it. The baseline is a fixed point of the release policy: the
+// migration baseline tag `v4.0.0` and `scripts/release/verify-baseline-tag.sh` name
+// it explicitly. The fixtures must not read the version of the working repository:
+// a release of the repository itself would otherwise move the fixtures into the
+// state where semantic-release computes the very version that is already written
+// in the files - and the release commit would be empty.
+const BASELINE_VERSION = "4.0.0";
+
+/**
+ * The changelog of the baseline: the hand-written part without the section that the
+ * release tool itself generated.
+ *
+ * The release tool writes its own section as `# [x.y.z](compare-link) (date)`, while
+ * the hand-written part of the changelog uses the Keep a Changelog heading
+ * `## [x.y.z] - date`. Only the generated section is dropped, so that the fixture
+ * starts from the baseline and not from the release history of the repository.
+ */
+function baselineChangelog(content) {
+    const start = content.search(/^# \[\d+\.\d+\.\d+\]\(/m);
+    if (start === -1) return content;
+    const rest = content.slice(start);
+    const end = rest.search(/^## \[/m);
+    return end === -1 ? content.slice(0, start) : content.slice(0, start) + rest.slice(end);
+}
+
+/**
+ * Puts the release fixtures on the baseline version.
+ *
+ * Every file the release commits is written back to the baseline version, so that the
+ * simulated release has something to change - whatever version the repository itself
+ * is at when the fixtures run.
+ */
+function seedBaselineReleaseState(work) {
+    const propertiesPath = path.join(work, "gradle.properties");
+    const properties = fs.readFileSync(propertiesPath, "utf8");
+    fs.writeFileSync(
+        propertiesPath,
+        versionSync.syncGradleProperties(properties, BASELINE_VERSION)
+    );
+    for (const file of versionSync.VERSIONED_DOCS) {
+        const filePath = path.join(work, file);
+        if (!fs.existsSync(filePath)) continue;
+        const content = fs.readFileSync(filePath, "utf8");
+        fs.writeFileSync(filePath, versionSync.syncCoordinates(content, BASELINE_VERSION));
+    }
+    const changelogPath = path.join(work, "CHANGELOG.md");
+    if (fs.existsSync(changelogPath)) {
+        fs.writeFileSync(
+            changelogPath,
+            baselineChangelog(fs.readFileSync(changelogPath, "utf8"))
+        );
+    }
+}
+
 let passed = 0;
 function pass(name) {
     console.log(`ok   - ${name}`);
@@ -172,6 +229,8 @@ function createReleaseFixture() {
     }
     fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
     fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
+    // The fixture starts at the frozen baseline, not at the version of this repository.
+    seedBaselineReleaseState(work);
     git(["init", "-q", "-b", "main"]);
     git(["config", "user.email", "release-test@example.invalid"]);
     git(["config", "user.name", "release test"]);
@@ -304,7 +363,14 @@ async function main() {
 
         const changelog = pluginConfig(config, "@semantic-release/changelog");
         assert.equal(changelog.changelogFile, "CHANGELOG.md");
-        assert.equal(changelog.changelogTitle, read("CHANGELOG.md").slice(0, read("CHANGELOG.md").indexOf("## [")).trim());
+        // The title of the changelog is its preamble: everything before the first release
+        // heading. The heading itself is written by the release tool as `# [x.y.z](link)`
+        // and by hand as `## [x.y.z] - date`, so both are recognised - and the check does
+        // not depend on the release history of the repository.
+        const changelogText = read("CHANGELOG.md");
+        const firstRelease = changelogText.search(/^#{1,2} \[/m);
+        assert.ok(firstRelease > 0, "the changelog must have a release heading");
+        assert.equal(changelog.changelogTitle, changelogText.slice(0, firstRelease).trim());
 
         assert.ok(pluginEntry(config, "./scripts/release/semantic-release-version-sync.cjs"));
         const git = pluginConfig(config, "@semantic-release/git");
@@ -584,6 +650,10 @@ async function main() {
             }
             fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
             fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
+            // The simulation starts at the frozen baseline, not at the version of this
+            // repository: a release of the repository itself must not make the simulated
+            // release compute the version that is already written in the files.
+            seedBaselineReleaseState(work);
 
             git(["init", "-q", "-b", "main"]);
             git(["config", "user.email", "release-test@example.invalid"]);
