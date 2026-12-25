@@ -51,7 +51,15 @@ class SqliteDataSource(
         return trackingConnection(raw)
     }
 
-    /** Wraps the connection so the spike can observe that borrowers close what they take. */
+    /**
+     * Wraps the connection so the spike can observe that borrowers close what they take.
+     *
+     * The wrapper must not change what the caller sees: a reflective call wraps every failure in
+     * an [java.lang.reflect.InvocationTargetException], and the JDK proxy would hide a JDBC
+     * [SQLException] behind an [java.lang.reflect.UndeclaredThrowableException]. The original
+     * exception is therefore rethrown unchanged - an experiment must measure the engine's
+     * behaviour, not the behaviour of the measuring tool.
+     */
     private fun trackingConnection(raw: Connection): Connection {
         val closed = booleanArrayOf(false)
         return java.lang.reflect.Proxy.newProxyInstance(
@@ -62,7 +70,11 @@ class SqliteDataSource(
                 closed[0] = true
                 closedConnections.incrementAndGet()
             }
-            method.invoke(raw, *(args ?: emptyArray()))
+            try {
+                method.invoke(raw, *(args ?: emptyArray()))
+            } catch (wrapped: java.lang.reflect.InvocationTargetException) {
+                throw wrapped.targetException
+            }
         } as Connection
     }
 
