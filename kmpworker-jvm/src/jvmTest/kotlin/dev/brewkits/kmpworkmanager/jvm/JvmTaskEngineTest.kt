@@ -272,7 +272,7 @@ class JvmTaskEngineTest {
         advanceTimeBy(30.minutes)
         val beforeNow = runner.runs
 
-        engine.runNow("job")
+        engine.runNow("job").disposition
         advanceTimeBy(1.minutes)
 
         assertEquals(beforeNow + 1, runner.runs, "the immediate run did not add exactly one run")
@@ -284,8 +284,8 @@ class JvmTaskEngineTest {
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = hourly))
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"))
-        assertEquals(JvmImmediateResult.ALREADY_RUNNING, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition)
+        assertEquals(JvmImmediateResult.ALREADY_RUNNING, engine.runNow("job").disposition)
         advanceTimeBy(1.minutes)
 
         assertEquals(1, runner.runs, "the second immediate run was not satisfied by the running one")
@@ -295,7 +295,7 @@ class JvmTaskEngineTest {
     fun `an immediate run for an unknown task is reported, not silently ignored`() = runTest {
         val engine = engineFor(this, RecordingRunner { WorkerResult.Success() })
 
-        assertEquals(JvmImmediateResult.UNKNOWN, engine.runNow("never-scheduled"))
+        assertEquals(JvmImmediateResult.UNKNOWN, engine.runNow("never-scheduled").disposition)
     }
 
     @Test
@@ -576,7 +576,7 @@ class JvmTaskEngineTest {
 
         assertEquals(
             JvmImmediateResult.DEADLINE_PASSED,
-            engine.runNow("job"),
+            engine.runNow("job").disposition,
             "a run-now started a task past its deadline"
         )
         runCurrent()

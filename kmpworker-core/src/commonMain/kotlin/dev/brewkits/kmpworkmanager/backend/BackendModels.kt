@@ -1,6 +1,7 @@
 package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.ProgressListener
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
@@ -36,7 +37,31 @@ enum class BackendCapability {
     /** A wall-clock recurrence - daily at 03:00, every Monday at 09:00. */
     CALENDAR_RECURRENCE,
     PERSISTENT_SCHEDULE, PROCESS_DEATH_RECOVERY, BOOT_RECOVERY,
-    IMMEDIATE_EXECUTION
+
+    /**
+     * The backend can start an already registered task right now.
+     *
+     * The capability says that `runNow` exists at all; the *coalescing* contract of a
+     * run-now request is part of the operation itself and is documented there.
+     */
+    IMMEDIATE_EXECUTION,
+
+    /**
+     * The backend can report the outcome of one particular execution.
+     *
+     * A backend that cannot keep an execution identity says so here instead of pretending
+     * that every `awaitExecution` resolves.
+     */
+    EXECUTION_OUTCOME_OBSERVATION,
+
+    /**
+     * The backend can retain exactly one follow-up execution per task identity.
+     *
+     * This is what `ExistingPolicy.QUEUE_ONE_FOLLOW_UP` needs. A backend that cannot keep
+     * the one-follow-up bound refuses the policy explicitly instead of silently mapping it
+     * to a weaker one.
+     */
+    FOLLOW_UP_SCHEDULING
 }
 
 /** Applies to the documented operation and preconditions, never an unconditional OS promise. */
@@ -83,11 +108,50 @@ enum class RejectionReason {
      * refuses to pretend that it stopped. A backend that can cancel a running worker reports
      * the cooperative cancellation separately.
      */
-    WORK_ITEM_CURRENTLY_EXECUTING
+    WORK_ITEM_CURRENTLY_EXECUTING,
+
+    /**
+     * The request names a task that is not registered with this backend.
+     *
+     * It is a rejection and not an error: the caller asked for work that does not exist,
+     * and the backend will not invent it. A run-now request reports it as
+     * `RunNowOutcome.UnknownTask`.
+     */
+    UNKNOWN_TASK
 }
 
 /** The receipt acknowledges registration (including KEEP). It does not promise execution. */
 data class ScheduleReceipt(val taskId: String)
+
+/** A request to start an already registered task right now. */
+data class BackendRunNowRequest(val id: String)
+
+/** What a run-now request did. Mirrors the public `RunNowOutcome`. */
+enum class RunNowDisposition {
+    /** The request started an execution. */
+    STARTED,
+
+    /** The request was coalesced into an execution that already exists. */
+    COALESCED,
+
+    /** The request reserved or joined the one pending follow-up of the task. */
+    QUEUED
+}
+
+/**
+ * The receipt of a run-now request.
+ *
+ * @property taskId The task the request was made for.
+ * @property disposition What became of the request.
+ * @property executionId The identity of the execution that satisfies the request, when the
+ *   backend knows it. It is `null` when the backend cannot name it - the request is still
+ *   satisfied, the caller simply has nothing to await yet.
+ */
+data class RunNowReceipt(
+    val taskId: String,
+    val disposition: RunNowDisposition,
+    val executionId: ExecutionId? = null
+)
 
 data class BackendTaskRequest(
     val id: String,

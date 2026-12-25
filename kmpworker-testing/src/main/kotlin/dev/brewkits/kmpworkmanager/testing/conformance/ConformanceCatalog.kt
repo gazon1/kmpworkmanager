@@ -74,6 +74,16 @@ object ConformanceCatalog {
         ConformanceGroup(
             "immediate-execution", BackendCapability.IMMEDIATE_EXECUTION, ConformanceCoverage.COVERED
         ),
+        ConformanceGroup(
+            "execution-outcome-observation",
+            BackendCapability.EXECUTION_OUTCOME_OBSERVATION,
+            ConformanceCoverage.DEFERRED,
+            "covered by BackendContractSuite with controlled workers"
+        ),
+        ConformanceGroup(
+            "follow-up-scheduling", BackendCapability.FOLLOW_UP_SCHEDULING, ConformanceCoverage.DEFERRED,
+            "covered by the Android and JVM follow-up policy tests"
+        ),
         ConformanceGroup("device-idle-constraint", BackendCapability.DEVICE_IDLE, ConformanceCoverage.TOLERANT),
         ConformanceGroup(
             "allow-while-idle-constraint", BackendCapability.ALLOW_WHILE_IDLE, ConformanceCoverage.TOLERANT

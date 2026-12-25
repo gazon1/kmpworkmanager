@@ -228,9 +228,19 @@ class DurableSpikeBackend(
         executionTime: Instant,
         policy: ExistingPolicy,
     ): EnqueueOutcome = when (policy) {
-        ExistingPolicy.KEEP -> {
+        ExistingPolicy.KEEP,
+        ExistingPolicy.QUEUE_ONE_FOLLOW_UP,
+        -> {
             // "There is already one of these, do nothing": the existing row is not touched at all,
             // so neither its payload nor its schedule can change.
+            //
+            // QUEUE_ONE_FOLLOW_UP is KEEP *at the registration level*: the registration of the
+            // task is left exactly as it is. The difference of that policy lives at the
+            // execution level - one additional execution is retained and runs after the running
+            // one has exited - and this substrate models registrations only: one row per id, and
+            // the engine's primary key forbids a second row for the same id. The spike therefore
+            // registers the request and keeps the registration; the retained follow-up itself is
+            // not expressible here and is recorded as a finding in the ADR.
             val created = scheduler.scheduleIfNotExists(instance, executionTime)
             EnqueueOutcome(scheduled = created, keptExisting = !created)
         }

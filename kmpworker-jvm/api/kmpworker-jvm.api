@@ -4,6 +4,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmBackend : dev/brewkits/kmp
 	public fun <init> ()V
 	public fun <init> (Ljava/time/Clock;Lkotlinx/coroutines/CoroutineScope;I)V
 	public synthetic fun <init> (Ljava/time/Clock;Lkotlinx/coroutines/CoroutineScope;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
@@ -19,6 +20,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmBackend : dev/brewkits/kmp
 	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ldev/brewkits/kmpworkmanager/backend/BackendRunNowRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun runNow (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
 }
@@ -32,6 +34,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmBackendKt {
 
 public final class dev/brewkits/kmpworkmanager/jvm/JvmTaskScheduler : dev/brewkits/kmpworkmanager/background/domain/BackgroundTaskScheduler {
 	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/BackendRuntime;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun beginWith (Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
 	public fun beginWith (Ljava/util/List;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
 	public fun cancel (Ljava/lang/String;)V
@@ -45,5 +48,6 @@ public final class dev/brewkits/kmpworkmanager/jvm/JvmTaskScheduler : dev/brewki
 	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun observeTaskState (Ljava/lang/String;)Lkotlinx/coroutines/flow/Flow;
 	public fun queryTasks (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 

@@ -193,11 +193,6 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                 "One-time tasks with an optional delay"
             ),
             CapabilitySupport(
-                BackendCapability.IMMEDIATE_EXECUTION,
-                Guarantee.BEST_EFFORT,
-                "A one-time task without a delay starts at once"
-            ),
-            CapabilitySupport(
                 BackendCapability.TASK_CANCELLATION,
                 Guarantee.BEST_EFFORT,
                 "A task that has not run yet is dropped"
@@ -332,7 +327,7 @@ application registered.
 | | Sample |
 |---|---|
 | Implemented | `enqueue` for a one-time trigger (with or without an initial delay), `cancel(id)` for a task that has not run yet, `start`, `close`. |
-| Declared capabilities | `ONE_TIME` (guaranteed), `IMMEDIATE_EXECUTION`, `TASK_CANCELLATION` (best effort). |
+| Declared capabilities | `ONE_TIME` (guaranteed), `TASK_CANCELLATION` (best effort). |
 | Intentionally absent | Periodic, exact, windowed and content-URI triggers, chains, tags, deadlines, query, state observation, execution history, cancellation by tag, by worker key or of all tasks. Each of them answers `BackendResult.Unsupported` with the missing capability. |
 | Durability | None. The sample is in-process only. |
 
@@ -618,8 +613,7 @@ The suite prints a report and writes the same information into the JUnit XML:
 ```
 KMP WorkManager backend conformance report
   backend: example.inline (Inline sample), implementation version: unknown
-  declared capabilities (3): [IMMEDIATE_EXECUTION, ONE_TIME, TASK_CANCELLATION]
-  groups: 16 passed, 0 failed, 22 skipped, 0 advertised but not covered
+  declared capabilities (2): [ONE_TIME, TASK_CANCELLATION]
   PASSED one-time
   SKIPPED query - capability TASK_QUERY is not advertised by backend 'example.inline'
 ```

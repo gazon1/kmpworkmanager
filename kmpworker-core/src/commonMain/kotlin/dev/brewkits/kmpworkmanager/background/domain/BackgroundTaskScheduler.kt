@@ -47,6 +47,75 @@ interface BackgroundTaskScheduler {
         deadlineMs: Long? = null
     ): ScheduleResult
 
+    /**
+     * Starts an already registered task right now, without touching its schedule.
+     *
+     * The contract is identical on every backend that supports it:
+     *
+     * - no execution of the task is active: the request **starts** one;
+     * - an immediate execution is booked and has yet to begin: the request is **coalesced**
+     *   into it and shares its identity;
+     * - an execution is running: the request reserves the one **queued** follow-up of the
+     *   task. It starts only after the running execution has physically exited. Every
+     *   further request while the follow-up is pending receives the same follow-up ID.
+     *   Once the follow-up runs, another request can reserve its one successor.
+     *
+     * A run-now never resets, replaces or shifts a recurring schedule, and it never starts
+     * a second execution of the same task while one is running.
+     *
+     * The result says what became of the *request*. It does not promise that the work is
+     * finished - completion is observed through [awaitExecution].
+     *
+     * ```kotlin
+     * when (val outcome = scheduler.runNow(id = "sync")) {
+     *     is RunNowOutcome.Started -> println("running as " + outcome.executionId.value)
+     *     is RunNowOutcome.Coalesced -> println("sharing an execution already requested")
+     *     is RunNowOutcome.Queued -> println("will run again after the current run")
+     *     is RunNowOutcome.UnknownTask -> println("no such task")
+     *     is RunNowOutcome.Rejected -> println("refused: " + outcome.reason)
+     * }
+     * ```
+     *
+     * @throws dev.brewkits.kmpworkmanager.backend.UnsupportedBackendCapabilityException if the
+     *   backend does not implement immediate execution.
+     */
+    suspend fun runNow(id: String): RunNowOutcome =
+        throw dev.brewkits.kmpworkmanager.backend.UnsupportedBackendCapabilityException(
+            dev.brewkits.kmpworkmanager.backend.BackendCapability.IMMEDIATE_EXECUTION,
+            "This scheduler does not support run-now requests"
+        )
+
+    /**
+     * Awaits the terminal outcome of one particular execution.
+     *
+     * The execution identity comes from a [runNow] receipt or from any other source that
+     * names an execution. A task id is **not** an execution id: one task runs many times, and
+     * only the execution identity says which run the caller is waiting for.
+     *
+     * ```kotlin
+     * val request = scheduler.runNow(id = "sync")
+     * val executionId = (request as? RunNowOutcome.Started)?.executionId ?: return@launch
+     * when (val result = scheduler.awaitExecution(executionId)) {
+     *     is ExecutionOutcome.Succeeded -> showSynced()
+     *     is ExecutionOutcome.Failed -> showError(result.message)
+     *     is ExecutionOutcome.Cancelled -> showCancelled()
+     *     else -> Unit
+     * }
+     * ```
+     *
+     * An unknown or already pruned execution id answers with [ExecutionOutcome.Unknown]
+     * instead of waiting forever. Cancelling the waiter cancels the *waiter* only: the
+     * execution keeps running, and the other waiters keep their answer.
+     *
+     * @throws dev.brewkits.kmpworkmanager.backend.UnsupportedBackendCapabilityException if the
+     *   backend cannot report the outcome of an execution.
+     */
+    suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome =
+        throw dev.brewkits.kmpworkmanager.backend.UnsupportedBackendCapabilityException(
+            dev.brewkits.kmpworkmanager.backend.BackendCapability.EXECUTION_OUTCOME_OBSERVATION,
+            "This scheduler does not support execution outcome observation"
+        )
+
     /** Cancels a pending or running task by its unique ID. */
     fun cancel(id: String)
 

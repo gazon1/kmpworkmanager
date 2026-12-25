@@ -5,6 +5,8 @@ import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRecurrenceRequest
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
+import dev.brewkits.kmpworkmanager.backend.RunNowDisposition
+import dev.brewkits.kmpworkmanager.backend.RunNowReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.RecurrenceRule
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
@@ -102,7 +104,8 @@ class JvmBackendConsumerTest {
                 )
             )
             val now = backend.runNow("sync-later")
-            assertIs<BackendResult.Success<*>>(now)
+            val receipt = assertIs<BackendResult.Success<RunNowReceipt>>(now)
+            assertEquals(RunNowDisposition.STARTED, receipt.value.disposition)
             withTimeout(10_000) { ran.await() }
         } finally {
             runtime.close()
@@ -161,8 +164,11 @@ class JvmBackendConsumerTest {
 
             // The recurring execution is in flight: the run-nows are queued behind it - no
             // second execution starts next to the running one.
-            assertIs<BackendResult.Success<*>>(backend.runNow("sync-periodic"))
-            assertIs<BackendResult.Success<*>>(backend.runNow("sync-periodic"))
+            val firstReceipt = assertIs<BackendResult.Success<RunNowReceipt>>(backend.runNow("sync-periodic"))
+            val secondReceipt = assertIs<BackendResult.Success<RunNowReceipt>>(backend.runNow("sync-periodic"))
+            assertEquals(RunNowDisposition.QUEUED, firstReceipt.value.disposition)
+            // The second request is coalesced into the follow-up the first one reserved.
+            assertEquals(firstReceipt.value.executionId, secondReceipt.value.executionId)
             assertEquals(1, runs.get(), "a run-now executed the worker twice at once")
 
             // Once the recurring execution is over, the two run-nows produce exactly one

@@ -132,6 +132,7 @@ kotlin {
                 implementation(libs.androidx.test.core)
                 implementation(libs.robolectric)
                 implementation(libs.androidx.work.testing)
+                implementation(project(":kmpworker-testing-android"))
                 // The published capability catalog and report of the reusable backend
                 // conformance suite (issue #10). The Android backend runs the guarantees
                 // that are expressible through the public SPI against that catalog.

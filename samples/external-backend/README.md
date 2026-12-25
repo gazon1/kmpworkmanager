@@ -85,8 +85,7 @@ staging step:
 [InlineBackend](src/main/kotlin/example/backend/InlineBackend.kt) implements the public
 `PlatformBackend` contract and nothing else:
 
-- **Declared capabilities:** `ONE_TIME` (guaranteed), `IMMEDIATE_EXECUTION` and
-  `TASK_CANCELLATION` (best effort). The declaration is truthful - the conformance suite proves it.
+- **Declared capabilities:** `ONE_TIME` (guaranteed) and `TASK_CANCELLATION` (best effort).
 - **Supported operations:** `enqueue` (one-time trigger, with or without an initial delay) and
   `cancel(id)` for a task that has not run yet.
 - **Intentionally unsupported:** every other trigger (periodic, exact, windowed, content URI),

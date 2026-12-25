@@ -152,14 +152,18 @@ public class dev/brewkits/kmpworkmanager/background/data/NativeTaskScheduler : d
 	public static final field Companion Ldev/brewkits/kmpworkmanager/background/data/NativeTaskScheduler$Companion;
 	public static final field KEY_CHAIN_ID Ljava/lang/String;
 	public static final field KEY_DEADLINE_MS Ljava/lang/String;
+	public static final field KEY_EXECUTION_ID Ljava/lang/String;
 	public static final field KEY_INPUT_JSON_FILE Ljava/lang/String;
 	public static final field KEY_MAX_RETRIES Ljava/lang/String;
 	public static final field KEY_MERGE_PREVIOUS_OUTPUT Ljava/lang/String;
+	public static final field KEY_RUN_NOW Ljava/lang/String;
 	public static final field KEY_STEP_INDEX Ljava/lang/String;
 	public static final field KEY_STEP_OUTPUT Ljava/lang/String;
+	public static final field KEY_TASK_ID Ljava/lang/String;
 	public static final field KEY_TOTAL_STEPS Ljava/lang/String;
 	public static final field TAG_KMP_TASK Ljava/lang/String;
 	public fun <init> (Landroid/content/Context;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun beginWith (Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
 	public fun beginWith (Ljava/util/List;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
 	public fun cancel (Ljava/lang/String;)V
@@ -174,6 +178,7 @@ public class dev/brewkits/kmpworkmanager/background/data/NativeTaskScheduler : d
 	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun observeTaskState (Ljava/lang/String;)Lkotlinx/coroutines/flow/Flow;
 	public fun queryTasks (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 
 public final class dev/brewkits/kmpworkmanager/background/data/NativeTaskScheduler$Companion {

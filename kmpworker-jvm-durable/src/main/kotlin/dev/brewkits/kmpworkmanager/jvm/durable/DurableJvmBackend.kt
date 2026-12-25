@@ -19,6 +19,7 @@ import dev.brewkits.kmpworkmanager.backend.Guarantee
 import dev.brewkits.kmpworkmanager.backend.PlatformBackend
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
+import dev.brewkits.kmpworkmanager.backend.validateChainPolicy
 import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
@@ -100,11 +101,6 @@ val durableJvmBackendCapabilities: BackendCapabilities = BackendCapabilities(
             BackendCapability.PERIODIC_FLEX,
             Guarantee.BEST_EFFORT,
             "The run is placed in the second half of the flex window of each period"
-        ),
-        CapabilitySupport(
-            BackendCapability.IMMEDIATE_EXECUTION,
-            Guarantee.BEST_EFFORT,
-            "A one-time registration without a delay runs as soon as the scheduler polls it"
         ),
         CapabilitySupport(
             BackendCapability.PERSISTENT_SCHEDULE,
@@ -327,6 +323,9 @@ class DurableJvmBackend(
 
     override suspend fun enqueue(request: BackendTaskRequest): BackendResult<ScheduleReceipt> {
         notReady()?.let { return it }
+        if (request.policy == ExistingPolicy.QUEUE_ONE_FOLLOW_UP) {
+            return BackendResult.Unsupported(BackendCapability.FOLLOW_UP_SCHEDULING)
+        }
         validateId(request.id, request.workerKey)?.let { return it }
         unsupportedConstraint(request.constraints)?.let { return it }
         invalidFlex(request)?.let { return it }
@@ -340,6 +339,7 @@ class DurableJvmBackend(
 
     override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
         notReady()?.let { return it }
+        validateChainPolicy(request.policy)?.let { return it }
         if (request.id.isBlank() || request.steps.isEmpty() || request.steps.any { it.isEmpty() }) {
             return BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "A chain needs an id and non-empty steps")
         }

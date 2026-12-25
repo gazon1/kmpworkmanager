@@ -32,6 +32,9 @@ kotlin {
         jvmTest.dependencies {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
+            // The shared backend contract suite: the very same checks the Android backend
+            // runs, so the two backends cannot drift apart.
+            implementation(project(":kmpworker-testing-android"))
         }
     }
 

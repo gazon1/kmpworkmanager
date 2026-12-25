@@ -174,7 +174,7 @@ jobs:
           git push origin HEAD:main
           git push origin "${{ steps.version.outputs.tag }}"
 
-      # ── 7. Build, sign and bundle all six modules ──────────────────────────
+      # ── 7. Build, sign and bundle every published module ───────────────────
       #
       # The root `generateFullMavenZip` task is the single source of truth:
       #   - depends on `publishAllPublicationsToMavenCentralLocalRepository`
