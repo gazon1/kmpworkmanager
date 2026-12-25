@@ -7,7 +7,7 @@ friend path and no repository source path.
 
 ```kotlin
 dependencies {
-    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.1.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```

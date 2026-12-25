@@ -62,8 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --tags --force origin
-          git rev-parse -q --verify "refs/tags/v4.0.0" >/dev/null \
-            || { echo "::error::the migration baseline tag v4.0.0 is missing; create it as documented in docs/releasing.md before semantic-release runs (otherwise the first release would be 1.0.0)"; exit 1; }
+          bash scripts/release/verify-baseline-tag.sh 6b26176b9d59cdea4d89e0ca1beb54563b7ad314
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           install: true
@@ -104,8 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --tags --force origin
-          git rev-parse -q --verify "refs/tags/v4.0.0" >/dev/null \
-            || { echo "::error::the migration baseline tag v4.0.0 is missing; create it as documented in docs/releasing.md before semantic-release runs (otherwise the first release would be 1.0.0)"; exit 1; }
+          bash scripts/release/verify-baseline-tag.sh 6b26176b9d59cdea4d89e0ca1beb54563b7ad314
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           install: true

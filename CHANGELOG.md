@@ -5,6 +5,26 @@ All notable changes to KMP WorkManager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+# [4.1.0](https://github.com/gazon1/kmpworkmanager/compare/v4.0.0...v4.1.0) (2026-12-25)
+
+### Bug Fixes
+
+* **android:** roll back the prepared runtime when the eager initialization fails ([ca3d93e](https://github.com/gazon1/kmpworkmanager/commit/ca3d93e66c371994b43c399e85eaf6711f34441c))
+* **boundary:** forbid Android archives on every JVM classpath ([1b11d23](https://github.com/gazon1/kmpworkmanager/commit/1b11d233a5888f2c955f606215b9384874e5db29))
+* **core:** claim the backend before the runtime exists and keep the measured duration when the worker cleanup fails ([93657a8](https://github.com/gazon1/kmpworkmanager/commit/93657a8ced578c2c8264f8fdaa1d2f7942563234))
+* **core:** contain telemetry callback cancellations and exclude the start hook from the duration ([df8020d](https://github.com/gazon1/kmpworkmanager/commit/df8020d5a3d8855176096127d350c32b14c00aa3)), references [#32](https://github.com/gazon1/kmpworkmanager/issues/32)
+* **core:** identity-based backend ownership, unified startup rollback and monotonic telemetry durations ([92a96aa](https://github.com/gazon1/kmpworkmanager/commit/92a96aa0413e3dc65649436bb738a9dbd31e4d21)), closes [#52](https://github.com/gazon1/kmpworkmanager/issues/52)
+* **core:** propagate a fatal error from doWork instead of reporting it as a worker failure ([b0ac23f](https://github.com/gazon1/kmpworkmanager/commit/b0ac23f59465bb4683c5bc092ad26b28df3c1fc5))
+* **jvm:** align the deadline tests with the SPI contract of the runtime ([#66](https://github.com/gazon1/kmpworkmanager/issues/66)) ([f555887](https://github.com/gazon1/kmpworkmanager/commit/f5558872494dfd1a7ff4b7389e2ce4a7e4eee093))
+* **release:** validate the exact v4.0.0 bootstrap baseline ([#79](https://github.com/gazon1/kmpworkmanager/issues/79)) ([8643eb0](https://github.com/gazon1/kmpworkmanager/commit/8643eb0479acd0a6d014660571097230b7eb179d))
+* **release:** validate the release version and check every published classpath ([3981e12](https://github.com/gazon1/kmpworkmanager/commit/3981e12180d4a3886bfdafcf8810b9667e305d7a))
+
+### Features
+
+* **core:** instance-scoped runtime ownership, explicit capability semantics, runtime-owned telemetry and close failure policy ([f9bd87a](https://github.com/gazon1/kmpworkmanager/commit/f9bd87a54acb5fc68ada12f7996faa4a25e0d171)), references [#6](https://github.com/gazon1/kmpworkmanager/issues/6) [#7](https://github.com/gazon1/kmpworkmanager/issues/7) [#32](https://github.com/gazon1/kmpworkmanager/issues/32) [#33](https://github.com/gazon1/kmpworkmanager/issues/33) [#36](https://github.com/gazon1/kmpworkmanager/issues/36)
+* **jvm:** the opt-in durable JVM backend and the shared conformance suite ([#40](https://github.com/gazon1/kmpworkmanager/issues/40)-[#46](https://github.com/gazon1/kmpworkmanager/issues/46)) ([#68](https://github.com/gazon1/kmpworkmanager/issues/68)) ([3d14579](https://github.com/gazon1/kmpworkmanager/commit/3d145796d78c4f658878192312aa6041615048c3)), closes [#42](https://github.com/gazon1/kmpworkmanager/issues/42) [#45](https://github.com/gazon1/kmpworkmanager/issues/45), references [#45](https://github.com/gazon1/kmpworkmanager/issues/45) [#69](https://github.com/gazon1/kmpworkmanager/issues/69) [#70](https://github.com/gazon1/kmpworkmanager/issues/70)
+* portable runNow(), execution observation, QUEUE_ONE_FOLLOW_UP, optional Koin module ([#67](https://github.com/gazon1/kmpworkmanager/issues/67)) ([cca04fd](https://github.com/gazon1/kmpworkmanager/commit/cca04fd7d5e19cfd3f9d4ff36792d7c9002efa0d)), references [#57](https://github.com/gazon1/kmpworkmanager/issues/57) [#58](https://github.com/gazon1/kmpworkmanager/issues/58) [#59](https://github.com/gazon1/kmpworkmanager/issues/59) [#60](https://github.com/gazon1/kmpworkmanager/issues/60) [#62](https://github.com/gazon1/kmpworkmanager/issues/62)
+
 ## [4.0.0] - 2026-12-23
 
 **BREAKING: the iOS backend is removed. The supported platforms are Android and JVM
@@ -1075,5 +1095,3 @@ hadn't reached Maven Central yet.
 ### release
 
 - **BREAKING** Version 2.0.0 - Package namespace migration ([`54d3b67`](https://github.com/brewkits/kmpworkmanager/commit/54d3b67b373f7c204c8de2f21891fa3d69a246c6))
-
-

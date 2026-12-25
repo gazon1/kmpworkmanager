@@ -9,7 +9,7 @@ Declare the Core dependency in a JVM project.
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.1.0")
 }
 ```
 

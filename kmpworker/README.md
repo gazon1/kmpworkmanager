@@ -83,7 +83,7 @@ KmpWorkManager.initialize(
 
 ```kotlin
 commonMain.dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")
 }
 ```
 
@@ -91,7 +91,7 @@ commonMain.dependencies {
 
 ```toml
 [versions]
-kmpworkmanager = "v4.0.0"
+kmpworkmanager = "v4.1.0"
 
 [libraries]
 kmpworkmanager = { module = "com.github.gazon1.kmpworkmanager:kmpworkmanager", version.ref = "kmpworkmanager" }

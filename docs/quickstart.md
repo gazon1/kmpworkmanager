@@ -31,10 +31,10 @@ Add KMP WorkManager to your `build.gradle.kts` (module level):
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")
             // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
             // Requires Ktor 3; see docs/MIGRATION_V3.0.0.md.
-            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.1.0")
         }
     }
 }
@@ -115,7 +115,7 @@ androidMain.dependencies {
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0") // JVM backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.1.0") // JVM backend (includes Core)
 }
 ```
 
