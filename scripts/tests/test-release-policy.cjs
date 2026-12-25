@@ -353,7 +353,8 @@ async function main() {
         assert.match(workflow, /fetch-depth: 0/);
         assert.match(workflow, /cancel-in-progress: false/);
         assert.match(workflow, /Require the migration baseline tag/);
-        assert.match(workflow, /refs\/tags\/v4\.0\.0/);
+        assert.equal((workflow.match(/bash scripts\/release\/verify-baseline-tag\.sh 6b26176b9d59cdea4d89e0ca1beb54563b7ad314/g) || []).length, 2,
+            "both dry-run and publication must verify the exact immutable migration baseline");
         assert.doesNotMatch(workflow, /The commit must be the tip of main/);
         assert.doesNotMatch(workflow, /main must still be at this commit/);
         assert.match(workflow, /Resolve release state/);
@@ -387,6 +388,54 @@ async function main() {
         assert.doesNotMatch(workflow, /RELEASE_APP|create-github-app-token|Maven Central|SIGNING_/);
         assert.match(read("docs/releasing.md"), /https:\/\/jitpack\.io\/com\/github\/gazon1\/kmpworkmanager\/<tag>\/build\.log/);
         assert.match(read("docs/releasing.md"), /com\.github\.gazon1\.kmpworkmanager:kmpworkmanager-jvm/);
+    });
+
+    await test("baseline verifier rejects missing or misplaced tags and accepts lightweight/annotated tags", () => {
+        const verify = (repo, expected) => runProcess(
+            "bash",
+            [path.join(ROOT, "scripts/release/verify-baseline-tag.sh"), expected],
+            { cwd: repo.work, env: repo.env }
+        );
+
+        const valid = createReleaseFixture();
+        try {
+            const expected = valid.git(["rev-parse", "HEAD"]);
+            const result = verify(valid, expected);
+            assert.equal(result.status, 0, result.stderr);
+            assert.match(result.stdout, /Verified v4\\.0\\.0 baseline/);
+
+            valid.git(["tag", "-d", "v4.0.0"]);
+            valid.git(["tag", "-a", "v4.0.0", "-m", "annotated migration baseline", expected]);
+            const annotated = verify(valid, expected);
+            assert.equal(annotated.status, 0, annotated.stderr);
+        } finally {
+            valid.cleanup();
+        }
+
+        const missing = createReleaseFixture();
+        try {
+            const expected = missing.git(["rev-parse", "HEAD"]);
+            missing.git(["tag", "-d", "v4.0.0"]);
+            const result = verify(missing, expected);
+            assert.notEqual(result.status, 0);
+            assert.match(result.stderr, /v4\\.0\\.0.*missing/i);
+        } finally {
+            missing.cleanup();
+        }
+
+        const misplaced = createReleaseFixture();
+        try {
+            const expected = misplaced.git(["rev-parse", "HEAD"]);
+            misplaced.commit("chore: unrelated commit");
+            const wrong = misplaced.git(["rev-parse", "HEAD"]);
+            misplaced.git(["tag", "-f", "v4.0.0", wrong]);
+            const result = verify(misplaced, expected);
+            assert.notEqual(result.status, 0);
+            assert.match(result.stderr, /expected the migration baseline/i);
+            assert.match(result.stderr, new RegExp(wrong));
+        } finally {
+            misplaced.cleanup();
+        }
     });
 
     await test("version-sync rewrites VERSION_NAME and current JitPack coordinates only", () => {
