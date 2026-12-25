@@ -290,7 +290,15 @@ class BugFixes_v240_AndroidTest {
             // so reset before invoking or the sweep silently does nothing.
             NativeTaskScheduler.resetCleanupStartedForTesting()
             NativeTaskScheduler.cleanupZombieInputFiles(context)
-            Thread.sleep(500L) // Give coroutine time to run
+            // The sweep runs in the background on Dispatchers.IO: wait for it in real time.
+            // A fixed sleep is a race - on a loaded machine the coroutine has not run yet
+            // when the sleep is over, and the test fails for a reason that has nothing to do
+            // with the cleanup.
+            var waited = 0L
+            while (oldFile.exists() && waited < 10_000L) {
+                Thread.sleep(50L)
+                waited += 50L
+            }
 
             assertFalse("File older than 24h must be deleted by zombie cleanup", oldFile.exists())
             assertTrue("Fresh file must NOT be deleted by zombie cleanup", freshFile.exists())
