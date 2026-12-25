@@ -15,12 +15,12 @@
 
 An iOS integration is a **new backend implementation**, not a Core restoration:
 
-* `kmpworker-core` (`dev.brewkits:kmpworkmanager-core`) stays platform-neutral: no `platform.*`,
-  `kotlin.native.*`, `kotlinx.cinterop.*`, Foundation, UIKit, Darwin or BGTaskScheduler types,
-  and no Kotlin/Native-only dependencies.
+* `kmpworker-core` (`com.github.gazon1.kmpworkmanager:kmpworkmanager-core`) stays platform-neutral:
+  no `platform.*`, `kotlin.native.*`, `kotlinx.cinterop.*`, Foundation, UIKit, Darwin or
+  BGTaskScheduler types, and no Kotlin/Native-only dependencies.
 * All Apple-specific code lives in a **separate artifact**, e.g. `kmpworker-ios`
-  (`dev.brewkits:kmpworkmanager-ios`), which depends on the **published** Core/SPI artifact
-  and on Apple frameworks - never the other way around.
+  (`com.github.gazon1.kmpworkmanager:kmpworkmanager-ios`), which depends on the **published**
+  Core/SPI artifact and on Apple frameworks - never the other way around.
 * The iOS artifact implements the **existing public SPI** (`PlatformBackend`,
   `BackendOperations`, `BackendCapabilities`). If a genuinely new requirement cannot be
   expressed through the current SPI, propose a **versioned additive** SPI change in a separate
@@ -59,7 +59,7 @@ settings.gradle.kts
 The iOS module:
 
 * depends on `api(project(":kmpworker-core"))` (or the published
-  `dev.brewkits:kmpworkmanager-core:<version>` coordinate);
+  `com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v<version>` coordinate);
 * **must not** depend on `kmpworker` (the Android facade) - AndroidX does not exist on iOS;
 * owns its own `iosX64` / `iosArm64` / `iosSimulatorArm64` targets, its own
   `iosMain` / `iosTest` source sets and its own framework linking;
@@ -91,10 +91,12 @@ reaches into the app itself, and the app never pokes at backend internals.
 
 ```kotlin
 class IosBackend : PlatformBackend {
+
     override val descriptor: BackendDescriptor = BackendDescriptor(
-        id = "kmpworker-ios",
-        platform = "ios",
-        version = BuildConfig.VERSION_NAME,
+        id = BackendId("kmpworker-ios"),
+        displayName = "iOS backend",
+        spiMajor = BACKEND_SPI_MAJOR,
+        implementationVersion = "1.0.0"
     )
 
     override val capabilities: BackendCapabilities = BackendCapabilities(
@@ -109,6 +111,12 @@ class IosBackend : PlatformBackend {
     override suspend fun close() { /* release resources, do NOT cancel durable schedules */ }
 }
 ```
+
+The descriptor is the SPI v1 shape: an opaque `BackendId`, a human-readable `displayName` and the
+`spiMajor` of the contract the backend implements (`BACKEND_SPI_MAJOR` of the Core release it
+is compiled against). A backend that reports a different `spiMajor` is refused by Core at
+startup, so the constant is the only correct value - a hard-coded number would drift as soon
+as the SPI grows.
 
 Contract points that must hold (see `PlatformBackend` KDoc):
 
@@ -210,6 +218,8 @@ when all five columns are filled in and the required conformance tests exist and
 | `PROCESS_DEATH_RECOVERY` | reconciliation on launch | | Only if the backend implements it | | |
 | `BOOT_RECOVERY` | n/a (iOS has no boot event) | | No equivalent | `Unsupported(BOOT_RECOVERY)` | |
 | `IMMEDIATE_EXECUTION` | in-process execution | | Not durable across process death | | |
+| `EXECUTION_OUTCOME_OBSERVATION` | backend-owned execution identity + outcome store | | The outcome belongs to the execution it was started for and has to outlive it | | |
+| `FOLLOW_UP_SCHEDULING` | backend-owned one-follow-up bound | | At most one follow-up per task identity - a second request is refused, never merged | | |
 
 Rules for filling the table:
 
@@ -254,6 +264,19 @@ Those are owned by:
   operations, cancellation, concurrency, late callbacks, two-runtime event isolation);
 * **#11** - the standalone external consumer that uses only the published Core/SPI artifact and
   executes that conformance suite.
+
+Both are implemented, so the references below are the **actual** artifacts and commands - a
+future iOS backend uses them, it does not recreate them:
+
+| What | Where | How it is run |
+|---|---|---|
+| The suite itself | module `kmpworker-testing`, published as `com.github.gazon1.kmpworkmanager:kmpworkmanager-testing` | `./gradlew :kmpworker-testing:check` |
+| What a backend runs | `dev.brewkits.kmpworkmanager.testing.conformance.BackendConformanceTest` - a subclass that only says *which* backend to check | `./gradlew :kmpworker-testing:check` |
+| The suite report | printed by the run and written into the JUnit XML of the consumer build | - |
+| The external consumer | `samples/external-backend` - a standalone Gradle build that resolves the **staged** Core and testing artifacts and never a `project(...)` dependency | `scripts/test-core-consumer.sh` |
+| The consumer's negative fixture | `samples/external-backend/src/test/kotlin/example/backend/ConformanceNegativeTest.kt` - a backend that advertises a capability it does not implement has to **fail** the suite | `scripts/test-core-consumer.sh` |
+| The CI job that runs both | `Published Core backend sample and conformance suite` in `.github/workflows/build.yml` | - |
+| How to implement a backend against the SPI | `docs/backend-developer-guide.md` | - |
 
 A future iOS backend **must** run the #10 suite and must be exercised by the #11 consumer
 pattern. Both are prerequisites for closing an iOS backend integration - do not duplicate
@@ -321,9 +344,13 @@ not be advertised as a supported platform.
 ## 9. Related documents
 
 * `docs/ARCHITECTURE.md` - module layout and the Core/Android/JVM split.
+* `docs/backend-developer-guide.md` - how to implement, test and publish a backend against the SPI.
 * `docs/jvm-backend.md` - the reference implementation of a non-Android backend.
 * `docs/api-reference.md` - public API and SPI surface.
 * `docs/MIGRATION_V4.0.0.md` - the 4.0.0 platform-support change (iOS removal).
 * `gradle/verify-platform-boundary.gradle.kts` - the automated boundary guard.
-* Issue **#10** - shared backend conformance suite.
-* Issue **#11** - external consumer / fixture pattern.
+* `kmpworker-testing/` - the shared backend conformance suite (issue **#10**).
+* `samples/external-backend/` - the standalone external consumer (issue **#11**).
+* `scripts/test-core-consumer.sh` - publishes Core and the suite and runs the consumer against them.
+* `scripts/validate-ios-backend-guide.sh` - keeps this guide in sync with the SPI and with the
+  artifacts it references.
