@@ -144,8 +144,9 @@ internal class NativeExecutionCoordinator(
      * and the registration has to say the same, or a follow-up of the replaced registration
      * would still be started.
      */
-    fun register(taskId: String, task: RegisteredTask, policy: ExistingPolicy): Boolean =
-        transition {
+    fun register(taskId: String, task: RegisteredTask, policy: ExistingPolicy): Boolean {
+        var replaced = false
+        val registered = transition {
             if (synchronized(lock) { closed }) return false
             val current = store.generation(taskId)
             val registration = store.registration(taskId)
@@ -165,9 +166,17 @@ internal class NativeExecutionCoordinator(
             }
             removed.forEach { cancelExecution(it.executionId) }
             started.forEach { cancelExecution(it) }
-            if (generation != current) invalidateSubmissions(setOf(taskId))
+            if (generation != current) {
+                invalidateSubmissions(setOf(taskId))
+                replaced = true
+            }
             true
         }
+        // The execution that occupies the slot of the task belongs to the registration that
+        // is gone: an execution that never started must not hold the slot for ever.
+        if (replaced) invalidateActiveExecution(taskId)
+        return registered
+    }
 
     /**
      * Cancels the registrations that match, with everything that belongs to them.
@@ -184,7 +193,7 @@ internal class NativeExecutionCoordinator(
      * registration that comes after it.
      */
     fun cancelTasks(matches: (taskId: String, task: RegisteredTask) -> Boolean) {
-        transition {
+        val affected = transition {
             if (synchronized(lock) { closed }) return
             val matching = store.registrations()
                 .filter { matches(it.key, it.value) }
@@ -194,7 +203,11 @@ internal class NativeExecutionCoordinator(
             removed.forEach { cancelExecution(it.executionId) }
             started.forEach { cancelExecution(it) }
             invalidateSubmissions(matching)
+            matching
         }
+        // The execution that occupies the slot of a cancelled task must not hold it: an
+        // execution that never started would block every later execution of the task.
+        affected.forEach { invalidateActiveExecution(it) }
     }
 
     /**
@@ -216,6 +229,142 @@ internal class NativeExecutionCoordinator(
         obsolete.forEach { submission ->
             work.cancel(submission.executionId)
             submission.acknowledgement.complete(staleImmediateRequest())
+        }
+    }
+
+    /**
+     * Handles the execution that occupies the slot of a task whose registration is gone.
+     *
+     * A registration that is cancelled or replaced must not leave an execution behind: an
+     * execution that WorkManager accepted but that never started holds the slot of the task
+     * for ever, and no later registration of the task could run.
+     *
+     * A worker that runs keeps the slot until it is over - its report is the answer for the
+     * execution, and the slot belongs to it until then.
+     */
+    private fun invalidateActiveExecution(taskId: String) {
+        val executionId = synchronized(lock) {
+            val slot = slots.current(taskId) ?: return
+            if (slot.started) return
+            slot.executionId
+        }
+        scope.launch { cancelUnstartedExecution(taskId, executionId) }
+    }
+
+    /**
+     * Cancels the work of an execution that has not started and gives the slot of its task back.
+     *
+     * The work of the execution is cancelled by its own id: the unique work of the task does
+     * not promise that the worker of the execution reports anything, and a worker that never
+     * runs reports nothing at all.
+     *
+     * The slot is only released once WorkManager confirmed that the work is terminal - or that
+     * it is gone. A cancellation that is not confirmed keeps the slot blocked and is retried: a
+     * new execution of the task must never start next to the old one.
+     *
+     * Returns true when the slot was released, false when the execution keeps it.
+     */
+    private suspend fun cancelUnstartedExecution(taskId: String, executionId: String): Boolean {
+        var waitMillis = INITIAL_WORK_MANAGER_RETRY_MS
+        var attempt = 0
+        while (attempt < CANCELLATION_ATTEMPTS) {
+            // The wait happens between two attempts: the last attempt does not delay the
+            // answer of the waiters any further.
+            if (attempt > 0) {
+                delay(waitMillis)
+                waitMillis = nextWorkManagerRetryDelay(waitMillis)
+            }
+            attempt++
+            val slot = slots.current(taskId)
+            // The slot is gone, or another execution holds it: there is nothing to release.
+            if (slot == null || slot.executionId != executionId) return true
+            // The worker of the execution took it: it reports the outcome itself and gives
+            // the slot back when it is over.
+            if (slot.started) return false
+            val outcome = confirmCancellation(executionId)
+            if (outcome != null) {
+                releaseUnstartedExecution(taskId, executionId, outcome)
+                return true
+            }
+        }
+        Logger.w(
+            LogTags.SCHEDULER,
+            "The cancellation of the execution '" + executionId + "' was not confirmed - its slot stays blocked"
+        )
+        // The waiter of the execution is not left without an answer: the result of an
+        // execution whose cancellation could not be confirmed cannot be determined.
+        outcomes.publishDerived(executionId, ExecutionOutcome.Unknown)
+        return false
+    }
+
+    /**
+     * Cancels the work of an execution and reads the outcome its state stands for.
+     *
+     * Returns null while the cancellation is not confirmed: the work is neither terminal nor
+     * gone, and the slot of the task stays blocked until it is.
+     */
+    @Suppress("TooGenericExceptionCaught") // WorkManager propagates failures from its database executor.
+    private suspend fun confirmCancellation(executionId: String): ExecutionOutcome? {
+        val workId = runCatching { UUID.fromString(executionId) }.getOrNull() ?: return ExecutionOutcome.Unknown
+        // The cancellation is announced before it is requested: the state of the work must
+        // not be read as the answer of the execution - the work of a task that never ran is
+        // gone once it is cancelled, and that is not an unknown outcome.
+        outcomes.markCancelled(executionId)
+        // The cancellation is requested for the work of this very execution.
+        val operation = work.cancel(executionId)
+        var confirmed = false
+        if (operation != null) {
+            try {
+                // The cancellation is recorded once WorkManager committed it.
+                operation.result.await()
+                confirmed = true
+            } catch (cause: CancellationException) {
+                throw cause
+            } catch (cause: Exception) {
+                Logger.w(
+                    LogTags.SCHEDULER,
+                    "Could not confirm the cancellation of '" + executionId + "': " + cause.message
+                )
+            }
+        }
+        val info = try {
+            work.findWork(workId)
+        } catch (cause: CancellationException) {
+            throw cause
+        } catch (cause: Exception) {
+            Logger.w(
+                LogTags.SCHEDULER,
+                "Could not inspect the work of '" + executionId + "': " + cause.message
+            )
+            return null
+        }
+        // The work is gone: nobody will ever run it.
+        if (info == null) return if (confirmed) ExecutionOutcome.Cancelled else ExecutionOutcome.Unknown
+        return when {
+            info.state == WorkInfo.State.CANCELLED -> ExecutionOutcome.Cancelled
+            info.state.isFinished -> work.outcomeOf(info)
+            // The work is not terminal yet: the cancellation is not confirmed.
+            else -> null
+        }
+    }
+
+    /**
+     * Gives the slot of a task back and completes the waiters of the execution that held it.
+     *
+     * The outcome is derived from the state of the work: a worker that reports its own outcome
+     * is authoritative, and a report that arrives late still wins over a derived one.
+     */
+    private fun releaseUnstartedExecution(taskId: String, executionId: String, outcome: ExecutionOutcome) {
+        // The outcome is published before the slot is given back: a request that arrives in
+        // between must not coalesce into an execution that is over.
+        outcomes.publishDerived(executionId, outcome)
+        synchronized(lock) {
+            val slot = slots.current(taskId)
+            // The slot belongs to another execution, or a worker took the execution: the worker
+            // releases the slot and reports the outcome itself.
+            if (slot != null && slot.executionId == executionId && !slot.started) {
+                slots.release(taskId, executionId)
+            }
         }
     }
 
@@ -268,16 +417,26 @@ internal class NativeExecutionCoordinator(
         // The registration is read again under the lock, after the queries of WorkManager:
         // the queries are suspending calls, and a registration that was replaced while they
         // were running must not deliver its payload.
-        var attempt = 0
+        var attempt = 1
         while (true) {
-            attempt++
             val snapshot = store.registration(taskId) ?: return RunNowOutcome.UnknownTask
             when (val decision = decideRunNow(taskId, snapshot, lastChance = attempt >= RUN_NOW_ATTEMPTS)) {
                 is RunNowDecision.Finished -> return decision.outcome
                 is RunNowDecision.AwaitAcknowledgement -> return awaitImmediateWork(decision)
+                is RunNowDecision.StaleSlot -> {
+                    // The slot of the task belongs to a registration that is gone. It is
+                    // cancelled and released first: a new execution must never start next to
+                    // the old one.
+                    if (!cancelUnstartedExecution(taskId, decision.executionId)) {
+                        return RunNowOutcome.Rejected(
+                            RunNowRejection.INVALID_REQUEST,
+                            "A previous registration is still running"
+                        )
+                    }
+                }
                 // The registration changed while the request was prepared: the request starts
                 // over with the registration that is current now.
-                RunNowDecision.Stale -> Unit
+                RunNowDecision.Stale -> attempt++
             }
         }
     }
@@ -322,12 +481,10 @@ internal class NativeExecutionCoordinator(
                 }
                 val slot = slots.current(taskId)
                 if (slot != null && slot.generation != task.generation) {
-                    return RunNowDecision.Finished(
-                        RunNowOutcome.Rejected(
-                            RunNowRejection.INVALID_REQUEST,
-                            "A previous registration is still running"
-                        )
-                    )
+                    // The slot belongs to a registration that is gone. A worker that runs keeps
+                    // it until it is over; an execution that never started is cancelled and
+                    // released before the task can run again.
+                    return staleSlotDecision(slot)
                 }
                 val pending = pendingExecution?.takeIf { outcomes.outcomeOf(it.id.toString()) == null }
                 val runningId = runningPredecessor(slot, pending, runningInfo)
@@ -372,6 +529,25 @@ internal class NativeExecutionCoordinator(
         immediate?.state == WorkInfo.State.RUNNING -> immediate.id.toString()
         else -> scheduled?.id?.toString()
     }
+
+    /**
+     * The decision about a slot that belongs to a registration that is gone.
+     *
+     * A worker that runs keeps the slot until it is over: the request is refused. An
+     * execution that never started is cancelled and released first, and the request starts
+     * over with the state that is current then.
+     */
+    private fun staleSlotDecision(slot: ActiveExecution): RunNowDecision =
+        if (slot.started) {
+            RunNowDecision.Finished(
+                RunNowOutcome.Rejected(
+                    RunNowRejection.INVALID_REQUEST,
+                    "A previous registration is still running"
+                )
+            )
+        } else {
+            RunNowDecision.StaleSlot(slot.executionId)
+        }
 
     private fun coalesceImmediateWork(executionId: String): RunNowDecision {
         val submission = immediateSubmissions[executionId]
@@ -570,7 +746,11 @@ internal class NativeExecutionCoordinator(
 
         if (!deferred.isCompleted && !outcomes.isOwned(id)) {
             when {
-                info == null -> outcomes.publishDerived(id, ExecutionOutcome.Unknown, unlessKnown = true)
+                // The work is gone. The cancellation of an execution is the one exception:
+                // the coordinator confirmed it, and it publishes the outcome itself.
+                info == null -> if (!outcomes.isCancelled(id)) {
+                    outcomes.publishDerived(id, ExecutionOutcome.Unknown, unlessKnown = true)
+                }
                 info.state.isFinished -> outcomes.publishDerived(id, work.outcomeOf(info))
                 else -> work.watch(id, workId)
             }
@@ -591,6 +771,16 @@ internal class NativeExecutionCoordinator(
     fun onExecutionStarted(taskId: String, executionId: String, immediate: Boolean): Boolean =
         synchronized(lock) {
             if (closed) return@synchronized false
+            // The cancellation of this execution was confirmed: the execution is over, and
+            // the task may run again already. A worker that was dispatched before the
+            // cancellation reached WorkManager must not start.
+            if (outcomes.isCancelled(executionId)) {
+                Logger.i(
+                    LogTags.SCHEDULER,
+                    "The execution was cancelled - the worker does not start"
+                )
+                return@synchronized false
+            }
             val slot = slots.current(taskId)
             val registrationChanged = slot?.generation != store.generation(taskId)
             val staleSlot = slot?.executionWork == true && (registrationChanged || store.isBlocked(taskId))
@@ -889,6 +1079,9 @@ internal class NativeExecutionCoordinator(
     companion object {
         /** How often a run-now request starts over when its registration changed. */
         private const val RUN_NOW_ATTEMPTS = 3
+
+        /** How often the cancellation of an unstarted execution is retried before it is given up. */
+        private const val CANCELLATION_ATTEMPTS = 8
     }
 
     /** Releases every reservation: the backend is closing and starts no new work. */
@@ -974,6 +1167,14 @@ private sealed interface RunNowDecision {
     data class AwaitAcknowledgement(val submission: ImmediateSubmission, val operation: Operation? = null) :
         RunNowDecision
     data object Stale : RunNowDecision
+
+    /**
+     * The slot of the task belongs to a registration that is gone.
+     *
+     * The execution that holds it has to be cancelled and released before the task can run
+     * again: an execution that never started would hold the slot for ever.
+     */
+    data class StaleSlot(val executionId: String) : RunNowDecision
 }
 
 

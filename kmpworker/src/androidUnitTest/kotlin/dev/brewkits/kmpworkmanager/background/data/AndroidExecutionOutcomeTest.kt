@@ -37,6 +37,8 @@ import kotlinx.coroutines.guava.asListenableFuture
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -198,6 +200,180 @@ class AndroidExecutionOutcomeTest {
         checkImmediateInvalidation(replace = true)
     }
 
+    @Test
+    fun `a cancelled registration releases the slot of an unstarted immediate execution`() = runTest {
+        val coordinator = immediateCoordinator()
+        try {
+            val execution = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            val workId = UUID.fromString(execution.value)
+            assertEquals(
+                WorkInfo.State.ENQUEUED,
+                workManager.getWorkInfoById(workId).await()?.state,
+                "the execution did not stay in the queue of WorkManager"
+            )
+
+            coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
+
+            // The registration of a cancelled task is a tombstone: the task is registered
+            // again and runs.
+            assertTrue(
+                coordinator.register(
+                    TASK_ID,
+                    RegisteredTask(RECOVERY_WORKER, null, Constraints(requiresCharging = true), null, emptySet()),
+                    ExistingPolicy.REPLACE
+                )
+            )
+
+            // The slot of the cancelled execution does not block the new registration.
+            val next = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID))
+            assertNotEquals(execution.value, next.executionId.value)
+            assertCancelled(workId)
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `a replaced registration releases the slot of an unstarted immediate execution`() = runTest {
+        val coordinator = immediateCoordinator()
+        try {
+            val execution = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            val workId = UUID.fromString(execution.value)
+
+            assertTrue(
+                coordinator.register(
+                    TASK_ID,
+                    RegisteredTask(RECOVERY_WORKER, "replacement", Constraints(requiresCharging = true), null, emptySet()),
+                    ExistingPolicy.REPLACE
+                )
+            )
+
+            // The execution of the replaced registration does not hold the slot of the task.
+            val next = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID))
+            assertNotEquals(execution.value, next.executionId.value)
+            assertCancelled(workId)
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `a running execution keeps the slot of a cancelled registration until it is over`() = runTest {
+        val coordinator = immediateCoordinator()
+        try {
+            val execution = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            // The worker of the execution took it: it runs.
+            assertTrue(coordinator.onExecutionStarted(TASK_ID, execution.value, immediate = true))
+
+            coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            assertTrue(
+                coordinator.register(
+                    TASK_ID,
+                    RegisteredTask(RECOVERY_WORKER, null, Constraints(requiresCharging = true), null, emptySet()),
+                    ExistingPolicy.REPLACE
+                )
+            )
+
+            // The worker is still running: the slot is not released, and the new registration
+            // does not run next to it.
+            val refused = assertIs<RunNowOutcome.Rejected>(coordinator.runNow(TASK_ID))
+            assertEquals("A previous registration is still running", refused.message)
+
+            // The worker is over: the slot is free and the task runs again.
+            coordinator.onExecutionFinished(TASK_ID, execution.value, ExecutionOutcome.Succeeded("done"))
+            val next = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID))
+            assertNotEquals(execution.value, next.executionId.value)
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `a repeated cancellation does not change the published outcome`() = runTest {
+        val coordinator = immediateCoordinator()
+        try {
+            val execution = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) { coordinator.awaitExecution(execution) }
+
+            coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            // The outcome is published by the coordinator, which runs on another thread:
+            // the timeout of the check is a real one.
+            val outcome = withContext(Dispatchers.Default) {
+                withTimeout(AWAIT_TIMEOUT_MS) { waiter.await() }
+            }
+            assertEquals(ExecutionOutcome.Cancelled, outcome)
+
+            // The second cancellation of the same execution changes nothing.
+            coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
+            assertEquals(ExecutionOutcome.Cancelled, coordinator.awaitExecution(execution))
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `a late completion of an old execution does not release the slot of the new one`() = runTest {
+        val coordinator = immediateCoordinator()
+        try {
+            val old = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            assertTrue(coordinator.onExecutionStarted(TASK_ID, old.value, immediate = true))
+            assertTrue(
+                coordinator.register(
+                    TASK_ID,
+                    RegisteredTask(RECOVERY_WORKER, "new", Constraints(requiresCharging = true), null, emptySet()),
+                    ExistingPolicy.REPLACE
+                )
+            )
+
+            // The worker of the old execution is still running: the new registration waits.
+            assertIs<RunNowOutcome.Rejected>(coordinator.runNow(TASK_ID))
+            coordinator.onExecutionFinished(TASK_ID, old.value, ExecutionOutcome.Succeeded("done"))
+
+            val next = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+
+            // A late completion of the old execution leaves the slot of the new one alone:
+            // the new execution is still the one that holds it.
+            coordinator.onExecutionFinished(TASK_ID, old.value, ExecutionOutcome.Failed("late", null))
+            val coalesced = assertIs<RunNowOutcome.Coalesced>(coordinator.runNow(TASK_ID))
+            assertEquals(next.value, coalesced.executionId?.value)
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
+    fun `the worker of a cancelled execution does not start and the task runs again`() = runTest {
+        val coordinator = immediateCoordinator()
+        try {
+            val execution = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID)).executionId
+            val workId = UUID.fromString(execution.value)
+
+            coordinator.cancelTasks { taskId, _ -> taskId == TASK_ID }
+
+            // The work of the execution is over: the cancellation was confirmed.
+            workManager.getWorkInfoByIdFlow(workId).first { it == null || it.state.isFinished }
+
+            // The worker of the execution was dispatched before the cancellation reached
+            // WorkManager: it does not start - the task may run again already.
+            assertFalse(
+                coordinator.onExecutionStarted(TASK_ID, execution.value, immediate = true),
+                "the worker of a cancelled execution started"
+            )
+
+            assertTrue(
+                coordinator.register(
+                    TASK_ID,
+                    RegisteredTask(RECOVERY_WORKER, null, Constraints(requiresCharging = true), null, emptySet()),
+                    ExistingPolicy.REPLACE
+                )
+            )
+            val next = assertIs<RunNowOutcome.Started>(coordinator.runNow(TASK_ID))
+            assertNotEquals(execution.value, next.executionId.value)
+        } finally {
+            coordinator.close()
+        }
+    }
+
     private suspend fun checkImmediateInvalidation(replace: Boolean) = kotlinx.coroutines.coroutineScope {
         val coordinator = immediateCoordinator()
         val acknowledgement = ControlledAcknowledgement()
@@ -279,6 +455,21 @@ class AndroidExecutionOutcomeTest {
                 ExistingPolicy.REPLACE
             ))
         }
+
+    /**
+     * Asserts that the work of an execution is over.
+     *
+     * WorkManager deletes the work of a task that never ran when it is cancelled, so the
+     * work of a cancelled execution is either gone or cancelled - in both cases it cannot
+     * run any more.
+     */
+    private suspend fun assertCancelled(workId: UUID) {
+        val state = workManager.getWorkInfoById(workId).await()?.state
+        assertTrue(
+            state == null || state == WorkInfo.State.CANCELLED,
+            "the work of the cancelled execution can still run: $state"
+        )
+    }
 
     private class ControlledAcknowledgement : Operation {
         val answer = CompletableDeferred<Operation.State.SUCCESS>()
@@ -569,5 +760,8 @@ class AndroidExecutionOutcomeTest {
         private const val WORKER_CLASS = "dev.brewkits.kmpworkmanager.background.data.TestWorker"
         private const val RECOVERY_WORKER = "RecoveryWorker"
         private const val RECOVERY_MESSAGE = "the recovered worker completed"
+
+        /** How long a waiter may wait for an outcome before the check gives up. */
+        private const val AWAIT_TIMEOUT_MS = 5_000L
     }
 }

@@ -35,6 +35,16 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     private val watched = LinkedHashSet<String>()
 
     /**
+     * The identities whose cancellation WorkManager confirmed.
+     *
+     * The work of such an execution is gone: WorkManager deletes the work of a task that
+     * never ran when it is cancelled. Nobody will ever report the outcome of such an
+     * execution - the coordinator publishes it when it confirmed the cancellation, and the
+     * state of the work must not be read as the answer before that.
+     */
+    private val confirmedCancellations = LinkedHashSet<String>()
+
+    /**
      * Publishes the terminal outcome of an execution and hands it to its waiters.
      *
      * The outcome of an execution is terminal and it is published once: the first outcome
@@ -130,6 +140,17 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     /** Marks the identity as watched; returns false when it was watched already. */
     fun markWatched(executionId: String): Boolean = synchronized(lock) { !closed && watched.add(executionId) }
 
+    /** Remembers that the cancellation of an execution was confirmed. */
+    fun markCancelled(executionId: String) = synchronized(lock) {
+        confirmedCancellations += executionId
+        while (confirmedCancellations.size > OUTCOME_RETENTION) {
+            confirmedCancellations.remove(confirmedCancellations.first())
+        }
+    }
+
+    /** Whether the cancellation of an execution was confirmed. */
+    fun isCancelled(executionId: String): Boolean = synchronized(lock) { executionId in confirmedCancellations }
+
     /**
      * The size of the records of this registry.
      *
@@ -140,7 +161,7 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
     internal fun sizes(): Map<String, Int> = synchronized(lock) {
         mapOf(
             "outcomes" to outcomes.size,
-            "tracked" to (knownExecutions + ownedExecutions + watched).size,
+            "tracked" to (knownExecutions + ownedExecutions + watched + confirmedCancellations).size,
             "waiters" to waiters.size
         )
     }

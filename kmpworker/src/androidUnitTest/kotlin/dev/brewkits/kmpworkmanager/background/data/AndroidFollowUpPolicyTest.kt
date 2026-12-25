@@ -30,6 +30,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -99,6 +100,12 @@ class AndroidFollowUpPolicyTest {
 
         /** The shortest interval a periodic task may have. */
         private const val PERIODIC_INTERVAL_MS = 15 * 60_000L
+
+        /** The worker class of the tasks of these checks. */
+        private const val WORKER_CLASS = "Sync"
+
+        /** The tag of the tasks of these checks. */
+        private const val TAG = "release-the-slot"
     }
 
     @BeforeTest
@@ -1134,6 +1141,63 @@ class AndroidFollowUpPolicyTest {
         assertTrue(
             spilled.none { File(it).exists() },
             "the cancel did not delete the overflow files of the task: $spilled"
+        )
+    }
+
+    @Test
+    fun `a cancel by tag releases the slot of an unstarted immediate execution`() = runTest {
+        checkSlotIsReleasedAfterCancel("follow-up-android-slot-by-tag") { scheduler.cancelByTag(TAG) }
+    }
+
+    @Test
+    fun `a cancel by worker class releases the slot of an unstarted immediate execution`() = runTest {
+        checkSlotIsReleasedAfterCancel("follow-up-android-slot-by-worker") {
+            scheduler.cancelByWorkerClass(WORKER_CLASS)
+        }
+    }
+
+    @Test
+    fun `a cancel of everything releases the slot of an unstarted immediate execution`() = runTest {
+        checkSlotIsReleasedAfterCancel("follow-up-android-slot-cancel-all") { scheduler.cancelAll() }
+    }
+
+    /**
+     * Checks that a cancellation leaves no unstarted immediate execution behind.
+     *
+     * An immediate execution that WorkManager accepted but that never started holds the slot
+     * of its task until it is over. A cancellation that does not reach the worker of such an
+     * execution would hold the slot for ever, and no later registration of the task could
+     * run.
+     */
+    private suspend fun checkSlotIsReleasedAfterCancel(id: String, cancel: () -> Unit) {
+        assertEquals(
+            ScheduleResult.ACCEPTED,
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+                workerClassName = WORKER_CLASS,
+                tags = setOf(TAG)
+            )
+        )
+        val execution = assertIs<RunNowOutcome.Started>(scheduler.runNow(id)).executionId
+
+        cancel()
+
+        // The task is registered again and runs: the slot of the cancelled execution is gone.
+        assertEquals(
+            ScheduleResult.ACCEPTED,
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.OneTime(initialDelayMs = 3_600_000),
+                workerClassName = WORKER_CLASS,
+                tags = setOf(TAG)
+            )
+        )
+        val next = assertIs<RunNowOutcome.Started>(scheduler.runNow(id)).executionId
+        assertNotEquals(
+            execution.value,
+            next.value,
+            "the cancelled execution still holds the slot of the task"
         )
     }
 

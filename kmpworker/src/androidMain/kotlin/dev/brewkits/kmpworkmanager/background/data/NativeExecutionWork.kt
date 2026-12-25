@@ -191,8 +191,12 @@ internal class NativeExecutionWork(
             val info = workManager.getWorkInfoByIdFlow(workId)
                 .first { it == null || it.state.isFinished }
             when {
-                // The work is gone: nobody will ever finish it.
-                info == null -> outcomes.publishDerived(executionId, ExecutionOutcome.Unknown)
+                // The work is gone: nobody will ever finish it. The cancellation of the
+                // execution is the one exception: the coordinator confirmed it, and it
+                // publishes the outcome itself.
+                info == null -> if (!outcomes.isCancelled(executionId)) {
+                    outcomes.publishDerived(executionId, ExecutionOutcome.Unknown)
+                }
                 // The state of the work is a fallback: the report of the worker wins.
                 // The worker of an execution of this process reports it itself, so
                 // the state of the work is only read when nobody will report.
