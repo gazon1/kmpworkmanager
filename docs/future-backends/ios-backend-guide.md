@@ -89,6 +89,13 @@ reaches into the app itself, and the app never pokes at backend internals.
 
 ### 3.1 `PlatformBackend`
 
+The shape a future iOS backend would have against the **published** SPI. The iOS artifact does
+not exist yet; every type and signature below is taken from the published Core
+(`kmpworker-core/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend/PlatformBackend.kt`
+and `BackendModels.kt`), so the block compiles against the SPI as it is shipped today.
+
+Pseudocode:
+
 ```kotlin
 class IosBackend : PlatformBackend {
 
@@ -141,6 +148,8 @@ explicit `Unsupported` behaviour:
 | `observeTaskState` | backend-owned state store + `Flow` | `Running` inference is unreliable - see limitations. |
 | `queryTasks` / `getExecutionHistory` / `clearExecutionHistory` | backend-owned persistence | Decide the retention policy explicitly. |
 | `flushPendingProgress` | backend-owned progress buffer | Only meaningful if the backend buffers chain progress. |
+| `runNow` | in-process start of an already registered task | The SPI contract is binding: a request that arrives while an **immediate** execution runs is coalesced into it, a request that arrives while a **scheduled** execution runs reserves the one pending follow-up, and that follow-up starts only after the running worker has physically exited. |
+| `awaitExecution` | backend-owned execution identity + outcome store | The outcome belongs to the execution it names and has to outlive it; an unknown identity answers with `ExecutionOutcome.Unknown` instead of waiting forever. |
 
 ### 3.3 Native worker bridge
 
@@ -217,9 +226,9 @@ when all five columns are filled in and the required conformance tests exist and
 | `PERSISTENT_SCHEDULE` | backend-owned persistence | | Only if the backend implements it | | |
 | `PROCESS_DEATH_RECOVERY` | reconciliation on launch | | Only if the backend implements it | | |
 | `BOOT_RECOVERY` | n/a (iOS has no boot event) | | No equivalent | `Unsupported(BOOT_RECOVERY)` | |
-| `IMMEDIATE_EXECUTION` | in-process execution | | Not durable across process death | | |
+| `IMMEDIATE_EXECUTION` | in-process execution | | Not durable across process death; a run-now that arrives while an immediate execution runs is coalesced into it and starts no second execution | | |
 | `EXECUTION_OUTCOME_OBSERVATION` | backend-owned execution identity + outcome store | | The outcome belongs to the execution it was started for and has to outlive it | | |
-| `FOLLOW_UP_SCHEDULING` | backend-owned one-follow-up bound | | At most one follow-up per task identity - a second request is refused, never merged | | |
+| `FOLLOW_UP_SCHEDULING` | backend-owned one-follow-up bound (`ExistingPolicy.QUEUE_ONE_FOLLOW_UP`) | | At most one **pending** follow-up per task identity - a further request is coalesced into the reserved one (it gets the same execution identity), it never creates a second follow-up and it never replaces the reserved payload | | |
 
 Rules for filling the table:
 
@@ -352,5 +361,5 @@ not be advertised as a supported platform.
 * `kmpworker-testing/` - the shared backend conformance suite (issue **#10**).
 * `samples/external-backend/` - the standalone external consumer (issue **#11**).
 * `scripts/test-core-consumer.sh` - publishes Core and the suite and runs the consumer against them.
-* `scripts/validate-ios-backend-guide.sh` - keeps this guide in sync with the SPI and with the
-  artifacts it references.
+* `scripts/validate-backend-guide.sh` - keeps this guide - and the developer guide - in sync with
+  the SPI and with the artifacts they reference.
