@@ -392,7 +392,7 @@ async function main() {
 
     await test("baseline verifier rejects missing or misplaced tags and accepts lightweight/annotated tags", () => {
         const verifier = read("scripts/release/verify-baseline-tag.sh");
-        assert.match(verifier, /refs\\/tags\\/v4\\.0\\.0\\^\\{commit\\}/);
+        assert.ok(verifier.includes("refs/tags/v4.0.0^{commit}"));
         assert.match(verifier, /expected_sha/);
         const invalidSha = runProcess("bash", [path.join(ROOT, "scripts/release/verify-baseline-tag.sh"), "not-a-sha"], {
             cwd: ROOT,
