@@ -345,7 +345,7 @@ async function main() {
             git(["add", "-A"]);
             git(["commit", "-q", "-m", "chore: baseline"]);
             git(["tag", "v4.0.0"]);
-            const bareInit = runProcess("git", ["init", "-q", "--bare", origin], { env });
+            const bareInit = runProcess("git", ["init", "-q", "--bare", "--initial-branch=main", origin], { env });
             assert.equal(bareInit.status, 0, bareInit.stderr);
             git(["remote", "add", "origin", `file://${origin}`]);
             git(["push", "-q", "origin", "main", "--tags"]);
