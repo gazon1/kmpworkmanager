@@ -90,6 +90,14 @@ staging step:
 - **Supported operations:** `enqueue` (one-time trigger, with or without an initial delay),
   `runNow(id)` for a task that was already registered and `cancel(id)` for a task that has not run
   yet.
+- **The run-now contract:** the sample keeps the whole contract of `BackendOperations.runNow`, not a
+  weaker half of it. An unknown task is refused with `Rejected(UNKNOWN_TASK)`; a task whose scheduled run
+  is still waiting for its trigger drops that run and starts the work at once (`STARTED`); a request
+  that arrives while an **immediate** execution is running is coalesced into that execution
+  (`COALESCED`, with the identity of the running execution); a request that arrives while a **scheduled**
+  execution is running reserves the one pending follow-up of the task (`QUEUED`), and every further
+  request joins that follow-up and gets the same identity. The follow-up starts only after the worker of the
+  running execution has physically exited, so two executions of one task never run at the same time.
 - **Intentionally unsupported:** every other trigger (periodic, exact, windowed, content URI),
   chains, tags, deadlines, query, state observation, execution history, cancellation by tag or by
   worker key. Each of them returns an explicit `BackendResult.Unsupported` naming the missing
@@ -105,6 +113,7 @@ staging step:
 | --- | --- | --- |
 | [InlineBackendTest.kt](src/test/kotlin/example/backend/InlineBackendTest.kt) | the consumer | Enqueue and worker execution, result visibility, cancellation before and while running, explicit unsupported results, startup failure, close idempotency and caller-scope ownership, worker progress. |
 | [InlineBackendConformanceTest.kt](src/test/kotlin/example/backend/InlineBackendConformanceTest.kt) | the consumer | Runs the **published** conformance suite against `InlineBackend`. The consumer writes a subclass and nothing else; the test classes come from `dev.brewkits:kmpworkmanager-testing`. |
+| [InlineBackendRunNowTest.kt](src/test/kotlin/example/backend/InlineBackendRunNowTest.kt) | the consumer | The run-now contract of the SPI, driven through the public operations of the runtime: an unknown task, a pending schedule that is replaced by an immediate start, the coalescing into a running immediate execution, the one reserved follow-up of a running scheduled execution, the follow-up that starts only after the running worker exited, the follow-up of a cancelled task, and the concurrent run-nows that share one execution. Every wait is a signal of the worker, never a delay. |
 
 The conformance report prints the backend identity, the declared capability set and one line per
 test group: passed, failed, skipped (with the capability that is missing) or not covered. A

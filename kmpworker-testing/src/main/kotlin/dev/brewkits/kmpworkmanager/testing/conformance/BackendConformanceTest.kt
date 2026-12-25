@@ -23,6 +23,10 @@ import dev.brewkits.kmpworkmanager.background.domain.SystemConstraint
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import dev.brewkits.kmpworkmanager.background.domain.Worker
+import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
+import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
+import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.background.domain.kind
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
@@ -112,7 +116,8 @@ abstract class BackendConformanceTest {
     private class Fixture(
         val backend: RecordingBackend,
         val runtime: BackendRuntime,
-        val probe: ConformanceProbe
+        val probe: ConformanceProbe,
+        val gate: ConformanceGate
     ) {
         val capabilities: BackendCapabilities get() = backend.capabilities
         val backendId: String get() = backend.descriptor.id.value
@@ -126,10 +131,11 @@ abstract class BackendConformanceTest {
 
     private suspend fun newFixture(scope: CoroutineScope): Fixture {
         val probe = ConformanceProbe()
+        val gate = ConformanceGate()
         val backend = RecordingBackend(createBackend(scope))
-        val runtime = BackendRuntime.create(backend, ConformanceWorkerFactory(probe), scope = scope)
+        val runtime = BackendRuntime.create(backend, SuiteWorkerFactory(probe, gate), scope = scope)
         register(backend)
-        return Fixture(backend, runtime, probe)
+        return Fixture(backend, runtime, probe, gate)
     }
 
     /** The request of a task that runs the given worker once. */
@@ -572,6 +578,83 @@ abstract class BackendConformanceTest {
             }
         }
     }
+
+    @Test
+    fun `a run-now during a running scheduled execution reserves one follow-up`() =
+        runTest(timeout = TEST_TIMEOUT) {
+            val group = ConformanceCatalog.groupIdOf(BackendCapability.IMMEDIATE_EXECUTION)!!
+            runGroup(group, "follow-up-reservation") {
+                val fixture = newFixture(backgroundScope)
+                try {
+                    requireCapability(fixture, BackendCapability.IMMEDIATE_EXECUTION)
+                    requireCapability(fixture, BackendCapability.ONE_TIME)
+                    fixture.runtime.operations.enqueue(
+                        request("scheduled-run", workerKey = GATED_WORKER)
+                    )
+                    fixture.gate.awaitFirstStart()
+                    val first = assertIs<BackendResult.Success<RunNowReceipt>>(
+                        fixture.runtime.operations.runNow(BackendRunNowRequest("scheduled-run"))
+                    ).value
+                    assertEquals(
+                        RunNowDisposition.QUEUED,
+                        first.disposition,
+                        "a run-now during a running scheduled execution must reserve a follow-up"
+                    )
+                    val second = assertIs<BackendResult.Success<RunNowReceipt>>(
+                        fixture.runtime.operations.runNow(BackendRunNowRequest("scheduled-run"))
+                    ).value
+                    assertEquals(
+                        RunNowDisposition.QUEUED,
+                        second.disposition,
+                        "a second run-now must join the pending follow-up"
+                    )
+                    assertEquals(
+                        first.executionId,
+                        second.executionId,
+                        "every request that joins the follow-up names the same execution"
+                    )
+                    assertEquals(
+                        1,
+                        fixture.gate.startCount(),
+                        "the follow-up must not start next to the running worker"
+                    )
+                } finally {
+                    fixture.close()
+                }
+            }
+        }
+
+    @Test
+    fun `the follow-up of a task starts only after the running worker exited`() =
+        runTest(timeout = TEST_TIMEOUT) {
+            val group = ConformanceCatalog.groupIdOf(BackendCapability.IMMEDIATE_EXECUTION)!!
+            runGroup(group, "no-parallel-execution") {
+                val fixture = newFixture(backgroundScope)
+                try {
+                    requireCapability(fixture, BackendCapability.IMMEDIATE_EXECUTION)
+                    requireCapability(fixture, BackendCapability.ONE_TIME)
+                    fixture.runtime.operations.enqueue(
+                        request("follow-up", workerKey = GATED_WORKER)
+                    )
+                    fixture.gate.awaitFirstStart()
+                    val receipt = assertIs<BackendResult.Success<RunNowReceipt>>(
+                        fixture.runtime.operations.runNow(BackendRunNowRequest("follow-up"))
+                    ).value
+                    assertEquals(RunNowDisposition.QUEUED, receipt.disposition)
+                    assertEquals(
+                        1,
+                        fixture.gate.startCount(),
+                        "a second worker of the task started next to the running one"
+                    )
+                    // The worker of the running execution exits: only now the follow-up runs.
+                    fixture.gate.release()
+                    fixture.gate.awaitSecondStart()
+                    assertEquals(2, fixture.gate.startCount())
+                } finally {
+                    fixture.close()
+                }
+            }
+        }
 
     @Test
     fun `a task with tags is accepted`() = runTest(timeout = TEST_TIMEOUT) {
@@ -1166,4 +1249,75 @@ abstract class BackendConformanceTest {
             ConformanceState.finishCurrentRun()
         }
     }
+}
+
+/** The key of the worker that parks until the suite releases it. */
+private const val GATED_WORKER: String = "conformance.gated"
+
+/**
+ * The gate the parked worker of the suite waits at.
+ *
+ * The gate is the deterministic channel between the suite and a worker that must not finish
+ * on its own: the suite releases it explicitly, so a test can observe what a backend does
+ * while the worker of the task is still running.
+ */
+private class ConformanceGate {
+    private val lock = Any()
+    private var starts = 0
+    private val firstStart = CompletableDeferred<Unit>()
+    private val secondStart = CompletableDeferred<Unit>()
+    private val released = CompletableDeferred<Unit>()
+
+    /** Records the start of a run of the parked worker. */
+    fun onStart() {
+        val count = synchronized(lock) { starts += 1; starts }
+        if (count == 1) firstStart.complete(Unit) else secondStart.complete(Unit)
+    }
+
+    /** Waits until the suite releases the parked worker. */
+    suspend fun awaitRelease() {
+        released.await()
+    }
+
+    /** Releases the parked worker. */
+    fun release() {
+        released.complete(Unit)
+    }
+
+    /** How often the parked worker started. */
+    fun startCount(): Int = synchronized(lock) { starts }
+
+    /** Waits until the parked worker started for the first time. */
+    suspend fun awaitFirstStart() {
+        firstStart.await()
+    }
+
+    /** Waits until the parked worker started a second time. */
+    suspend fun awaitSecondStart() {
+        secondStart.await()
+    }
+}
+
+/** The worker that parks at the gate until the suite releases it. */
+private class GatedWorker(private val gate: ConformanceGate) : Worker {
+    override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
+        gate.onStart()
+        gate.awaitRelease()
+        return WorkerResult.Success("done")
+    }
+}
+
+/**
+ * The factory of the suite: the workers of the conformance suite and the parked one.
+ *
+ * The parked worker is private to the suite: a backend under test never has to know it.
+ */
+private class SuiteWorkerFactory(
+    probe: ConformanceProbe,
+    private val gate: ConformanceGate
+) : WorkerFactory {
+    private val delegate = ConformanceWorkerFactory(probe)
+
+    override fun createWorker(workerClassName: String): Worker? =
+        if (workerClassName == GATED_WORKER) GatedWorker(gate) else delegate.createWorker(workerClassName)
 }

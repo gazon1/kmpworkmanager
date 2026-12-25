@@ -12,6 +12,7 @@ public abstract class dev/brewkits/kmpworkmanager/testing/conformance/BackendCon
 	public final fun a one time task runs its worker ()V
 	public final fun a periodic task is accepted ()V
 	public final fun a periodic task with a flex window is accepted ()V
+	public final fun a run-now during a running scheduled execution reserves one follow-up ()V
 	public final fun a task that asks for immediate execution runs ()V
 	public final fun a task that is cancelled before it runs never runs ()V
 	public final fun a task that is cancelled while it runs stops the worker ()V
@@ -40,6 +41,7 @@ public abstract class dev/brewkits/kmpworkmanager/testing/conformance/BackendCon
 	public final fun the backend starts and describes itself ()V
 	public final fun the capability declaration does not change during the life of a runtime ()V
 	public final fun the execution history records the work that ran ()V
+	public final fun the follow-up of a task starts only after the running worker exited ()V
 	public final fun the pending progress of a chain can be flushed ()V
 	public final fun the runtime does not cancel the scope of the caller ()V
 	public final fun the same task id can be enqueued again ()V
