@@ -88,7 +88,12 @@ class WorkerProcessor(
             val info = WorkerInfo(
                 name = workerName,
                 className = classDecl.toClassName(),
-                aliases = aliases
+                aliases = aliases,
+                // The file the worker was declared in. The generated factories are built
+                // from the workers, so this file is what the factory depends on — see
+                // dependenciesOf(). Without it an incremental build drops every worker
+                // that was declared in a file the build did not touch (issue #80).
+                originatingFile = classDecl.containingFile
             )
 
             when {
@@ -218,12 +223,10 @@ class WorkerProcessor(
             )
             .build()
 
-        // Dependencies(aggregating = true): this factory is built from ALL @Worker-annotated
-        // classes across the entire module. Any source change — adding, removing, or renaming
-        // a @Worker class — must trigger regeneration. Using false (isolated) would tell KSP
-        // this output depends only on one file, so adding a @Worker in a new file would leave
-        // the factory stale and cause "worker not found" failures at runtime.
-        fileSpec.writeTo(codeGenerator, Dependencies(aggregating = true))
+        // The factory is built from ALL @Worker-annotated classes of its platform, so it is
+        // an aggregating output — and it declares the files it was built from. See
+        // dependenciesOf() for why the second half is not optional.
+        fileSpec.writeTo(codeGenerator, dependenciesOf(workers))
         logger.info("Generated: $packageName.AndroidWorkerFactoryGenerated")
     }
 
@@ -302,13 +305,50 @@ class WorkerProcessor(
             .addType(typeBuilder.build())
             .build()
 
-        // Dependencies(aggregating = true): this factory is built from ALL @Worker-annotated
-        // classes across the entire module. Any source change — adding, removing, or renaming
-        // a @Worker class — must trigger regeneration. Using false (isolated) would tell KSP
-        // this output depends only on one file, so adding a @Worker in a new file would leave
-        // the factory stale and cause "worker not found" failures at runtime.
-        fileSpec.writeTo(codeGenerator, Dependencies(aggregating = true))
+        // The factory is built from ALL @Worker-annotated classes of its platform, so it is
+        // an aggregating output — and it declares the files it was built from. See
+        // dependenciesOf() for why the second half is not optional.
+        fileSpec.writeTo(codeGenerator, dependenciesOf(workers))
         logger.info("Generated: $packageName.WorkerFactoryGenerated")
+    }
+
+    /**
+     * The dependencies of a generated factory: the source files the workers of that factory
+     * were declared in.
+     *
+     * The factory is an *aggregating* output — it is built from every `@Worker` of its
+     * platform, so a change of one of them concerns the whole file. Isolating it would be
+     * wrong: a `@Worker` added in a new file would leave the factory stale, and the task
+     * would fail at runtime with "worker not found".
+     *
+     * Aggregating is not enough on its own, though. On an incremental build KSP hands the
+     * processor only the files that changed plus the files the previous outputs declared as
+     * their dependencies. A factory that declares no source file therefore loses every
+     * worker that was declared in an unchanged file: the regenerated factory is missing
+     * them, and the tasks of those workers fail with "worker not found" until the next
+     * clean build (issue #80). Naming the originating files keeps the unchanged workers
+     * visible to the processor, so the regenerated factory still contains them.
+     *
+     * A worker whose originating file is unknown cannot be part of a correct dependency
+     * set, so it is reported as an error instead of being silently dropped from the
+     * dependencies — a factory that quietly depends on nothing is exactly the bug this
+     * function exists to prevent.
+     */
+    @Suppress("SpreadOperator") // KSP has no other way to pass the sources.
+    private fun dependenciesOf(workers: List<WorkerInfo>): Dependencies {
+        val originatingFiles = workers.mapNotNull { worker ->
+            worker.originatingFile ?: run {
+                logger.error(
+                    "Cannot determine the source file of @Worker \"${worker.name}\" " +
+                        "(${worker.className.canonicalName}). The generated factory would depend " +
+                        "on no source file, and an incremental build would drop every worker that " +
+                        "was declared in an unchanged file. This is a bug in the KSP plugin — " +
+                        "please report it."
+                )
+                null
+            }
+        }.distinct()
+        return Dependencies(aggregating = true, *originatingFiles.toTypedArray())
     }
 
     companion object {
@@ -364,5 +404,13 @@ private fun KSClassDeclaration.findWorkerAnnotation(): KSAnnotation? =
 internal data class WorkerInfo(
     val name: String,
     val className: ClassName,
-    val aliases: List<String> = emptyList()
+    val aliases: List<String> = emptyList(),
+    /**
+     * The file the `@Worker` was declared in — the source the generated factory depends on.
+     *
+     * Nullable because a worker without a source file cannot be part of a correct
+     * dependency set: the processor reports that as an error instead of pretending the
+     * factory depends on nothing.
+     */
+    val originatingFile: KSFile? = null
 )
