@@ -391,6 +391,16 @@ async function main() {
     });
 
     await test("baseline verifier rejects missing or misplaced tags and accepts lightweight/annotated tags", () => {
+        const verifier = read("scripts/release/verify-baseline-tag.sh");
+        assert.match(verifier, /refs\\/tags\\/v4\\.0\\.0\\^\\{commit\\}/);
+        assert.match(verifier, /expected_sha/);
+        const invalidSha = runProcess("bash", [path.join(ROOT, "scripts/release/verify-baseline-tag.sh"), "not-a-sha"], {
+            cwd: ROOT,
+            env: process.env,
+        });
+        assert.equal(invalidSha.status, 2);
+        assert.match(invalidSha.stderr, /full 40-character SHA/);
+
         const verify = (repo, expected) => runProcess(
             "bash",
             [path.join(ROOT, "scripts/release/verify-baseline-tag.sh"), expected],
