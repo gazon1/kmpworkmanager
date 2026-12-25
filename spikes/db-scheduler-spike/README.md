@@ -49,6 +49,13 @@ any release artifact, and no shipped module depends on it or on db-scheduler.
   that has disappeared.
 - Schema ownership: the configured table name is used for the DDL, the indexes and the engine,
   and an invalid name is rejected before it can reach SQL.
+- The **transaction boundary of the durable storage** (the experiment of issue #73): the engine's
+  write is a second commit and does not join a caller's transaction; a transaction-aware
+  `DataSource` makes it join one - but only by neutralising the `close()` the engine performs after
+  every statement; the engine neither commits nor rolls back a transaction it borrowed into; and
+  the engine-driven writes (the claim, the heartbeat, the removal) are separate transactions that
+  wait for the write lock of the database while it is held. The decision that follows from this
+  evidence is in [ADR-004](../../docs/decisions/2026-12-25-durable-storage-consistency.md).
 
 ## Running it
 
@@ -115,5 +122,6 @@ sqlite3 /tmp/spike.db 'select task_name, task_instance, picked, last_heartbeat, 
 | `ReplacementAtomicityTest` | A replacement has no loss window: an operation aborted before or after the write leaves the work item registered in the real SQLite table, and a child process that dies exactly at that point still leaves a confirmed work item that is executed after the restart. |
 | `CancellationTest` | A cancel by user id works for one-time and periodic registrations, reports `NOT_FOUND` for an unknown id and `WORK_ITEM_CURRENTLY_EXECUTING` for a running one, is idempotent, and reports an id that is registered under both task names instead of picking one of them. A cancel that hit a running execution stays a rejection even when the execution ends before the cancel is verified, and a cancel whose target finished before the engine processed the request reports `NOT_FOUND` instead of a successful cancel. An id that is registered under a foreign task name is refused with `FOREIGN_REGISTRATION` and no row of that id is removed. |
 | `PeriodicUpdateTest` | An update of a periodic registration changes the payload without touching the schedule: it does not write a stale execution time back, does not resurrect a registration that disappeared, does not overwrite a registration the scheduler is running, and preserves the trigger kind, interval and attempt. An update of an unknown id reports `NOT_FOUND` and creates nothing, for a periodic and for a one-time registration alike. |
+| `SharedTransactionExperimentTest` | The transaction experiment of issue #73: the engine's write is a second commit; a transaction-aware `DataSource` makes it join the caller's transaction; the engine closes the connection it borrows after every statement, so a shared transaction needs a wrapper that neutralises the `close()`; the engine neither commits nor rolls back the transaction it borrowed into; the engine's claim is a separate transaction that waits for the write lock. |
 | `SchemaOwnershipTest` | The configured table name is used for the schema, the indexes and the engine; an invalid table name is rejected before it reaches SQL; schema initialisation stays idempotent and is committed even with autocommit disabled. |
 
