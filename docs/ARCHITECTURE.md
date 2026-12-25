@@ -16,8 +16,9 @@ graph TD
     JVMApp[JVM Desktop application] --> JvmBackend[kmpworkmanager-jvm backend]
     JvmBackend --> Core
     JVMApp --> DurableBackend[kmpworkmanager-jvm-durable backend]
-    DurableBackend --> Core
-    DurableBackend --> DurableDb[(Caller-owned JDBC DataSource)]
+    DurableBackend --> RoomEngine[kmpworkmanager-room-durable engine]
+    RoomEngine --> Core
+    RoomEngine --> DurableDb[(Caller-owned RoomDatabase)]
     JVMApp --> External[Custom PlatformBackend]
     External --> Core
     Core --> Contract[WorkerFactory and BackendOperations]

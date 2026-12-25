@@ -134,6 +134,9 @@ val expectedMavenArtifacts = listOf(
     "kmpworkmanager-jvm",
     "kmpworkmanager-jvm-jvm",
     "kmpworkmanager-jvm-durable",
+    "kmpworkmanager-room-durable",
+    "kmpworkmanager-room-durable-android",
+    "kmpworkmanager-room-durable-jvm",
     "kmpworkmanager",
     "kmpworkmanager-android",
     "kmpworkmanager-http",
@@ -677,7 +680,7 @@ val koinArtifacts = setOf("kmpworkmanager-koin", "kmpworkmanager-koin-jvm", "kmp
 val stagedPublicationProjects = listOf(
     ":kmpworker-core", ":kmpworker", ":kmpworker-jvm", ":kmpworker-http", ":kmpworker-annotations",
     ":kmpworker-ksp", ":kmpworker-testing", ":kmpworker-testing-android", ":kmpworker-koin",
-    ":kmpworker-jvm-durable"
+    ":kmpworker-jvm-durable", ":kmpworker-room-durable"
 )
 val koinVerificationVersion = (rootProject.findProperty("VERSION_NAME") as? String)
     ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
@@ -893,13 +896,13 @@ private fun verifyDurableBackendArtifacts(staging: File, versionName: String) {
     check(declared.none { it.first == "dev.brewkits" && it.second == "kmpworkmanager" }) {
         artifact + " must not depend on the Android facade, found " + declared
     }
-    val engine = declared.filter { it.first == "com.github.kagkarlsson" }
-    check(engine.isNotEmpty()) {
-        artifact + " must declare the scheduler engine as a dependency, found " + declared
+    // The durable JVM artifact delegates to the cross-platform Room Scheduler Engine and must
+    // no longer carry db-scheduler/JDBC.
+    check(declared.any { it.first == "dev.brewkits" && it.second.startsWith("kmpworkmanager-room-durable") }) {
+        artifact + " must depend on the Room scheduler engine, found " + declared
     }
-    check(engine.all { it.third == "runtime" }) {
-        "The scheduler engine must be a runtime dependency of " + artifact +
-            " - a consumer must not compile against a type of the engine, found " + engine
+    check(declared.none { it.first == "com.github.kagkarlsson" }) {
+        artifact + " must not depend on db-scheduler, found " + declared
     }
     check(File(directory, base + "-sources.jar").isFile) {
         "Missing sources JAR for " + artifact
@@ -912,13 +915,13 @@ private fun verifyDurableBackendArtifacts(staging: File, versionName: String) {
     val jar = File(directory, base + ".jar")
     check(jar.isFile) { "Missing JAR for " + artifact }
     java.util.zip.ZipFile(jar).use { zip ->
-        val engineClasses = zip.entries().asSequence()
+        val forbidden = zip.entries().asSequence()
             .map { it.name }
-            .filter { it.startsWith("com/github/kagkarlsson/") }
+            .filter { it.startsWith("com/github/kagkarlsson/") || it.startsWith("org/sqlite/") }
             .toList()
-        check(engineClasses.isEmpty()) {
-            "The published artifact of " + artifact + " contains " + engineClasses.size +
-                " class(es) of the scheduler engine"
+        check(forbidden.isEmpty()) {
+            "The published artifact of " + artifact + " contains " + forbidden.size +
+                " class(es) of db-scheduler/JDBC"
         }
     }
 }
@@ -927,6 +930,7 @@ val verifyDurableBackendPublicationSelfTest by tasks.registering {
     group = "verification"
     description = "Prove that the durable backend publication check rejects a broken publication."
     dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishAllPublicationsToMavenCentralLocalRepository")
     val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
         ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
     val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
@@ -973,12 +977,36 @@ val verifyDurableBackendPublicationSelfTest by tasks.registering {
                 expectedMessage = "Wrong artifactId in the POM of kmpworkmanager-jvm-durable"
             ),
             Scenario(
-                name = "the scheduler engine is a compile dependency",
+                name = "the durable artifact leaks db-scheduler",
                 corrupt = { root ->
                     val pom = File(root, pomName)
-                    pom.writeText(pom.readText().replace("<scope>runtime</scope>", "<scope>compile</scope>"))
+                    pom.writeText(
+                        pom.readText().replace(
+                            "</dependencies>",
+                            "    <dependency>\n" +
+                                "      <groupId>com.github.kagkarlsson</groupId>\n" +
+                                "      <artifactId>db-scheduler</artifactId>\n" +
+                                "      <version>17.3.0</version>\n" +
+                                "      <scope>runtime</scope>\n" +
+                                "    </dependency>\n" +
+                                "  </dependencies>"
+                        )
+                    )
                 },
-                expectedMessage = "The scheduler engine must be a runtime dependency"
+                expectedMessage = "must not depend on db-scheduler"
+            ),
+            Scenario(
+                name = "the durable artifact loses the Room scheduler engine",
+                corrupt = { root ->
+                    val pom = File(root, pomName)
+                    pom.writeText(
+                        pom.readText().replace(
+                            Regex("<dependency>\\s*<groupId>dev\\.brewkits</groupId>\\s*<artifactId>kmpworkmanager-room-durable[^<]*</artifactId>[\\s\\S]*?</dependency>"),
+                            ""
+                        )
+                    )
+                },
+                expectedMessage = "must depend on the Room scheduler engine"
             )
         )
 
@@ -1009,6 +1037,7 @@ val verifyDurableBackendPublication by tasks.registering {
     group = "publishing"
     description = "Verify the staged durable JVM backend publication coordinates and dependencies."
     dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(verifyDurableBackendPublicationSelfTest)
     val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
         ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
@@ -1079,6 +1108,7 @@ tasks.register<Zip>("generateFullMavenZip") {
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")

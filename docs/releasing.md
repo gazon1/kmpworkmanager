@@ -37,7 +37,8 @@ Group: `com.github.gazon1.kmpworkmanager`.
 ### Publication audit
 
 - **Modules and boundaries.** Published modules are `kmpworker-core` (Core SPI/runtime),
-  `kmpworker` (Android facade), `kmpworker-jvm`, `kmpworker-jvm-durable`, `kmpworker-http`,
+  `kmpworker` (Android facade), `kmpworker-jvm`, `kmpworker-jvm-durable`,
+  `kmpworker-room-durable`, `kmpworker-http`,
   `kmpworker-annotations`, `kmpworker-ksp`, `kmpworker-testing-android` (legacy test doubles,
   published as `kmpworker-testing`) and `kmpworker-testing` (reusable conformance suite,
   published as `kmpworkmanager-testing`). `composeApp` and `spikes:db-scheduler-spike` are not
@@ -56,8 +57,9 @@ Group: `com.github.gazon1.kmpworkmanager`.
   Metadata with `available-at` redirects: a JVM consumer of `kmpworkmanager-jvm`,
   `kmpworkmanager-core` or `kmpworkmanager-http` resolves the `-jvm` artifact;
   an Android consumer of `kmpworkmanager` or `kmpworkmanager-http` resolves the `-android`
-  AAR plus the JVM Core artifact transitively. `kmpworker-jvm-durable`, `kmpworker-ksp` and
-  `kmpworkmanager-testing` are plain JVM publications.
+  AAR plus the JVM Core artifact transitively. `kmpworkmanager-room-durable` is a
+  Kotlin Multiplatform publication (Android and JVM Desktop) over Room. `kmpworker-jvm-durable`,
+  `kmpworker-ksp` and `kmpworkmanager-testing` are plain JVM publications.
 - **Build requirements.** The repository needs JDK 17 for its toolchain and the Android SDK
   for the Android modules. JitPack runs the checked-in Gradle 9.0.0 wrapper; the build uses
   `gradle/gradle-daemon-jvm.properties` (JetBrains JDK 21 on the current image) and the
@@ -69,7 +71,8 @@ Group: `com.github.gazon1.kmpworkmanager`.
 | Core SPI / runtime | `com.github.gazon1.kmpworkmanager:kmpworkmanager-core:<tag>` | `kmpworker-core` | Kotlin Multiplatform metadata; JVM variant is `kmpworkmanager-core-jvm`. |
 | Android facade | `com.github.gazon1.kmpworkmanager:kmpworkmanager:<tag>` | `kmpworker` | Resolves the `kmpworkmanager-android` AAR for an Android consumer. |
 | JVM Desktop backend | `com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:<tag>` | `kmpworker-jvm` | Resolves `kmpworkmanager-jvm-jvm` for a JVM consumer; brings Core transitively. |
-| Durable JVM backend | `com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:<tag>` | `kmpworker-jvm-durable` | Plain JVM artifact; brings the in-process JVM backend and Core transitively. |
+| Durable JVM backend | `com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:<tag>` | `kmpworker-jvm-durable` | Plain JVM artifact; Room-backed default; brings the in-process JVM backend, the Room scheduler engine and Core transitively. |
+| Room scheduler engine | `com.github.gazon1.kmpworkmanager:kmpworkmanager-room-durable:<tag>` | `kmpworker-room-durable` | Kotlin Multiplatform (Android + JVM Desktop) Room Scheduler Engine; resolves `-android` / `-jvm` variants. |
 | HTTP workers | `com.github.gazon1.kmpworkmanager:kmpworkmanager-http:<tag>` | `kmpworker-http` | Resolves `kmpworkmanager-http-android` or `kmpworkmanager-http-jvm`. |
 | KSP annotations | `com.github.gazon1.kmpworkmanager:kmpworker-annotations:<tag>` | `kmpworker-annotations` | Kotlin Multiplatform metadata; Android and JVM variants. |
 | KSP processor | `com.github.gazon1.kmpworkmanager:kmpworker-ksp:<tag>` | `kmpworker-ksp` | JVM artifact used in the `ksp(...)` configuration. |

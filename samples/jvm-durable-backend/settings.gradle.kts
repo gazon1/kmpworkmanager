@@ -2,6 +2,13 @@ rootProject.name = "jvm-durable-backend-sample"
 
 pluginManagement {
     repositories {
+        google {
+            mavenContent {
+                includeGroupAndSubgroups("androidx")
+                includeGroupAndSubgroups("com.android")
+                includeGroupAndSubgroups("com.google")
+            }
+        }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -21,6 +28,13 @@ dependencyResolutionManagement {
                 }
             }
             filter { includeGroup("dev.brewkits") }
+        }
+        google {
+            mavenContent {
+                includeGroupAndSubgroups("androidx")
+                includeGroupAndSubgroups("com.android")
+                includeGroupAndSubgroups("com.google")
+            }
         }
         mavenCentral()
     }

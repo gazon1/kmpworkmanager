@@ -61,11 +61,13 @@ jobs:
         run: >-
           ./gradlew :kmpworker-core:check :kmpworker:check :kmpworker-http:check
           :kmpworker-testing-android:check :kmpworker-testing:check :kmpworker-jvm:check
-          :kmpworker-jvm-durable:check :kmpworker-koin:check
+          :kmpworker-jvm-durable:check :kmpworker-room-durable:check :kmpworker-koin:check
           -x :kmpworker:connectedAndroidTest
           -x :kmpworker-http:connectedAndroidTest
       - name: KSP processor tests
         run: ./gradlew :kmpworker-ksp:test
+      - name: Published Android Room durable consumer
+        run: scripts/test-room-durable-android-consumer.sh
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -82,6 +84,8 @@ jobs:
             kmpworker-testing/build/test-results/
             kmpworker-jvm-durable/build/reports/tests/
             kmpworker-jvm-durable/build/test-results/
+            kmpworker-room-durable/build/reports/tests/
+            kmpworker-room-durable/build/test-results/
           retention-days: 7
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -283,7 +287,7 @@ jobs:
           ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt
           :kmpworker-ksp:detekt :kmpworker-annotations:detekt
           :kmpworker-testing-android:detekt :kmpworker-testing:detekt :kmpworker-jvm:detekt
-          :kmpworker-jvm-durable:detekt :kmpworker-koin:detekt
+          :kmpworker-jvm-durable:detekt :kmpworker-room-durable:detekt :kmpworker-koin:detekt
       - name: Upload detekt reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -299,7 +303,7 @@ jobs:
           ./gradlew :kmpworker-core:apiCheck :kmpworker:apiCheck :kmpworker-http:apiCheck
           :kmpworker-annotations:apiCheck :kmpworker-testing-android:apiCheck
           :kmpworker-testing:apiCheck :kmpworker-jvm:apiCheck :kmpworker-jvm-durable:apiCheck
-          :kmpworker-koin:apiCheck
+          :kmpworker-room-durable:apiCheck :kmpworker-koin:apiCheck
 
       - name: Verify published Android facade and Core boundary
         run: ./gradlew testAndroidFacadePublicationVerification

@@ -12,23 +12,23 @@ Run the following command from the repository root.
 scripts/test-jvm-durable-backend-consumer.sh
 ```
 
-This publishes Core, the JVM backend, the durable JVM backend and the conformance suite into
-`build/maven-central-staging`, validates the POM and the module metadata of the durable
-artifact, then runs the sample's tests as a separate Gradle build. It needs a JDK and requires
-neither an Android SDK nor Apple tooling.
+This publishes Core, the JVM backend, the Room scheduler engine, the durable JVM backend and
+the conformance suite into `build/maven-central-staging`, validates the POM and module metadata
+of the durable artifact, then runs the sample's tests as a separate Gradle build. It needs a
+JDK and requires neither an Android SDK nor Apple tooling.
 
-The consumer owns its database: the backend never closes the `DataSource` and never changes
-the configuration of the pool it is given. The database is a SQLite file, and the JDBC driver
-comes from Maven Central - the backend does not bring one.
+The consumer owns its `RoomDatabase`: it declares the database with an application entity,
+supplies the Room driver (`androidx.sqlite:sqlite-bundled`) and closes the database. The
+backend never closes the database or deletes committed work. No JDBC/Xerial driver is needed.
 
 ## What the sample proves
 
 - `a pending registration survives the restart of the consumer`: the registration is committed
-  to the database of the consumer before the receipt is returned, and a second backend over the
-  same database runs the work that was still pending when the first one was closed.
+  to the consumer's Room database before the receipt is returned; the consumer closes the
+  backend and the database, reopens the database file and a second backend runs the pending
+  work.
 - `the published backend declares the capabilities it implements`: the published artifact
-  declares `PERSISTENT_SCHEDULE`, and the consumer can read that declaration through the SPI.
+  declares `PERSISTENT_SCHEDULE` and `FOLLOW_UP_SCHEDULING` through the SPI.
 - `DurableBackendConformanceTest`: the **published** conformance suite runs against the
   **published** durable backend, in the durable profile. The suite checks every capability the
-  backend declares, reports the ones it does not advertise as skipped, and reports the ones it
-  cannot check yet (the process death) as advertised but not covered - never as a pass.
+  backend declares and reports the ones it does not advertise as skipped - never as a pass.
