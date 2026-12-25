@@ -37,6 +37,7 @@ val boundaryModules = listOf(
     "kmpworker-http",
     "kmpworker-jvm",
     "kmpworker-jvm-durable",
+    "kmpworker-koin",
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-annotations",
@@ -558,6 +559,25 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
+    ),
+    // The optional Koin integration: a plain JVM artifact as well. It is the one artifact
+    // that may depend on Koin, and it must not drag the Android facade into a desktop
+    // classpath either.
+    BoundaryClasspath(
+        path = ":kmpworker-koin",
+        configuration = "jvmRuntimeClasspath",
+        allowAndroidX = false,
+        allowAndroidArtifacts = false,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = androidFacadeCoordinates
+    ),
+    // The Android variant of the same artifact: AndroidX is legitimate here.
+    BoundaryClasspath(
+        path = ":kmpworker-koin",
+        configuration = "debugRuntimeClasspath",
+        allowAndroidX = true,
+        allowAndroidArtifacts = true,
+        forbiddenProjects = setOf(":kmpworker")
     ),
     // The KSP processor: a plain JVM artifact (kotlin("jvm")), never an Android one.
     BoundaryClasspath(
@@ -1172,6 +1192,46 @@ val verifyPlatformBoundarySelfTest by tasks.registering {
             }
         }
         logger.lifecycle("Rejected as expected: an Android artifact on every JVM classpath; allowed on the Android variants.")
+
+        // ── The guard must scan every module of the supported matrix ─────────────────
+        //
+        // The list of scanned modules is a list in this file, so it can fall behind the
+        // matrix: a new module that nobody adds here is a module whose sources nobody
+        // checks, and the guard would still be green. The matrix itself is the list of
+        // modules the build includes, so that is what the guard compares itself against.
+        // The spikes are the only exception: they are not published artifacts.
+        val settings = rootProject.file("settings.gradle.kts").readText()
+        val included = Regex("include\\(\\\"(:[^\\\"]+)\\\"\\)")
+            .findAll(settings)
+            .map { it.groupValues[1] }
+            .filterNot { it.startsWith(":spikes") }
+            .map { it.removePrefix(":") }
+            .toSet()
+        val unscanned = included.filterNot { it in boundaryModules }
+        check(unscanned.isEmpty()) {
+            "The platform boundary guard does not scan the sources of: ${unscanned.joinToString()}"
+        }
+        val unknown = boundaryModules.filterNot { it in included }
+        check(unknown.isEmpty()) {
+            "The platform boundary guard scans modules that are not part of the matrix: ${unknown.joinToString()}"
+        }
+        logger.lifecycle("Scanned by the source guard: ${boundaryModules.joinToString()}")
+
+        // The optional Koin artifact is part of the matrix, so its classpath follows the
+        // same rules as every other published JVM artifact.
+        val koinClasspath = boundaryClasspaths.first {
+            it.path == ":kmpworker-koin" && it.configuration == "jvmRuntimeClasspath"
+        }
+        check(checkClasspath(koinClasspath, listOf(component("androidx.work", "work-runtime"))).isNotEmpty()) {
+            "The classpath check accepted AndroidX on the Koin integration classpath"
+        }
+        check(checkClasspath(koinClasspath, listOf(projectComponent(":kmpworker"))).isNotEmpty()) {
+            "The classpath check accepted the Android facade on the Koin integration classpath"
+        }
+        check(checkClasspath(koinClasspath, listOf(component("dev.brewkits", "kmpworkmanager-ios"))).isNotEmpty()) {
+            "The classpath check accepted an Apple artifact on the Koin integration classpath"
+        }
+        logger.lifecycle("Rejected as expected: AndroidX, the Android facade and an Apple artifact on the Koin classpath.")
     }
 }
 
