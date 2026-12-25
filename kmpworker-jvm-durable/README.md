@@ -11,7 +11,7 @@ changed by this module. This one exists for the application that needs a schedul
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.1.0")
     implementation("org.xerial:sqlite-jdbc:3.55.0.0") // the consumer supplies the JDBC driver
 }
 ```

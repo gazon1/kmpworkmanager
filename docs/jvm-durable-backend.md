@@ -6,7 +6,7 @@ It implements the same SPI v1 as the in-process
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.1.0")
     implementation("org.xerial:sqlite-jdbc:3.55.0.0") // the consumer supplies the JDBC driver
 }
 ```

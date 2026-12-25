@@ -33,7 +33,7 @@ kotlin {
     sourceSets {
         androidMain.dependencies {
             // KMP WorkManager (required)
-            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")
 
             // WorkManager (optional - already included transitively)
             implementation("androidx.work:work-runtime-ktx:2.11.0")
@@ -291,9 +291,9 @@ Add the JitPack repository (see [Android Setup](#android-setup)) and the depende
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")  // JVM backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.1.0")  // JVM backend (includes Core)
     // Optional - only if you use the built-in HTTP workers.
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.1.0")
 }
 ```
 

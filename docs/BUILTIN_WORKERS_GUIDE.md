@@ -589,8 +589,8 @@ engine stays Ktor-free. Add it only if you use `Http*` / `ParallelHttp*` workers
 
 ```kotlin
 commonMain.dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")        // core engine (no Ktor)
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")   // HTTP workers (Ktor 3)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")        // core engine (no Ktor)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.1.0")   // HTTP workers (Ktor 3)
 }
 ```
 

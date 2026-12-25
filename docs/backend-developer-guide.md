@@ -42,7 +42,7 @@ An **Android application** that uses the built-in Android backend:
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")
 }
 ```
 
@@ -52,7 +52,7 @@ A **JVM Desktop application** that uses the built-in in-process JVM backend:
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.1.0")
 }
 ```
 
@@ -63,10 +63,10 @@ A **third-party backend author** - the backend is a library of its own that Core
 ```kotlin
 dependencies {
     // The backend implementation itself.
-    api("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")
+    api("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.1.0")
 
     // Test-only: the reusable conformance suite.
-    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.1.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```
@@ -583,7 +583,7 @@ of this repository are not released. Do not market multi-process support.
 
 ```kotlin
 dependencies {
-    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.1.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```

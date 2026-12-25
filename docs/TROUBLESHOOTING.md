@@ -39,7 +39,7 @@ Could not find com.github.gazon1.kmpworkmanager:kmpworkmanager:<tag>
 2. Check the immutable `vX.Y.Z` tag is correct (for example `v4.1.0` - see
    [docs/releasing.md](releasing.md) and the JitPack lookup page):
    ```kotlin
-   implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
+   implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")
    ```
 
 3. Clear Gradle cache:
@@ -219,8 +219,8 @@ JVM variant automatically; if it does not, declare the JVM artifact explicitly:
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.1.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.1.0")
 }
 ```
 

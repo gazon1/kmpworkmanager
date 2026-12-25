@@ -33,8 +33,8 @@ repositories {
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0") // JVM Desktop backend (includes Core)
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0") // Core only, for a custom backend
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.1.0") // JVM Desktop backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.1.0") // Core only, for a custom backend
 }
 ```
 
@@ -52,7 +52,7 @@ database the caller owns and reconciles them when the application starts again.
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.0.0") // Durable JVM backend
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.1.0") // Durable JVM backend
     implementation("org.xerial:sqlite-jdbc:3.55.0.0") // The consumer supplies the JDBC driver
 }
 ```
@@ -71,9 +71,9 @@ dependencies {
 ```kotlin
 // build.gradle.kts
 androidMain.dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")          // Android engine (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.1.0")          // Android engine (includes Core)
     // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")     // Ktor 3 HTTP workers
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.1.0")     // Ktor 3 HTTP workers
 }
 ```
 
@@ -487,7 +487,7 @@ depending on `kmpworker-testing` and using `FakeBackgroundTaskScheduler`:
 
 ```kotlin
 commonTest.dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworker-testing:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworker-testing:v4.1.0")
 }
 ```
 
