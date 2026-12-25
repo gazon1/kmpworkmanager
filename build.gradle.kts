@@ -930,7 +930,8 @@ val verifyDurableBackendPublicationSelfTest by tasks.registering {
     group = "verification"
     description = "Prove that the durable backend publication check rejects a broken publication."
     dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-room-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishJvmPublicationToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishKotlinMultiplatformPublicationToMavenCentralLocalRepository")
     val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
         ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
     val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
@@ -1037,7 +1038,8 @@ val verifyDurableBackendPublication by tasks.registering {
     group = "publishing"
     description = "Verify the staged durable JVM backend publication coordinates and dependencies."
     dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-room-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishJvmPublicationToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-room-durable:publishKotlinMultiplatformPublicationToMavenCentralLocalRepository")
     dependsOn(verifyDurableBackendPublicationSelfTest)
     val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
         ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"

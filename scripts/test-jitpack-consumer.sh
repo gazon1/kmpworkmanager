@@ -47,4 +47,4 @@ echo "JitPack consumer: verifying version $version"
     -PbackendRepository=https://jitpack.io \
     --refresh-dependencies --console=plain "${gradle_timeout_args[@]}"
 
-echo "Verified all nine documented JitPack coordinates for $version: kmpworkmanager-core, kmpworkmanager, kmpworkmanager-jvm, kmpworkmanager-jvm-durable, kmpworkmanager-http, kmpworker-annotations, kmpworker-ksp, kmpworkmanager-testing, kmpworker-testing"
+echo "Verified all ten documented JitPack coordinates for $version: kmpworkmanager-core, kmpworkmanager, kmpworkmanager-jvm, kmpworkmanager-jvm-durable, kmpworkmanager-room-durable, kmpworkmanager-http, kmpworker-annotations, kmpworker-ksp, kmpworkmanager-testing, kmpworker-testing"

@@ -54,7 +54,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -224,6 +226,10 @@ class RoomDurableBackend internal constructor(
         backendJob + Dispatchers.Default + CoroutineName("kmpworker-room-durable")
     )
     private val semaphore = Semaphore(config.maxConcurrentExecutions.coerceAtLeast(1))
+    private val closeMutex = Mutex()
+
+    @Volatile
+    private var started = false
 
     @Volatile
     private var pollJob: Job? = null
@@ -245,6 +251,9 @@ class RoomDurableBackend internal constructor(
     // ── Lifecycle ───────────────────────────────────────────────────────────────────────
 
     override fun start(context: BackendContext) {
+        check(!closed) { "The Room durable backend is closed and cannot be restarted" }
+        check(!started) { "The Room durable backend is already started" }
+        started = true
         executionHost = context.executionHost
         backendLogger = context.logger
         executor = DurableWorkExecutor(
@@ -271,6 +280,8 @@ class RoomDurableBackend internal constructor(
         } catch (failure: Throwable) {
             runCatching { runBlockingCompat { engine.releaseOwner() } }
             engine.close()
+            closed = true
+            executionHost = null
             throw failure
         }
         ready = true
@@ -278,22 +289,42 @@ class RoomDurableBackend internal constructor(
     }
 
     override suspend fun close() {
-        if (closed) return
-        closed = true
-        ready = false
-        pollJob?.cancel()
-        val running = backendJob.children.filter { it !== pollJob }.toList()
-        if (running.isNotEmpty()) {
-            withTimeoutOrNull(config.shutdownMaxWaitMs) { running.joinAll() }
-            running.forEach { it.cancel() }
+        closeMutex.withLock {
+            if (closed) return
+            closed = true
+            ready = false
+            val finishingPoll = pollJob
+            finishingPoll?.cancel()
+            finishingPoll?.join()
+            val running = backendJob.children.filter { it !== finishingPoll }.toList()
+            val graceful = if (running.isEmpty()) {
+                true
+            } else {
+                withTimeoutOrNull(config.shutdownMaxWaitMs) {
+                    running.joinAll()
+                    true
+                } ?: false
+            }
+            if (graceful) {
+                backendJob.cancel()
+                runCatching { engine.releaseOwner() }
+                    .onFailure { log(Logger.Level.WARN, "Could not release the scheduler owner lease", it) }
+            } else {
+                engine.close()
+                running.forEach { it.cancel() }
+                backendJob.cancel()
+                log(
+                    Logger.Level.WARN,
+                    "The scheduler shutdown timed out with running workers; " +
+                        "the owner lease is left to expire instead of being released"
+                )
+            }
+            engine.close()
+            executionHost = null
         }
-        backendJob.cancel()
-        runCatching { engine.releaseOwner() }
-            .onFailure { log(Logger.Level.WARN, "Could not release the scheduler owner lease", it) }
-        engine.close()
-        executionHost = null
     }
 
+    @Suppress("CyclomaticComplexMethod")
     private suspend fun pollLoop() {
         while (currentCoroutineContext().isActive && !closed) {
             try {
@@ -322,6 +353,10 @@ class RoomDurableBackend internal constructor(
                 val claim = poll.claim
                 if (claim == null) {
                     semaphore.release()
+                } else if (closed) {
+                    semaphore.release()
+                    log(Logger.Level.WARN, "The scheduler closed after a claim; the claim lease is recovered")
+                    break
                 } else {
                     backendScope.launch {
                         try {
@@ -765,8 +800,9 @@ class RoomDurableBackend internal constructor(
 
     private suspend fun launchHeartbeat(claim: ClaimedWork): Job =
         backendScope.launch {
-            while (currentCoroutineContext().isActive) {
+            while (currentCoroutineContext().isActive && !closed) {
                 delay(config.heartbeatIntervalMs.coerceAtLeast(1L))
+                if (closed) break
                 val now = config.clock.nowMillis()
                 // A running worker keeps the owner lease alive even when the poll loop has a
                 // long polling interval or is busy dispatching other work.

@@ -113,7 +113,9 @@ internal class RoomSchedulerEngine(
     }
 
     suspend fun renewOwner(now: Long = clock.nowMillis()): Boolean {
+        if (closed) return false
         val renewed = db.schedulerWrite { connection ->
+            if (closed) return@schedulerWrite false
             val lease = now + ownerLeaseDurationMs
             val changed = connection.updateCount(
                 "UPDATE ${SchedulerSchema.OWNER_TABLE} SET lease_expires_at_ms = ?, updated_at_ms = ? " +
@@ -152,6 +154,7 @@ internal class RoomSchedulerEngine(
      * @return false when this engine is no longer the owner.
      */
     suspend fun ensureOwnership(now: Long = clock.nowMillis()): Boolean {
+        if (closed) return false
         val remaining = ownerLeaseKnownUntil - now
         if (remaining <= 0L || remaining < ownerLeaseDurationMs / 2) {
             return renewOwner(now)
@@ -441,16 +444,24 @@ internal class RoomSchedulerEngine(
         claim: ClaimedWork,
         now: Long = clock.nowMillis(),
         leaseMs: Long = leaseDurationMs
-    ): Boolean = db.schedulerWrite { connection ->
-        if (!connection.isOwner(ownerId, now)) return@schedulerWrite false
-        connection.updateCount(
-            """
-            UPDATE ${SchedulerSchema.TASK_TABLE}
-            SET lease_expires_at_ms = ?, updated_at_ms = ?
-            WHERE work_id = ? AND status = 'CLAIMED' AND claim_owner = ? AND version = ?
-            """.trimIndent(),
-            now + leaseMs, now, claim.workId, claim.owner, claim.version
-        ) == 1
+    ): Boolean {
+        if (closed) return false
+        return db.schedulerWrite { connection ->
+            if (closed) return@schedulerWrite false
+            if (!connection.isOwner(ownerId, now)) return@schedulerWrite false
+            connection.updateCount(
+                """
+                UPDATE ${SchedulerSchema.TASK_TABLE}
+                SET lease_expires_at_ms = ?, updated_at_ms = ?
+                WHERE work_id = ? AND status = 'CLAIMED' AND claim_owner = ? AND version = ?
+                """.trimIndent(),
+                now + leaseMs, now, claim.workId, claim.owner, claim.version
+            ) == 1
+        }
+    }
+
+    private fun ensureOpen() {
+        check(!closed) { "The Room scheduler engine is closed" }
     }
 
     /**
@@ -463,20 +474,24 @@ internal class RoomSchedulerEngine(
         claim: ClaimedWork,
         now: Long,
         block: suspend ClaimTransaction.() -> R
-    ): FencedResult<R> = db.schedulerWrite { connection ->
-        if (!connection.isOwner(ownerId, now)) {
-            throw OwnershipLostException("The engine '${ownerId}' lost the database ownership")
+    ): FencedResult<R> {
+        ensureOpen()
+        return db.schedulerWrite { connection ->
+            ensureOpen()
+            if (!connection.isOwner(ownerId, now)) {
+                throw OwnershipLostException("The engine '${ownerId}' lost the database ownership")
+            }
+            val owns = connection.scalarInt(
+                """
+                SELECT count(*) FROM ${SchedulerSchema.TASK_TABLE}
+                WHERE work_id = ? AND status = 'CLAIMED' AND claim_owner = ? AND version = ?
+                """.trimIndent(),
+                claim.workId, claim.owner, claim.version
+            ) ?: 0
+            if (owns != 1) return@schedulerWrite FencedResult.Stale
+            val result = ClaimTransaction(connection, claim, now, hooks).block()
+            FencedResult.Applied(result)
         }
-        val owns = connection.scalarInt(
-            """
-            SELECT count(*) FROM ${SchedulerSchema.TASK_TABLE}
-            WHERE work_id = ? AND status = 'CLAIMED' AND claim_owner = ? AND version = ?
-            """.trimIndent(),
-            claim.workId, claim.owner, claim.version
-        ) ?: 0
-        if (owns != 1) return@schedulerWrite FencedResult.Stale
-        val result = ClaimTransaction(connection, claim, now, hooks).block()
-        FencedResult.Applied(result)
     }
 
     // ── Cancellation ────────────────────────────────────────────────────────────────────

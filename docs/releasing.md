@@ -333,7 +333,7 @@ tag has time to finish; a transient failure is handled with **Rebuild** on the b
 
 The verification must not use Maven Local, the local staging repository, a composite build or
 a checkout of this repository. It is a separate Gradle build that declares only the JitPack
-repository for `com.github.gazon1.kmpworkmanager` and covers all nine documented coordinates:
+repository for `com.github.gazon1.kmpworkmanager` and covers all ten documented coordinates:
 
 ```sh
 # JVM consumer: main + test sources compile; compile/runtime and test compile/runtime
@@ -346,7 +346,7 @@ JITPACK_VERSION=<tag> scripts/test-jitpack-consumer.sh
 ```
 
 `samples/jitpack-consumer` is the standalone Gradle build for the facade, Core, JVM backend,
-durable backend, HTTP workers, annotations and both test artifacts. It verifies the requested
+durable backend, Room scheduler engine, HTTP workers, annotations and both test artifacts. It verifies the requested
 version is used by every resolved `com.github.gazon1.kmpworkmanager` module, checks the
 expected JVM jars / Android AARs, rejects Android artifacts on JVM classpaths and checks
 transitive dependencies. The Android unit-test configurations are resolved through an
@@ -360,8 +360,8 @@ staging repository, so the local-staging check remains independent.
 
 The verified module matrix and variant selection for the pre-tag commit were recorded from
 the JitPack build of `3d14579`
-(<https://jitpack.io/com/github/gazon1/kmpworkmanager/3d14579/build.log>): all nine documented
-root coordinates were downloaded, the JVM consumer resolved `kmpworkmanager-core-jvm`,
+(<https://jitpack.io/com/github/gazon1/kmpworkmanager/3d14579/build.log>): the nine root
+coordinates documented at that time were downloaded, the JVM consumer resolved `kmpworkmanager-core-jvm`,
 `kmpworkmanager-jvm-jvm`, `kmpworkmanager-jvm-durable`, `kmpworkmanager-http-jvm`,
 `kmpworker-annotations-jvm`, `kmpworkmanager-testing` and `kmpworker-testing-jvm`, the
 Android consumer resolved `kmpworkmanager-android`, `kmpworkmanager-http-android`,

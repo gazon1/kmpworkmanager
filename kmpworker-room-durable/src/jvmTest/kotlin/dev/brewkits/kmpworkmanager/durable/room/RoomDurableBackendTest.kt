@@ -21,7 +21,9 @@ import dev.brewkits.kmpworkmanager.durable.room.testing.newTestDatabasePath
 import dev.brewkits.kmpworkmanager.durable.room.testing.openTestDatabase
 import dev.brewkits.kmpworkmanager.durable.room.testing.reopenTestDatabase
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -40,6 +42,13 @@ class RoomDurableBackendTest {
 
     private suspend fun metaOf(db: TestDatabase, id: String): MetaRow? =
         db.useReaderConnection { SchedulerStore.metaRow(it, id) }
+
+    private suspend fun ownerLeaseOf(db: TestDatabase): Long? =
+        db.useReaderConnection { connection ->
+            connection.queryRows(
+                "SELECT lease_expires_at_ms FROM ${SchedulerSchema.OWNER_TABLE} WHERE id = 1"
+            ) { it.getLong(0) }.firstOrNull()
+        }
 
     private suspend fun start(
         db: TestDatabase,
@@ -389,7 +398,10 @@ class RoomDurableBackendTest {
         )
         try {
             backend1.enqueue(oneTime("retry-task", constraints = constraints)).receipt()
-            awaitCondition(description = "the first attempt") { firstHost.countOf("retry-task") == 1 }
+            awaitCondition(description = "the first attempt to be rescheduled") {
+                firstHost.countOf("retry-task") == 1 &&
+                    metaOf(first, "retry-task")?.state == DurableWorkState.ENQUEUED
+            }
             val paused = assertNotNull(metaOf(first, "retry-task"))
             assertEquals(DurableWorkState.ENQUEUED, paused.state)
             assertEquals(1, paused.attempt)
@@ -557,6 +569,166 @@ class RoomDurableBackendTest {
         } finally {
             secondBackend.close()
             reopened.close()
+        }
+    }
+
+    @Test
+    fun `close with a worker that outlives shutdown keeps the owner lease and fences the late worker`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val path = newTestDatabasePath("close-blocked-worker")
+        val db1 = reopenTestDatabase(path, BundledSQLiteDriver())
+        val workerStarted = CompletableDeferred<Unit>()
+        val releaseWorker = CompletableDeferred<Unit>()
+        val workerFinished = CompletableDeferred<Unit>()
+        val firstHost = RecordingHost {
+            workerStarted.complete(Unit)
+            withContext(NonCancellable) { releaseWorker.await() }
+            workerFinished.complete(Unit)
+            WorkerResult.Success("late-first")
+        }
+        val config = fastConfig(
+            clock,
+            pollingIntervalMs = 20L,
+            heartbeatIntervalMs = 20L,
+            missedHeartbeatsLimit = 4,
+            ownerLeaseDurationMs = 60_000L,
+            shutdownMaxWaitMs = 100L
+        )
+        val backend1 = RoomDurableBackend(db1, config)
+        val db2 = reopenTestDatabase(path, BundledSQLiteDriver())
+        try {
+            backend1.start(backendContext(firstHost))
+            backend1.enqueue(oneTime("blocked")).receipt()
+            workerStarted.await()
+            val firstExecutionId = assertNotNull(
+                db1.useReaderConnection { SchedulerStore.executions(it, 10) }
+                    .singleOrNull { it.workId == "blocked" && it.status == ExecutionDbStatus.RUNNING }
+            ).executionId
+
+            backend1.close()
+            assertTrue(!workerFinished.isCompleted, "close must not wait forever for a non-cooperative worker")
+            val leaseAtClose = assertNotNull(
+                ownerLeaseOf(db1),
+                "a timed-out close must leave the owner lease in the database"
+            )
+
+            // The closed backend must stop renewing the owner lease.
+            clock.advance(30_000L)
+            val renewed = awaitConditionOrFalse(300L) { ownerLeaseOf(db1) != leaseAtClose }
+            assertTrue(!renewed, "the closed backend must not keep heartbeating the owner lease")
+
+            // Before the lease expires another backend is refused.
+            val refused = RoomDurableBackend(db2, config)
+            assertFailsWith<DurableOwnershipException> { refused.start(backendContext(RecordingHost())) }
+
+            // Natural expiry allows takeover; recovery replays the expired claim.
+            clock.advance(30_001L)
+            val secondHost = RecordingHost()
+            val backend2 = RoomDurableBackend(db2, config)
+            backend2.start(backendContext(secondHost))
+            try {
+                awaitCondition(description = "the new owner to recover and run the blocked work") {
+                    secondHost.countOf("blocked") == 1 &&
+                        metaOf(db1, "blocked")?.state == DurableWorkState.SUCCEEDED
+                }
+
+                releaseWorker.complete(Unit)
+                workerFinished.await()
+                val changedAfterTakeover = awaitConditionOrFalse(300L) {
+                    metaOf(db1, "blocked")?.state != DurableWorkState.SUCCEEDED
+                }
+                assertTrue(!changedAfterTakeover, "the late worker must not mutate committed state")
+
+                val firstExecution = assertNotNull(
+                    db1.useReaderConnection { SchedulerStore.executionRow(it, firstExecutionId) }
+                )
+                assertTrue(
+                    firstExecution.status != ExecutionDbStatus.SUCCEEDED,
+                    "the fenced late worker result must not be recorded as success: $firstExecution"
+                )
+                assertTrue(
+                    firstExecution.message != "late-first" && firstExecution.outputJson != "late-first",
+                    "the fenced late worker result must not be persisted: $firstExecution"
+                )
+            } finally {
+                backend2.close()
+            }
+        } finally {
+            releaseWorker.complete(Unit)
+            backend1.close()
+            db2.close()
+            db1.close()
+        }
+    }
+
+    @Test
+    fun `a second start on an active backend is rejected without resetting ownership`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val db = openTestDatabase("second-start", BundledSQLiteDriver())
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val host = RecordingHost {
+            started.complete(Unit)
+            gate.await()
+            WorkerResult.Success("done")
+        }
+        val backend = start(db, clock, host)
+        try {
+            backend.enqueue(oneTime("active")).receipt()
+            started.await()
+            val ownerBefore = assertNotNull(ownerLeaseOf(db))
+
+            val failure = assertFailsWith<IllegalStateException> {
+                backend.start(backendContext(RecordingHost()))
+            }
+            assertTrue(
+                failure.message.orEmpty().contains("already started"),
+                "unexpected start failure: ${failure.message}"
+            )
+            assertEquals(ownerBefore, ownerLeaseOf(db), "a rejected start must not reset ownership")
+
+            gate.complete(Unit)
+            awaitCondition(description = "the active work to finish once") {
+                metaOf(db, "active")?.state == DurableWorkState.SUCCEEDED
+            }
+            assertEquals(1, host.countOf("active"), "a duplicate poll loop must not run the work twice")
+        } finally {
+            gate.complete(Unit)
+            backend.close()
+            db.close()
+        }
+    }
+
+    @Test
+    fun `start after close is rejected and repeated close is idempotent`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val db = openTestDatabase("start-after-close", BundledSQLiteDriver())
+        val host = RecordingHost()
+        val backend = start(db, clock, host)
+        try {
+            backend.enqueue(oneTime("later", delayMillis = 50_000)).receipt()
+            backend.close()
+            backend.close()
+
+            assertNull(ownerLeaseOf(db), "a clean close releases the owner lease")
+            val failure = assertFailsWith<IllegalStateException> {
+                backend.start(backendContext(RecordingHost()))
+            }
+            assertTrue(
+                failure.message.orEmpty().contains("closed"),
+                "unexpected start failure: ${failure.message}"
+            )
+            assertNull(ownerLeaseOf(db), "a rejected restart must not acquire ownership")
+            assertEquals(0, host.requests.size)
+
+            val rejected = assertIs<BackendResult.Rejected>(backend.enqueue(oneTime("after-close")))
+            assertEquals(RejectionReason.BACKEND_NOT_READY, rejected.reason)
+
+            // The caller-owned database remains open and usable.
+            db.noteDao().put(dev.brewkits.kmpworkmanager.durable.room.testing.TestNote("n1", "alive"))
+            assertEquals("alive", db.noteDao().find("n1")?.body)
+        } finally {
+            db.close()
         }
     }
 
