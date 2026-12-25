@@ -146,14 +146,14 @@ with respect to a fact the library owns:
 
 Both are closed by the decision below, without a new table and without a schema change.
 
-A third fact is **not** lost but is **overwritten**: the metadata row of a work item is replaced
-wholesale by a `REPLACE` or an `UPDATE`, and the replacement carries the chain checkpoint of the
-**payload** - which is the checkpoint of the registration, not the confirmed checkpoint of a run.
-A confirmed chain output is therefore dropped by a `REPLACE`/`UPDATE` of a chain. The *definition*
-of that is [#70](https://github.com/gazon1/kmpworkmanager/issues/70), and this ADR does not redefine
-it; but the invariant of issue #73 - "confirmed chain outputs/checkpoints are never fabricated or
-silently downgraded" - makes it a **requirement on #70**, and the implementation breakdown below
-says so.
+A third fact is **overwritten**: the metadata row of a work item is replaced wholesale by a
+`REPLACE` or an `UPDATE`, and the replacement carries the chain checkpoint of the **payload** -
+which is the checkpoint of the *registration*, not the confirmed checkpoint of a *run*. A
+confirmed chain output is therefore dropped by a `REPLACE`/`UPDATE` of a chain, and it cannot be
+reconstructed afterwards: the payload of the row does not carry it. The *definition* of that is
+[#70](https://github.com/gazon1/kmpworkmanager/issues/70), and this ADR does not redefine it; but
+the invariant of issue #73 - "confirmed chain outputs/checkpoints are never fabricated or silently
+downgraded" - makes it a **requirement on #70**, and the implementation breakdown below says so.
 
 ## The alternatives
 
@@ -167,6 +167,11 @@ says so.
 ## The decision
 
 **One decision store, one effect store, reconciled.**
+
+This ADR **decides**; it does not implement. The implementation is
+[#77](https://github.com/gazon1/kmpworkmanager/issues/77), and until it ships the backend still
+writes the two stores in two steps - the matrix above describes that state of the world exactly,
+including the two windows it leaves open.
 
 1. **The library's store is the source of truth for every decision the library makes**: the state
    machine, the attempt counter, the retry deadline, the replay counter, the chain checkpoint, the
@@ -207,6 +212,17 @@ says so.
 - The alternative that reaches the same goal - one transaction for the library's writes - does not
   need the engine at all, because the library already owns that table.
 
+### The dimensions the decision is evaluated by
+
+| Dimension | The decision | The shared transaction with the engine's client API | The KMP-owned rewrite |
+| --- | --- | --- | --- |
+| **Migration compatibility** | no schema change, no data migration, no new version of the payload | the same | a new schema and a migration of every registration |
+| **Recovery complexity** | the reconciliation keeps its shape and gains two steps (the cancellation intent, the retry deadline); no new state machine | the same for the engine-driven writes, but the compensation of a failed registration disappears - at the price of the wrapper | a new reconciliation for every state of the new store |
+| **Operational diagnostics** | both stores stay plain SQL: a picked row with an `ENQUEUED` metadata is visible, and the unresolved and interrupted items keep their diagnostics | the same | the diagnostics have to be rebuilt around the new store |
+| **Performance** | a registration becomes **one** transaction instead of two: one commit instead of two, one lock window instead of two. The engine-driven writes are unchanged | the same, plus a wrapper on every borrow | the engine's lease is replaced by a wake-up mechanism: the polling cost moves to the library |
+| **Testability** | every crash boundary of the matrix is a deterministic scenario of the crash suite | the same, plus a test of the wrapper | every scenario has to be written again |
+| **The driver-replacement boundary** (#38) | every statement against the engine's table stays inside `DurableSchedulerAdapter`, and no engine type appears in a public signature. The adapter owns the engine's row semantics (the version and the `picked` guard) for the registration writes - the statements it already owns today - and every engine upgrade has to re-validate them | the adapter keeps the engine's API and adds a wrapper that depends on the engine's connection lifecycle | the boundary is gone: the library owns the schedule and the claim |
+
 ### The guarantees
 
 | Guarantee | What it means |
@@ -220,6 +236,7 @@ says so.
 | **At-least-once, never exactly-once** for external side effects. |
 | **One process, one database.** No multi-process or multi-host claim is made. |
 | **No engine type in the public API.** The engine's table, columns and statements stay inside `DurableSchedulerAdapter`. |
+| **The registration gate of PR #68 stays.** The execution of a claimed row waits for the registration of its work id, so a worker never runs without the bookkeeping that describes it - and a registration that failed commits no worker at all. The single transaction removes the window the gate was built for, but the gate keeps its race protection. |
 
 ### The limitations
 
