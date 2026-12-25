@@ -36,6 +36,31 @@ const PUBLISHED_JITPACK_COORDINATES = [
     "kmpworker-testing",
 ];
 
+// The release scenarios below simulate a repository that is released for the first time
+// after the v4.0.0 baseline. The copied assets come from the working tree, so their version
+// references have to be reset to that baseline: otherwise the simulated release would not
+// change a single file and the release commit could not be created. The baseline is pinned
+// here on purpose, so the scenarios stay independent of the version the repository is on.
+const RELEASE_BASELINE_VERSION = "4.0.0";
+
+function resetCopiedAssetsToBaseline(work) {
+    const propertiesPath = path.join(work, "gradle.properties");
+    fs.writeFileSync(
+        propertiesPath,
+        versionSync.syncGradleProperties(fs.readFileSync(propertiesPath, "utf8"), RELEASE_BASELINE_VERSION)
+    );
+    for (const file of versionSync.VERSIONED_DOCS) {
+        const filePath = path.join(work, file);
+        if (!fs.existsSync(filePath)) {
+            continue;
+        }
+        fs.writeFileSync(
+            filePath,
+            versionSync.syncCoordinates(fs.readFileSync(filePath, "utf8"), RELEASE_BASELINE_VERSION)
+        );
+    }
+}
+
 let passed = 0;
 function pass(name) {
     console.log(`ok   - ${name}`);
@@ -170,6 +195,7 @@ function createReleaseFixture() {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(path.join(ROOT, file), target);
     }
+    resetCopiedAssetsToBaseline(work);
     fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
     fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
     git(["init", "-q", "-b", "main"]);
@@ -304,7 +330,12 @@ async function main() {
 
         const changelog = pluginConfig(config, "@semantic-release/changelog");
         assert.equal(changelog.changelogFile, "CHANGELOG.md");
-        assert.equal(changelog.changelogTitle, read("CHANGELOG.md").slice(0, read("CHANGELOG.md").indexOf("## [")).trim());
+        // The first version entry starts with a Markdown heading of any level: the release
+        // notes generator writes "# [X.Y.Z]" while the hand-written entries use "## [X.Y.Z]".
+        const changelogText = read("CHANGELOG.md");
+        const firstVersionEntry = changelogText.search(/^#+ \[/m);
+        assert.notEqual(firstVersionEntry, -1, "the changelog must contain a version entry");
+        assert.equal(changelog.changelogTitle, changelogText.slice(0, firstVersionEntry).trim());
 
         assert.ok(pluginEntry(config, "./scripts/release/semantic-release-version-sync.cjs"));
         const git = pluginConfig(config, "@semantic-release/git");
@@ -582,6 +613,7 @@ async function main() {
                 fs.mkdirSync(path.dirname(target), { recursive: true });
                 fs.copyFileSync(path.join(ROOT, file), target);
             }
+            resetCopiedAssetsToBaseline(work);
             fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
             fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
 
