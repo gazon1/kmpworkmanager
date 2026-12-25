@@ -72,6 +72,74 @@ tasks.register("verifySupportedPlatforms") {
     dependsOn("verifyPlatformBoundary", "verifyPlatformBoundarySelfTest")
 }
 
+// The manifest-merge guard of the exact-alarm recovery path (issue #82).
+//
+// The library declares the receiver that restores the persisted exact alarms when the user
+// grants (or revokes) the SCHEDULE_EXACT_ALARM permission. A library manifest IS merged into
+// the manifest of the consumer — but "is merged" is exactly the kind of assumption that has to
+// be verified, not believed: a renamed package, a consumer that declares a receiver with the
+// same name (the merger rule makes the app's own declaration win) or a change of the manifest
+// tooling can all break the recovery silently.
+//
+// This task builds the merged manifest of the sample app (a real consumer of the library)
+// and asserts that the recovery receivers survived the merge, with the attributes the
+// recovery depends on.
+tasks.register("verifyExactAlarmRecoveryManifest") {
+    group = "verification"
+    description = "Verify that the merged manifest of a consumer app carries the exact-alarm recovery receivers."
+    dependsOn(":composeApp:processDebugMainManifest")
+    doLast {
+        val merged = fileTree("composeApp/build/intermediates/merged_manifest") {
+            include("**/AndroidManifest.xml")
+        }.files
+        check(merged.isNotEmpty()) {
+            "No merged manifest was produced for the sample app — the manifest merge did not run."
+        }
+
+        val document = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(merged.first())
+        val receivers = document.getElementsByTagName("receiver")
+
+        fun receiver(name: String): org.w3c.dom.Element? {
+            for (i in 0 until receivers.length) {
+                val element = receivers.item(i) as org.w3c.dom.Element
+                val attribute = element.getAttribute("android:name")
+                if (attribute == name || attribute.endsWith("." + name.substringAfterLast('.'))) {
+                    return element
+                }
+            }
+            return null
+        }
+
+        fun actionsOf(element: org.w3c.dom.Element): List<String> {
+            val actions = element.getElementsByTagName("action")
+            return (0 until actions.length).map { (actions.item(it) as org.w3c.dom.Element).getAttribute("android:name") }
+        }
+
+        val permissionReceiver = receiver("dev.brewkits.kmpworkmanager.background.data.ExactAlarmPermissionReceiver")
+        check(permissionReceiver != null) {
+            "The merged manifest of the consumer app does not contain the ExactAlarmPermissionReceiver " +
+                "— the exact alarms would not be restored after the user grants SCHEDULE_EXACT_ALARM. " +
+                "A consumer that declares a receiver with the same name overrides the library's one."
+        }
+        check(permissionReceiver.getAttribute("android:exported") == "false") {
+            "The ExactAlarmPermissionReceiver must not be exported: the broadcast comes from the system."
+        }
+        check(
+            actionsOf(permissionReceiver).contains("android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED")
+        ) {
+            "The ExactAlarmPermissionReceiver does not listen to the permission-changed broadcast."
+        }
+
+        val defaultReceiver = receiver("dev.brewkits.kmpworkmanager.background.data.DefaultAlarmReceiver")
+        check(defaultReceiver != null) {
+            "The merged manifest of the consumer app does not contain the DefaultAlarmReceiver."
+        }
+
+        logger.lifecycle("Exact-alarm recovery receivers are present in the merged consumer manifest.")
+    }
+}
+
 // Point git at the committed .githooks/ directory so the commit-msg guard
 // (rejects accidental Claude/Anthropic attribution) survives a fresh clone.
 // The hook file is versioned; this task re-points core.hooksPath after clone.

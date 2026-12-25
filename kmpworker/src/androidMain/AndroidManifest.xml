@@ -25,6 +25,27 @@
 
     <application>
         <receiver android:name=".background.data.DefaultAlarmReceiver" android:exported="false" />
+
+        <!--
+            Restores the persisted exact alarms when the user grants (or revokes) the
+            SCHEDULE_EXACT_ALARM permission (API 31+). Without this receiver the alarms
+            that could not be armed while the permission was missing stay unarmed until the
+            next start of the app.
+
+            Not exported on purpose: the broadcast comes from the system, and no other app
+            may trigger the restoration. The library manifest is merged into the manifest of
+            the consuming app, so a host app needs no declaration of its own — unless it
+            declares a receiver with the same name, which then wins (the usual manifest
+            merger rule).
+        -->
+        <receiver
+            android:name=".background.data.ExactAlarmPermissionReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

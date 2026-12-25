@@ -1,0 +1,343 @@
+package dev.brewkits.kmpworkmanager.background.data
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import dev.brewkits.kmpworkmanager.utils.LogTags
+import dev.brewkits.kmpworkmanager.utils.Logger
+import java.util.UUID
+
+/**
+ * The one place where the persisted exact alarms and the alarms of AlarmManager are brought
+ * in line (issue #82).
+ *
+ * **Why this exists.** AlarmManager forgets its alarms: at a reboot, and at a force stop of
+ * the app. The library persists the metadata of every exact alarm ([AlarmStore]) so that the
+ * alarms can be restored — but the restoration used to live in the boot receiver only, and
+ * only for the boot. An app that was force-stopped and started again kept its metadata and
+ * had no alarm: the task was silently lost until the next reboot. The same held after the
+ * user granted the `SCHEDULE_EXACT_ALARM` permission — the alarms were still missing, and
+ * nothing triggered their restoration.
+ *
+ * [reconcile] is the single operation that repairs this. It is called from the app
+ * initialization, from the boot receiver and from the permission-changed receiver, and it is
+ * idempotent: calling it twice restores the same alarms, not twice as many.
+ *
+ * **The policy of the reconciliation.**
+ *
+ * - A record whose time is still to come is re-armed — with the same id, the same worker,
+ *   the same input and the same trigger time.
+ * - A record whose time has passed is **dropped**, not fired. An exact alarm that was due
+ *   while the app was not running cannot be delivered at its time any more, and firing it
+ *   right now would turn every missed alarm into an immediate burst of work — the opposite
+ *   of what the caller asked for. The record is removed with a warning so that the loss is
+ *   visible in the log. This is the same policy [AlarmStore.getFutureAlarms] has always
+ *   applied to the records it pruned.
+ * - A malformed record is removed with a diagnostic; it can neither be restored nor
+ *   interpreted. Every other record is restored regardless.
+ * - A record is **never** removed because the exact-alarm permission is missing at that
+ *   moment: the permission can be granted again, and the alarm with it.
+ *
+ * **The races.** A cancellation or a replacement that happens while the reconciliation is
+ * running must not be undone by it. Two things guard that: the record is read again from
+ * the store right before the alarm is armed (a record that has been cancelled or replaced
+ * in the meantime is not the record that was listed), and the arming happens under
+ * [lock] — the same lock the scheduler takes when it schedules or cancels an alarm. The
+ * lock is **process-local**: it protects against the races inside one process, it does not
+ * make the reconciliation safe across processes.
+ */
+internal object ExactAlarms {
+
+    /**
+     * Held while the store and AlarmManager are brought in line.
+     *
+     * Without it, a reconciliation could re-arm an alarm that was cancelled (or replaced by
+     * a different trigger time) after the reconciliation had read the list of the records.
+     * The scheduler takes the same lock when it arms and when it cancels an alarm.
+     */
+    val lock = Any()
+
+    /** Whether the app may schedule exact alarms right now. */
+    fun canSchedule(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            alarmManager(context).canScheduleExactAlarms()
+        } else {
+            true
+        }
+
+    private fun alarmManager(context: Context): AlarmManager =
+        context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+    /**
+     * Brings the persisted exact alarms and the alarms of AlarmManager in line.
+     *
+     * Safe to call at any time and from any thread: it does nothing when the permission is
+     * missing, restores the alarms that are still to come, and drops the ones that are
+     * overdue.
+     *
+     * @param fallbackReceiverClass the receiver of the alarms whose record does not name one
+     *   (the records written before the receiver class was stored).
+     * @return the number of alarms that were armed.
+     */
+    fun reconcile(context: Context, fallbackReceiverClass: Class<out AlarmReceiver>? = null): Int {
+        if (!canSchedule(context)) {
+            // The permission is missing: the records stay. They are restored once the user
+            // grants the permission (the permission-changed broadcast) or on the next start
+            // of the app. Deleting them here would lose the tasks of every app that asks
+            // for the permission at runtime.
+            Logger.w(
+                LogTags.ALARM,
+                "SCHEDULE_EXACT_ALARM is not granted — the persisted alarms are kept and " +
+                    "restored once the permission is available."
+            )
+            return 0
+        }
+
+        val candidates = AlarmStore.all(context)
+        if (candidates.isEmpty()) {
+            Logger.d(LogTags.ALARM, "No persisted alarms to reconcile")
+            return 0
+        }
+
+        var restored = 0
+        for (candidate in candidates) {
+            if (reconcileOne(context, candidate, fallbackReceiverClass)) {
+                restored++
+            }
+        }
+        return restored
+    }
+
+    /**
+     * Reconciles one persisted record.
+     *
+     * @return whether the alarm was armed.
+     */
+    private fun reconcileOne(
+        context: Context,
+        candidate: AlarmStore.AlarmMetadata,
+        fallbackReceiverClass: Class<out AlarmReceiver>?
+    ): Boolean {
+        // Re-read the record: one that was cancelled (removed) or replaced (a
+        // different trigger time, worker or input) in the meantime must not be
+        // restored from the older snapshot.
+        val current = AlarmStore.find(context, candidate.id)
+        if (current == null) {
+            Logger.d(LogTags.ALARM, "Alarm '${candidate.id}' was cancelled meanwhile — not restored")
+            return false
+        }
+        if (current != candidate) {
+            Logger.d(LogTags.ALARM, "Alarm '${candidate.id}' was replaced meanwhile — not restored")
+            return false
+        }
+
+        val receiverClass = resolveReceiverClass(current, fallbackReceiverClass)
+        if (receiverClass == null) {
+            Logger.w(
+                LogTags.ALARM,
+                "Alarm '${current.id}' names no receiver class and no fallback is available — not restored"
+            )
+            return false
+        }
+
+        if (current.atEpochMillis <= System.currentTimeMillis()) {
+            // Documented policy: an overdue alarm is dropped, not fired as a catch-up.
+            AlarmStore.remove(context, current.id)
+            Logger.w(
+                LogTags.ALARM,
+                "Alarm '${current.id}' was due at ${current.atEpochMillis}ms and is overdue — " +
+                    "dropped instead of fired late."
+            )
+            return false
+        }
+
+        if (!armIfStillWanted(context, current, receiverClass)) {
+            return false
+        }
+
+        Logger.i(
+            LogTags.ALARM,
+            "Restored alarm '${current.id}' → ${current.atEpochMillis}ms " +
+                "(worker: ${current.workerClassName})"
+        )
+        return true
+    }
+
+    /**
+     * Arms one persisted alarm — but only if it is still the record that was listed.
+     *
+     * The re-read and the arming happen under [lock], so a cancellation or a replacement
+     * that runs at the same time either happens completely before (and the record is gone or
+     * changed — the alarm is not armed) or completely after (and it removes or replaces the
+     * alarm that was just armed).
+     */
+    private fun armIfStillWanted(
+        context: Context,
+        metadata: AlarmStore.AlarmMetadata,
+        receiverClass: Class<out AlarmReceiver>
+    ): Boolean = synchronized(lock) {
+        val current = AlarmStore.find(context, metadata.id)
+        if (current == null || current != metadata) return@synchronized false
+        if (metadata.atEpochMillis <= System.currentTimeMillis()) return@synchronized false
+        arm(context, metadata, receiverClass)
+    }
+
+    /**
+     * Arms one alarm in AlarmManager.
+     *
+     * The [PendingIntent] is built from the same id, the same receiver and the same extras
+     * as the original scheduling, so the alarm keeps its identity: a repeated arming
+     * replaces the registration instead of adding a second one.
+     *
+     * @return whether AlarmManager accepted the alarm.
+     */
+    @Suppress("TooGenericExceptionCaught") // The exact type varies by API level and OEM.
+    fun arm(
+        context: Context,
+        metadata: AlarmStore.AlarmMetadata,
+        receiverClass: Class<out AlarmReceiver>
+    ): Boolean {
+        val intent = buildIntent(
+            context,
+            metadata.id,
+            metadata.workerClassName,
+            metadata.inputJson,
+            receiverClass
+        ) ?: return false
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            PendingIntentCodes.forTaskId(metadata.id),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return try {
+            val alarmManager = alarmManager(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    metadata.atEpochMillis,
+                    pendingIntent
+                )
+            } else {
+                alarmManager.setExact(AlarmManager.RTC_WAKEUP, metadata.atEpochMillis, pendingIntent)
+            }
+            true
+        } catch (e: Exception) {
+            // The exact type varies by API level and OEM (a revoked SCHEDULE_EXACT_ALARM,
+            // vendor alarm quotas, ...) — the other alarms go on.
+            Logger.e(LogTags.ALARM, "Failed to arm alarm '${metadata.id}'", e)
+            false
+        }
+    }
+
+    /**
+     * Cancels an alarm: the registration in AlarmManager and the record in the store.
+     *
+     * Both are removed under [lock], so a reconciliation that is running at the same time
+     * cannot re-create the alarm from an older snapshot.
+     */
+    fun cancel(context: Context, id: String, receiverClass: Class<out AlarmReceiver>?) =
+        synchronized(lock) {
+            AlarmStore.remove(context, id)
+            if (receiverClass != null) cancelPendingIntent(context, id, receiverClass)
+        }
+
+    /**
+     * Cancels the [PendingIntent] of an alarm in AlarmManager, without touching the store.
+     *
+     * `FLAG_NO_CREATE` looks the pending intent up without creating one, so an alarm that
+     * was never scheduled is not affected.
+     */
+    @Suppress("TooGenericExceptionCaught") // The exact type varies by API level and OEM.
+    fun cancelPendingIntent(context: Context, id: String, receiverClass: Class<out AlarmReceiver>) {
+        try {
+            val intent = Intent(context, receiverClass).apply {
+                putExtra(AlarmReceiver.EXTRA_TASK_ID, id)
+            }
+            val existing = PendingIntent.getBroadcast(
+                context,
+                PendingIntentCodes.forTaskId(id),
+                intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (existing != null) {
+                alarmManager(context).cancel(existing)
+                existing.cancel()
+                Logger.d(LogTags.ALARM, "Cancelled AlarmManager PendingIntent for '$id'")
+            }
+        } catch (e: Exception) {
+            Logger.w(LogTags.ALARM, "Failed to cancel AlarmManager PendingIntent for '$id'", e)
+        }
+    }
+
+    /**
+     * The intent of an alarm: the id, the worker, the input and the receiver.
+     *
+     * A large input does not fit into the extras of a broadcast (the Binder transaction
+     * limit is around 1 MB and a crash of the system server takes the whole device with it),
+     * so it is spilled to a file in the cache directory — the same way the scheduling path
+     * does it.
+     */
+    @Suppress("TooGenericExceptionCaught") // The cache directory can fail in many ways.
+    fun buildIntent(
+        context: Context,
+        id: String,
+        workerClassName: String,
+        inputJson: String?,
+        receiverClass: Class<out AlarmReceiver>
+    ): Intent? {
+        val intent = Intent(context, receiverClass).apply {
+            putExtra(AlarmReceiver.EXTRA_TASK_ID, id)
+            putExtra(AlarmReceiver.EXTRA_WORKER_CLASS, workerClassName)
+        }
+        if (inputJson == null) return intent
+
+        val bytes = inputJson.encodeToByteArray()
+        if (bytes.size <= NativeTaskScheduler.OVERFLOW_THRESHOLD_BYTES) {
+            intent.putExtra(AlarmReceiver.EXTRA_INPUT_JSON, inputJson)
+            return intent
+        }
+
+        val file = java.io.File(context.cacheDir, "kmp_input_${UUID.randomUUID()}.json")
+        return try {
+            file.bufferedWriter().use { it.write(inputJson) }
+            // Register so that a cancel of the task can delete the file.
+            OverflowFileRegistry.register(context, id, file.absolutePath)
+            intent.putExtra(AlarmReceiver.EXTRA_INPUT_JSON_FILE, file.absolutePath)
+            intent
+        } catch (e: Exception) {
+            Logger.e(LogTags.ALARM, "Failed to spill the input of alarm '$id' to a file", e)
+            null
+        }
+    }
+
+    /**
+     * The receiver of an alarm: the one that was stored with it, or the fallback.
+     *
+     * A record that names a receiver class that cannot be loaded any more (the host app
+     * renamed it) falls back to the receiver of the caller — the alarm still reaches a
+     * receiver that runs the worker.
+     */
+    @Suppress("TooGenericExceptionCaught") // A missing class throws several different types.
+    private fun resolveReceiverClass(
+        metadata: AlarmStore.AlarmMetadata,
+        fallback: Class<out AlarmReceiver>?
+    ): Class<out AlarmReceiver>? {
+        val name = metadata.receiverClassName ?: return fallback
+        return try {
+            Class.forName(name).asSubclass(AlarmReceiver::class.java)
+        } catch (e: Exception) {
+            Logger.w(
+                LogTags.ALARM,
+                "Alarm '${metadata.id}' names the receiver '$name', which cannot be loaded — " +
+                    "using the fallback receiver.",
+                e
+            )
+            fallback
+        }
+    }
+}

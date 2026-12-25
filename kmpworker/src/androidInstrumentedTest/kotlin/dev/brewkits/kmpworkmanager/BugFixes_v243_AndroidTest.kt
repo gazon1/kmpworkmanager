@@ -9,7 +9,10 @@ import dev.brewkits.kmpworkmanager.background.data.NativeTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -117,12 +120,22 @@ class BugFixes_v243_AndroidTest {
         // Run cleanup
         NativeTaskScheduler.cleanupZombieInputFiles(context)
         
-        // Wait for CoroutineScope(Dispatchers.IO).launch to complete
-        // Since we can't easily await the internal scope, we poll
-        var attempts = 0
-        while (oldFile.exists() && attempts < 50) {
-            kotlinx.coroutines.delay(100)
-            attempts++
+        // Wait for CoroutineScope(Dispatchers.IO).launch to complete.
+        // Since we can't easily await the internal scope, we poll.
+        //
+        // The poll has to happen in REAL time. `runTest` gives the test body a virtual
+        // clock, so a `delay` inside it skips the time instantly: the loop would run
+        // through all 50 attempts in a fraction of a millisecond — long before the cleanup
+        // coroutine on Dispatchers.IO (a real dispatcher) had a chance to be scheduled — and
+        // the test would fail depending on how busy the emulator happened to be. Waiting on
+        // Dispatchers.Default gives the polling a real clock, so the 5 seconds are the 5
+        // seconds the cleanup actually gets.
+        withContext(Dispatchers.Default) {
+            var attempts = 0
+            while (oldFile.exists() && attempts < 50) {
+                delay(100)
+                attempts++
+            }
         }
         
         if (oldFile.exists()) {
