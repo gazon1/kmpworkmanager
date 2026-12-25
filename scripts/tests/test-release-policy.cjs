@@ -402,7 +402,7 @@ async function main() {
             const expected = valid.git(["rev-parse", "HEAD"]);
             const result = verify(valid, expected);
             assert.equal(result.status, 0, result.stderr);
-            assert.match(result.stdout, /Verified v4\\.0\\.0 baseline/);
+            assert.match(result.stdout, /Verified v4\.0\.0 baseline/);
 
             valid.git(["tag", "-d", "v4.0.0"]);
             valid.git(["tag", "-a", "v4.0.0", "-m", "annotated migration baseline", expected]);
@@ -418,7 +418,7 @@ async function main() {
             missing.git(["tag", "-d", "v4.0.0"]);
             const result = verify(missing, expected);
             assert.notEqual(result.status, 0);
-            assert.match(result.stderr, /v4\\.0\\.0.*missing/i);
+            assert.match(result.stderr, /v4\.0\.0.*missing/i);
         } finally {
             missing.cleanup();
         }
