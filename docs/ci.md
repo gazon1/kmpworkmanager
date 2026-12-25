@@ -32,7 +32,7 @@ checks of another.
 | `HTTP JVM tests` | `http-jvm-tests` | The HTTP module on the plain JVM (OkHttp) engine: streaming, cancellation, timeouts, TLS mapping and partial-file cleanup. |
 | `KSP consumer compilation` | `ksp-consumer` | A standalone consumer compiles against the staged KSP processor and the generated worker factories resolve. |
 | `Compose Desktop build` | `compose-desktop` | The Compose demo still compiles for the JVM Desktop target. |
-| `Platform dependency boundary` | `platform-boundary` | No Apple / Kotlin-Native dependency leaks into the supported Android + JVM artifacts (Core, facade, HTTP, JVM backend, test doubles, conformance suite). |
+| `Platform dependency boundary` | `platform-boundary` | No Apple / Kotlin-Native dependency leaks into the supported Android + JVM artifacts (Core, facade, HTTP, JVM backend, durable JVM backend, Koin integration, test doubles, conformance suite). |
 | `Published Core backend sample and conformance suite` | `external-backend` | The standalone consumer of #11 resolves the **staged** Core and testing artifacts and runs its own tests plus the published conformance suite - with `ANDROID_HOME` and `ANDROID_SDK_ROOT` unset. |
 | `Published JVM backend sample` | `jvm-backend` | The standalone JVM backend consumer of the staged publication. |
 | `Published durable JVM backend sample` | `jvm-durable-backend` | The standalone consumer of the durable backend resolves the **staged** durable artifact and the **staged** conformance suite from Maven and runs the shared suite against the published backend. |
