@@ -1,4 +1,4 @@
-# Durable JVM backend (`dev.brewkits:kmpworkmanager-jvm-durable`)
+# Durable JVM backend (`com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable`)
 
 The **opt-in** JVM backend that persists its registrations in a database the **caller** owns.
 It implements the same SPI v1 as the in-process
@@ -6,7 +6,7 @@ It implements the same SPI v1 as the in-process
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm-durable:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.0.0")
     implementation("org.xerial:sqlite-jdbc:3.55.0.0") // the consumer supplies the JDBC driver
 }
 ```
@@ -554,7 +554,7 @@ The first release does not claim **exactly-once** side effects either, and it do
 ## Conformance
 
 The durable backend is proven against the **shared** conformance suite of the backend SPI
-(`dev.brewkits:kmpworkmanager-testing`) - the same suite the in-process backend is proven
+(`com.github.gazon1.kmpworkmanager:kmpworkmanager-testing`) - the same suite the in-process backend is proven
 against. It runs in the *durable profile* of that suite:
 
 ```kotlin

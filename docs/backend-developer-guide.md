@@ -12,24 +12,24 @@ guarantee does not exist yet, the guide says so instead of describing a plan.
 | The contract | [ADR-001: Platform Backend SPI](decisions/2026-12-23-platform-backend-spi.md) |
 | The public API | [`kmpworker-core/README.md`](../kmpworker-core/README.md), [API reference](api-reference.md) |
 | A working backend | [`samples/external-backend`](../samples/external-backend) - a third-party backend in a standalone project |
-| The conformance suite | `dev.brewkits:kmpworkmanager-testing` - see section 8 |
+| The conformance suite | `com.github.gazon1.kmpworkmanager:kmpworkmanager-testing` - see section 8 |
 | The in-process JVM backend | [docs/jvm-backend.md](jvm-backend.md) |
 
 ---
 
 ## 1. Choose the artifact
 
-Four artifacts matter to a backend author. They are published from the same repository, at the
-same version, under the group `dev.brewkits`.
+Four artifacts matter to a backend author. They are published through JitPack from the same
+Git tag, at the same version, under the group `com.github.gazon1.kmpworkmanager`.
 
 | Artifact | Maven coordinate | Module | What it is |
 |---|---|---|---|
-| Core / SPI | `dev.brewkits:kmpworkmanager-core` | `kmpworker-core` | The platform-neutral contract: `PlatformBackend`, `BackendOperations`, `BackendRuntime`, the domain models (`TaskTrigger`, `TaskState`, `Worker`, `WorkerFactory`, `WorkerResult`, ...). Depends on the Kotlin standard library, coroutines, serialization and datetime only. |
-| Android facade | `dev.brewkits:kmpworkmanager` | `kmpworker` | The Android application API (`KmpWorkManager.initialize(...)`) and the Android backend on top of WorkManager/AlarmManager. Depends on Core transitively. Android artifact: `kmpworkmanager-android`. |
-| JVM backend | `dev.brewkits:kmpworkmanager-jvm` | `kmpworker-jvm` | The official **in-process** backend for JVM Desktop. Depends on Core only - no Android facade, no native engine. JVM artifact: `kmpworkmanager-jvm-jvm`. |
-| Testing artifact | `dev.brewkits:kmpworkmanager-testing` | `kmpworker-testing` | The reusable, capability-aware conformance suite (this guide, section 8). Test-only. |
+| Core / SPI | `com.github.gazon1.kmpworkmanager:kmpworkmanager-core` | `kmpworker-core` | The platform-neutral contract: `PlatformBackend`, `BackendOperations`, `BackendRuntime`, the domain models (`TaskTrigger`, `TaskState`, `Worker`, `WorkerFactory`, `WorkerResult`, ...). Depends on the Kotlin standard library, coroutines, serialization and datetime only. |
+| Android facade | `com.github.gazon1.kmpworkmanager:kmpworkmanager` | `kmpworker` | The Android application API (`KmpWorkManager.initialize(...)`) and the Android backend on top of WorkManager/AlarmManager. Depends on Core transitively. Android artifact: `kmpworkmanager-android`. |
+| JVM backend | `com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm` | `kmpworker-jvm` | The official **in-process** backend for JVM Desktop. Depends on Core only - no Android facade, no native engine. JVM artifact: `kmpworkmanager-jvm-jvm`. |
+| Testing artifact | `com.github.gazon1.kmpworkmanager:kmpworkmanager-testing` | `kmpworker-testing` | The reusable, capability-aware conformance suite (this guide, section 8). Test-only. |
 
-There is also the legacy test-double artifact `dev.brewkits:kmpworker-testing` (module
+There is also the legacy test-double artifact `com.github.gazon1.kmpworkmanager:kmpworker-testing` (module
 `kmpworker-testing-android`, published for Android and for the JVM): `FakeBackgroundTaskScheduler`
 for code that talks to the old Android facade API. It is unrelated to the conformance suite and it
 is not needed by a backend author.
@@ -42,7 +42,7 @@ An **Android application** that uses the built-in Android backend:
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
 }
 ```
 
@@ -52,7 +52,7 @@ A **JVM Desktop application** that uses the built-in in-process JVM backend:
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
 }
 ```
 
@@ -63,10 +63,10 @@ A **third-party backend author** - the backend is a library of its own that Core
 ```kotlin
 dependencies {
     // The backend implementation itself.
-    api("dev.brewkits:kmpworkmanager-core:4.0.0")
+    api("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")
 
     // Test-only: the reusable conformance suite.
-    testImplementation("dev.brewkits:kmpworkmanager-testing:4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```
@@ -81,9 +81,8 @@ dependencies {
 
 ### Version alignment and compatibility
 
-Every artifact of a release carries the same version (`VERSION_NAME` in `gradle.properties`,
-`4.0.0` at the time of writing). Core validates the SPI major version of every backend it
-starts: `BackendDescriptor.spiMajor` must equal `BACKEND_SPI_MAJOR` (currently `1`), otherwise
+Every artifact of a release carries the same version (`VERSION_NAME` in `gradle.properties`).
+Core validates the SPI major version of every backend it starts: `BackendDescriptor.spiMajor` must equal `BACKEND_SPI_MAJOR` (currently `1`), otherwise
 the runtime refuses the backend with an `IllegalStateException`. A backend that declares a
 different SPI major is not compatible with that Core release - bump the backend, not the
 declaration.
@@ -479,7 +478,7 @@ that it does.
 
 ### The in-process JVM backend
 
-`dev.brewkits:kmpworkmanager-jvm` is **in-process only**. Its schedule lives in memory:
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm` is **in-process only**. Its schedule lives in memory:
 
 - nothing is persisted - no database, no schedule file;
 - a task armed while the process was alive is **gone** when the process ends;
@@ -584,7 +583,7 @@ of this repository are not released. Do not market multi-process support.
 
 ```kotlin
 dependencies {
-    testImplementation("dev.brewkits:kmpworkmanager-testing:4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```
@@ -667,7 +666,7 @@ capability whose group ran half of its scenarios has not been exercised, and the
   repository is checked by `verifyMavenStaging` - a missing artifact fails the build.
 
 The suite is built and checked in the module `kmpworker-testing` and published as
-`dev.brewkits:kmpworkmanager-testing`:
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-testing`:
 
 ```sh
 ./gradlew :kmpworker-testing:check
@@ -676,7 +675,7 @@ The suite is built and checked in the module `kmpworker-testing` and published a
 
 The module `kmpworker-testing-android` of this repository is a different thing: it publishes the
 legacy test double `FakeBackgroundTaskScheduler` of the old Android facade API, under the
-coordinates `dev.brewkits:kmpworker-testing` and `dev.brewkits:kmpworker-testing-android`.
+coordinates `com.github.gazon1.kmpworkmanager:kmpworker-testing` and `com.github.gazon1.kmpworkmanager:kmpworker-testing-android`.
 
 ### Linux/JDK 17 consumer verification
 

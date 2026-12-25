@@ -1,13 +1,13 @@
 # KMP WorkManager backend conformance suite
 
 The reusable, capability-aware conformance suite of the public Core/SPI contract. It is
-published as `dev.brewkits:kmpworkmanager-testing` and depends on
-`dev.brewkits:kmpworkmanager-core` only - no Android facade, no internal Core declaration, no
+published as `com.github.gazon1.kmpworkmanager:kmpworkmanager-testing` and depends on
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-core` only - no Android facade, no internal Core declaration, no
 friend path and no repository source path.
 
 ```kotlin
 dependencies {
-    testImplementation("dev.brewkits:kmpworkmanager-testing:4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```

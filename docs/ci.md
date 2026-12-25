@@ -39,7 +39,8 @@ checks of another.
 | `db-scheduler spike` | `db-scheduler-spike` | The spike that evaluates the db-scheduler as the substrate of the persistent JVM scheduler. |
 | `Static analysis (detekt + binary compatibility)` | `static-analysis` | detekt and the binary-compatibility validator for every published module, plus the Android facade publication boundary check. |
 | `Publication verification (staged metadata)` | `publication-verification` | Every published artifact is staged and checked: coordinates, variants, Gradle module metadata and the dependency boundary. A missing artifact fails the job. |
-| `Release version rules` | `release-tooling` | The release script computes the next version and rejects an illegal one. |
+| `Release automation policy` | `release-policy` | The semantic-release toolchain, commit analysis rules, version-sync plugin, notes limit and changelog decision are tested from the committed lockfile. Also lints the PR commit range against `origin/main` and (on pull requests only) the PR title with the installed commitlint configuration; the checkout fetches full history. |
+| `Semantic release` | `release` | Runs only on a push to `main` after `PR gate (all checks)` succeeds. semantic-release decides the version, updates `VERSION_NAME`/README/`CHANGELOG.md`, pushes the release commit and the immutable `vX.Y.Z` tag, publishes the GitHub Release, and verifies the tag from the clean JitPack consumer sample (all nine coordinates, JVM/Android test classpaths and KSP on both targets). A manual dispatch of `semantic-release.yml` is a dry run. |
 | `Android unit tests` | `android-unit-tests` | The Android facade and the HTTP module in their debug and release unit-test (Robolectric) variants. |
 | `Android instrumented (API 28)` ... `Android instrumented (API 35)` | `android-instrumented-tests` | The instrumented tests of the facade and of the demo app on the supported API levels (28, 30, 33, 35) on the Linux emulator with KVM. |
 | `Android instrumented tests (all API levels)` | `android-instrumented-gate` | A **stable** aggregate over the emulator matrix - it succeeds only when every API level passed. |
@@ -91,7 +92,9 @@ required check that no longer exists blocks every pull request. The stable aggre
 ./gradlew :spikes:db-scheduler-spike:test
 ./gradlew :kmpworker-http:jvmTest
 ./gradlew verifySupportedPlatforms
-scripts/test-release-version.sh
+npm ci
+npm run lint:commits
+scripts/test-release-policy.sh
 ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt :kmpworker-ksp:detekt \
     :kmpworker-annotations:detekt :kmpworker-testing-android:detekt \
     :kmpworker-testing:detekt :kmpworker-jvm:detekt
@@ -101,6 +104,7 @@ scripts/test-release-version.sh
 ./gradlew verifyMavenStaging
 env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-core-consumer.sh
 env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-jvm-backend-consumer.sh
+JITPACK_VERSION=<tag> scripts/test-jitpack-consumer.sh
 ```
 
 The Android jobs need the Android SDK and an emulator; they are the only jobs that cannot be

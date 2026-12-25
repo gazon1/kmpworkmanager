@@ -20,23 +20,26 @@ Common issues and solutions for KMP WorkManager.
 
 ### Dependency Resolution Failures
 
-**Problem:** Gradle fails to resolve `dev.brewkits:kmpworkmanager`
+**Problem:** Gradle fails to resolve `com.github.gazon1.kmpworkmanager:kmpworkmanager`
 
 ```
-Could not find dev.brewkits:kmpworkmanager:2.3.2
+Could not find com.github.gazon1.kmpworkmanager:kmpworkmanager:<tag>
 ```
 
 **Solutions:**
-1. Verify Maven Central is in repositories:
+1. Verify the JitPack repository is in `settings.gradle.kts`:
    ```kotlin
    repositories {
        mavenCentral()
+       google()
+       maven { url = uri("https://jitpack.io") }
    }
    ```
 
-2. Check version number is correct:
+2. Check the immutable `vX.Y.Z` tag is correct (for example `v4.1.0` - see
+   [docs/releasing.md](releasing.md) and the JitPack lookup page):
    ```kotlin
-   implementation("dev.brewkits:kmpworkmanager:3.1.0") // Latest
+   implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
    ```
 
 3. Clear Gradle cache:
@@ -211,13 +214,13 @@ the JVM backend. Restart the chain from your own durable storage if you need tha
 **Problem:** the JVM variant of an artifact cannot be found.
 
 **Solution:** every published module ships an explicit `-jvm` variant. If your build only
-declares `dev.brewkits:kmpworkmanager-core`, the Gradle metadata should still select the
+declares `com.github.gazon1.kmpworkmanager:kmpworkmanager-core`, the Gradle metadata should still select the
 JVM variant automatically; if it does not, declare the JVM artifact explicitly:
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-core:4.0.0")
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
 }
 ```
 

@@ -1,0 +1,192 @@
+# semantic-release owns the version, the tag and the release notes. It is the
+# only thing that decides what the next release is called.
+#
+# The workflow is reusable, and production runs are started by
+# `.github/workflows/build.yml`: the `release` job there `needs: [pr-gate]`
+# and exists only on a push to `main`. CI is therefore the single source of
+# the "this commit is green" verdict - the release workflow never asks GitHub
+# whether CI passed, never polls for a run, and never compares run ids.
+#
+# The caller owns the SHA: inside a called workflow the `github` context is
+# the caller's, so `github.sha` is the commit the CI run verified. The workflow
+# checks out that commit and refuses to release if `main` has moved past it.
+#
+# `workflow_dispatch` is the manual path, and the manual path is a dry run: it
+# analyses the commits, prints the version and the notes, and writes nothing -
+# no tag, no release, no write credential. There is no input that turns it into
+# a publication.
+#
+# This repository does not need tag-triggered Actions for the JitPack flow:
+# JitPack builds a public Git tag on demand. The publication therefore uses the
+# workflow's own `GITHUB_TOKEN` with `contents: write`, and the dry-run job gets
+# a read-only token. If a future workflow must react to the pushed tag, revisit
+# the credential model (a GitHub App installation token) before relying on it:
+# a tag pushed with `GITHUB_TOKEN` does not trigger other workflows.
+name: Semantic release
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Publish the release. Only the CI pipeline may set this.
+        default: false
+        type: boolean
+  workflow_dispatch:
+
+# Serialised on the branch: two runs must never calculate a version for the
+# same commits at the same time. A retry of the same commit finds the tag the
+# first run pushed and does nothing.
+concurrency:
+  group: semantic-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: Semantic release dry run
+    if: inputs.publish != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Fail closed before semantic-release can calculate a version: with no Git tag at all
+      # semantic-release would publish the first release as 1.0.0. The repository's released
+      # 4.0.0 baseline is v4.0.0 (see docs/releasing.md, "Baseline tag migration").
+      - name: Require the migration baseline tag
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git rev-parse -q --verify "refs/tags/v4.0.0" >/dev/null \
+            || { echo "::error::the migration baseline tag v4.0.0 is missing; create it as documented in docs/releasing.md before semantic-release runs (otherwise the first release would be 1.0.0)"; exit 1; }
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          install: true
+      - name: Install the release toolchain
+        run: npm ci
+      - name: Validate the release without publishing it
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx semantic-release --dry-run --no-ci
+
+  release:
+    name: Semantic release
+    if: inputs.publish == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      # A publication may only come from the CI pipeline, on a push to main.
+      # The check fails the run instead of quietly doing nothing: a release
+      # that was asked for and did not happen is a failure, not a success that
+      # published nothing. It needs nothing but the event, so it runs before
+      # the checkout and before any token is used.
+      - name: Only a push to main may publish
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [ "$EVENT" = "push" ] \
+            || { echo "::error::a release may only be published from a push to main, not from $EVENT"; exit 1; }
+          [ "$REF" = "refs/heads/main" ] \
+            || { echo "::error::a release may only be published from main, not from $REF"; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Require the migration baseline tag
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git rev-parse -q --verify "refs/tags/v4.0.0" >/dev/null \
+            || { echo "::error::the migration baseline tag v4.0.0 is missing; create it as documented in docs/releasing.md before semantic-release runs (otherwise the first release would be 1.0.0)"; exit 1; }
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          install: true
+      - name: Install the release toolchain
+        run: npm ci
+      # Resolve whether this run is the normal publication of github.sha or the recovery of
+      # exactly one release commit that @semantic-release/git already pushed before the tag
+      # was created. Anything else (an arbitrary commit, several commits, a bad release
+      # message, version mismatch, or an existing tag) fails closed in the shared resolver.
+      - name: Resolve release state
+        id: release-state
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/release/semantic-release-release-state.cjs resolve \
+            --target-sha "$TARGET_SHA" >> "$GITHUB_OUTPUT"
+      # A recovery must continue from the existing release commit; running semantic-release
+      # from the old github.sha would try to create the release commit a second time.
+      - name: Check out the verified or recovery commit
+        env:
+          CHECKOUT_SHA: ${{ steps.release-state.outputs.checkout_sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$CHECKOUT_SHA"
+      # Repeat the same state check immediately before semantic-release. If main moved after
+      # the first resolution (or the checkout is not the resolved commit), the run ends
+      # without a tag or release.
+      - name: Verify release state immediately before release
+        env:
+          TARGET_SHA: ${{ github.sha }}
+          EXPECTED_MODE: ${{ steps.release-state.outputs.mode }}
+          EXPECTED_MAIN_TIP: ${{ steps.release-state.outputs.main_tip }}
+          EXPECTED_CHECKOUT_SHA: ${{ steps.release-state.outputs.checkout_sha }}
+          EXPECTED_VERSION: ${{ steps.release-state.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/release/semantic-release-release-state.cjs verify \
+            --target-sha "$TARGET_SHA" \
+            --expected-mode "$EXPECTED_MODE" \
+            --expected-main-tip "$EXPECTED_MAIN_TIP" \
+            --expected-checkout-sha "$EXPECTED_CHECKOUT_SHA" \
+            --expected-version "$EXPECTED_VERSION"
+      # semantic-release decides the version, updates VERSION_NAME/README/CHANGELOG,
+      # commits and pushes the release commit (normal run) or reuses the existing release
+      # commit and changelog entry (recovery), creates and pushes the immutable vX.Y.Z tag,
+      # and creates the GitHub Release with the generated notes.
+      # JitPack builds the tag on demand; no follow-up Actions workflow is needed.
+      - name: Create the release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ steps.release-state.outputs.mode }}
+          RELEASE_TARGET_SHA: ${{ github.sha }}
+          RELEASE_MAIN_TIP: ${{ steps.release-state.outputs.main_tip }}
+          RELEASE_CHECKOUT_SHA: ${{ steps.release-state.outputs.checkout_sha }}
+          RELEASE_VERSION: ${{ steps.release-state.outputs.version }}
+        run: npx semantic-release
+      # The tag is the consumer contract, so verify it from clean external Gradle consumers
+      # right after semantic-release publishes it. The verification covers all nine documented
+      # JitPack coordinates, compiles JVM/Android main and test sources, resolves every
+      # main/test classpath and the selected variants, and runs the existing KSP consumer on
+      # both targets. JitPack builds the tag on demand; the HTTP timeouts allow for that build.
+      - name: Set up JDK 17 for the JitPack consumer verification
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Verify the tagged release from a clean JitPack consumer
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.internal.http.socketTimeout=300000 -Dorg.gradle.internal.http.connectionTimeout=300000"
+        run: |
+          set -euo pipefail
+          TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+          if [ -z "$TAG" ]; then
+            echo "No release tag at HEAD (no relevant commit since the last release); nothing to verify on JitPack."
+            exit 0
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::HEAD is tagged '$TAG' but the release contract is vX.Y.Z"; exit 1 ;;
+          esac
+          JITPACK_VERSION="$TAG" scripts/test-jitpack-consumer.sh
+          echo "Verified $TAG from JitPack: https://jitpack.io/com/github/gazon1/kmpworkmanager/$TAG/build.log" >> "$GITHUB_STEP_SUMMARY"

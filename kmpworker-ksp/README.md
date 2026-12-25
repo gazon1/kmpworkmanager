@@ -23,9 +23,9 @@ plugins {
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager:4.0.0")
-    implementation("dev.brewkits:kmpworker-annotations:4.0.0")
-    ksp("dev.brewkits:kmpworker-ksp:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworker-annotations:v4.0.0")
+    ksp("com.github.gazon1.kmpworkmanager:kmpworker-ksp:v4.0.0")
 }
 ```
 

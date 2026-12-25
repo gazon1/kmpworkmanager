@@ -15,16 +15,26 @@ Let's get KMP WorkManager running in your project. Should take about 5 minutes.
 
 ## Installation
 
+Add the JitPack repository to `settings.gradle.kts`:
+
+```kotlin
+repositories {
+    mavenCentral()
+    google()
+    maven { url = uri("https://jitpack.io") }
+}
+```
+
 Add KMP WorkManager to your `build.gradle.kts` (module level):
 
 ```kotlin
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("dev.brewkits:kmpworkmanager:3.3.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
             // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
             // Requires Ktor 3; see docs/MIGRATION_V3.0.0.md.
-            implementation("dev.brewkits:kmpworkmanager-http:3.1.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")
         }
     }
 }
@@ -105,7 +115,7 @@ androidMain.dependencies {
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0") // JVM backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0") // JVM backend (includes Core)
 }
 ```
 

@@ -5,60 +5,6 @@ All notable changes to KMP WorkManager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Added
-
-- New `kmpworker-jvm-durable` artifact (`dev.brewkits:kmpworkmanager-jvm-durable`): an
-  **opt-in** durable JVM backend that persists its registrations in a JDBC `DataSource` the
-  **caller** owns and reconciles them when the application starts again. The in-process
-  `JvmBackend` is unchanged and stays the default. See
-  [docs/jvm-durable-backend.md](docs/jvm-durable-backend.md) and
-  [ADR-003](docs/decisions/2026-12-24-durable-jvm-backend.md).
-  - The backend is **at-least-once, never exactly-once**, and it supports **one backend owner
-    per database**. It does not claim OS boot recovery.
-  - The `DataSource`, its pool and its connections stay with the caller: the backend closes
-    its scheduler and nothing else.
-  - A versioned JSON payload, an ordered schema migration, a durable tag index, a chain
-    checkpoint that survives a restart, a missed-run policy (`SKIP` / `RUN_ONCE` /
-    `REPLAY_ALL`, bounded and idempotency-gated) and a data-at-rest policy (inventory,
-    redaction, retention, `VACUUM INTO` backup, fail-closed corruption handling) ship with it.
-  - db-scheduler **17.3.0** is the pinned scheduler substrate and stays internal: no
-    db-scheduler type appears in a public signature or in an API dump.
-- `BackendTaskRequest.isIdempotent` - the caller's explicit assertion that a work item may be
-  repeated. The durable backend replays interrupted idempotent work and reports interrupted
-  non-idempotent work instead of replaying it blindly.
-- `RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING` - the additive SPI v1 reason for "the work
-  item is running right now and was **not** cancelled", so a cancellation of a running work
-  item is no longer reported as a success that did not happen.
-- `BackendExecutionHost.supports(workerKey)` and `WorkerFactory.supportedWorkerKeys()` - a
-  backend can ask the host whether it can run a worker key. The durable backend uses it to
-  quarantine a registration whose worker key is unknown instead of losing it.
-- `kmpworker-jvm` grew an internal separation of scheduling and execution (`JvmSchedulingDriver`,
-  `JvmWorkExecutor`), so that the in-process driver and the durable driver run a worker the
-  same way.
-- Build guards: `verifyDurableBackendPublication` (coordinates, runtime-only engine dependency,
-  no shaded engine classes) and the `kmpworker-jvm-durable` entry in the platform-boundary
-  guard.
-- The **shared conformance suite** (`dev.brewkits:kmpworkmanager-testing`) grew a *durable
-  profile*: the durable backend runs the published suite - the same suite the in-process
-  backend is proven against - and the profile adds the guarantee an in-process backend cannot
-  express, a registration that survives the close of the backend. The report of the suite tells
-  "passed", "failed", "skipped" and "advertised but not covered" apart, so a skipped group is
-  never counted as a pass, and the process-death guarantee stays in the crash suite of the
-  durable module, where a child JVM is really killed.
-- The independent consumer (`samples/jvm-durable-backend`,
-  `scripts/test-jvm-durable-backend-consumer.sh`) runs the published suite against the published
-  durable artifact, from a standalone Gradle build that resolves both from Maven.
-
-### Fixed
-
-- The core conformance test `everyCapabilityIsClassified` listed every capability of the
-  public model except `CALENDAR_RECURRENCE`, so it failed since the calendar recurrence
-  contract was added. The capability is classified as a backend behaviour: the wall-clock
-  recurrence is requested through a backend-specific request, not through a field of the
-  shared request, so the shared validation cannot gate it.
-
 ## [4.0.0] - 2026-12-23
 
 **BREAKING: the iOS backend is removed. The supported platforms are Android and JVM

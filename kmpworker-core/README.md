@@ -1,7 +1,7 @@
 # KMP WorkManager Core
 
 Core is the platform-neutral backend SPI v1 and worker runtime. It is published as
-`dev.brewkits:kmpworkmanager-core` at the same version as the Android facade.
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-core` at the same version as the Android facade.
 Core is Kotlin Multiplatform with a JVM target, so Android applications and JVM
 Desktop applications can consume the same contracts.
 
@@ -9,7 +9,7 @@ Declare the Core dependency in a JVM project.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-core:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")
 }
 ```
 
@@ -26,7 +26,7 @@ and runs against the published Maven coordinates. Run it with
 The [Backend Developer Guide](../docs/backend-developer-guide.md) is the canonical guide for
 backend authors: it walks through the artifacts, the SPI, the capability and result semantics,
 the lifecycle, the conformance suite and the troubleshooting of a third-party backend. The
-reusable conformance suite is published as `dev.brewkits:kmpworkmanager-testing`; see the
+reusable conformance suite is published as `com.github.gazon1.kmpworkmanager:kmpworkmanager-testing`; see the
 [external backend sample](../samples/external-backend/README.md) for a standalone project that
 runs it against its own backend.
 
@@ -39,8 +39,8 @@ is recorded in
 
 Android and JVM Desktop are the supported first-party platforms.
 The Android implementation and its existing `KmpWorkManager.initialize` API live in
-`dev.brewkits:kmpworkmanager`, which exposes Core transitively. The official in-process
-JVM Desktop backend lives in [`dev.brewkits:kmpworkmanager-jvm`](../kmpworker-jvm/README.md)
+`com.github.gazon1.kmpworkmanager:kmpworkmanager`, which exposes Core transitively. The official in-process
+JVM Desktop backend lives in [`com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm`](../kmpworker-jvm/README.md)
 and depends on Core only; its capability table is in
 [docs/jvm-backend.md](../docs/jvm-backend.md).
 

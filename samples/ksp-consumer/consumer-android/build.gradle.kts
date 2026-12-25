@@ -9,6 +9,7 @@ val backendVersion = providers.gradleProperty("backendVersion").orElse(
         content.lineSequence().first { it.startsWith("VERSION_NAME=") }.substringAfter('=')
     }
 )
+val backendGroup = providers.gradleProperty("backendGroup").getOrElse("dev.brewkits")
 
 android {
     namespace = "example.kspconsumer.android"
@@ -30,11 +31,11 @@ kotlin {
 
 dependencies {
     // The published Android facade (WorkManager/AlarmManager backed) plus the annotations.
-    implementation("dev.brewkits:kmpworkmanager:${backendVersion.get()}")
-    implementation("dev.brewkits:kmpworker-annotations:${backendVersion.get()}")
+    implementation("${backendGroup}:kmpworkmanager:${backendVersion.get()}")
+    implementation("${backendGroup}:kmpworker-annotations:${backendVersion.get()}")
 
     // The published KSP processor. It generates the Android worker factory.
-    ksp("dev.brewkits:kmpworker-ksp:${backendVersion.get()}")
+    ksp("${backendGroup}:kmpworker-ksp:${backendVersion.get()}")
 
     testImplementation("junit:junit:4.13.2")
 }
