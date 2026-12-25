@@ -2,6 +2,7 @@ package dev.brewkits.kmpworkmanager.durable.room
 
 import androidx.room3.useReaderConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
@@ -14,6 +15,7 @@ import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.durable.room.testing.TestDatabase
@@ -467,7 +469,8 @@ class RoomDurableBackendTest {
         clock: MutableClock,
         id: String,
         interval: Long,
-        policy: DurableMissedRunPolicy
+        policy: DurableMissedRunPolicy,
+        tags: List<String> = emptyList()
     ) {
         val db = reopenTestDatabase(path, BundledSQLiteDriver())
         val engine = RoomSchedulerEngine(
@@ -480,6 +483,7 @@ class RoomDurableBackendTest {
                 workId = id,
                 workerKey = "worker",
                 trigger = DurableTrigger.Periodic(intervalMs = interval, initialDelayMs = 0),
+                tags = tags,
                 missedRunPolicy = policy,
                 createdAtEpochMillis = clock.now,
                 updatedAtEpochMillis = clock.now
@@ -535,6 +539,229 @@ class RoomDurableBackendTest {
         } finally {
             replayBackend.close()
             replayReopened.close()
+        }
+    }
+
+    @Test
+    fun `UPDATE of a periodic retry preserves retry and replay metadata`() = runBlockingCompat {
+        val interval = 900_000L
+        val clock = MutableClock(1_000_000L)
+        val path = newTestDatabasePath("update-retry")
+        val replayPolicy = DurableMissedRunPolicy(
+            kind = MissedRunPolicy.Kind.REPLAY_ALL.name,
+            maxOccurrences = 2
+        )
+        seedPeriodic(path, clock, "retry-update", interval, replayPolicy, tags = listOf("old"))
+        clock.now += interval * 2
+
+        val db = reopenTestDatabase(path, BundledSQLiteDriver())
+        var calls = 0
+        val host = RecordingHost {
+            calls += 1
+            when (calls) {
+                1 -> WorkerResult.Success("replay")
+                2 -> WorkerResult.Failure("boom")
+                else -> WorkerResult.Success("retry")
+            }
+        }
+        val backend = start(
+            db, clock, host,
+            fastConfig(clock, defaultMissedRunPolicy = replayPolicy, pollingIntervalMs = 20L)
+        )
+        try {
+            awaitCondition(description = "the periodic task to fail into a retry") {
+                val meta = metaOf(db, "retry-update")
+                calls == 2 &&
+                    meta?.state == DurableWorkState.ENQUEUED &&
+                    meta.attempt == 1 &&
+                    meta.nextAttemptAt != null &&
+                    meta.lastError == "boom"
+            }
+            val beforeTask = assertNotNull(taskOf(db, "retry-update"))
+            val beforeMeta = assertNotNull(metaOf(db, "retry-update"))
+            val retryDue = assertNotNull(beforeMeta.nextAttemptAt)
+            assertEquals(1, beforeMeta.replayRemaining)
+            assertEquals(1, beforeMeta.replayOccurrence)
+            assertEquals(retryDue, beforeTask.dueAtMs)
+            assertEquals(setOf("old"), db.useReaderConnection { SchedulerStore.tagsOf(it, "retry-update") })
+
+            // A stale payload version must be repaired by the request-owned metadata update.
+            db.schedulerWrite { connection ->
+                connection.updateCount(
+                    "UPDATE ${SchedulerSchema.META_TABLE} SET payload_version = 0 WHERE work_id = ?",
+                    "retry-update"
+                )
+            }
+
+            backend.enqueue(
+                periodic(
+                    "retry-update",
+                    workerKey = "worker-updated",
+                    intervalMillis = interval,
+                    initialDelayMillis = 50_000,
+                    inputJson = "updated",
+                    policy = ExistingPolicy.UPDATE,
+                    tags = setOf("new"),
+                    isIdempotent = false
+                )
+            ).receipt()
+
+            val afterTask = assertNotNull(taskOf(db, "retry-update"))
+            val afterMeta = assertNotNull(metaOf(db, "retry-update"))
+            val updatedPayload = DurablePayloadCodec.decode(afterTask.payloadJson)
+            assertEquals(beforeTask.dueAtMs, afterTask.dueAtMs, "UPDATE moved the retry deadline in the scheduler row")
+            assertEquals(retryDue, afterMeta.nextAttemptAt, "UPDATE cleared the absolute retry deadline")
+            assertEquals(1, afterMeta.attempt, "UPDATE reset the attempt counter")
+            assertEquals("boom", afterMeta.lastError, "UPDATE cleared the last error")
+            assertEquals(1, afterMeta.replayRemaining, "UPDATE reset replay_remaining")
+            assertEquals(1, afterMeta.replayOccurrence, "UPDATE reset replay_occurrence")
+            assertEquals(DurableWorkState.ENQUEUED, afterMeta.state)
+            assertEquals(DurablePayloadCodec.CURRENT_SCHEMA_VERSION, afterMeta.payloadVersion)
+            assertEquals("worker-updated", afterMeta.workerKey)
+            assertTrue(!afterMeta.isIdempotent)
+            assertEquals("worker-updated", updatedPayload.workerKey)
+            assertTrue(!updatedPayload.isIdempotent)
+            assertEquals("updated", updatedPayload.inputJson)
+            assertEquals(setOf("new"), db.useReaderConnection { SchedulerStore.tagsOf(it, "retry-update") })
+
+            // A repeated UPDATE must not accumulate side effects or damage runtime metadata.
+            backend.enqueue(
+                periodic(
+                    "retry-update",
+                    workerKey = "worker-updated-2",
+                    intervalMillis = interval,
+                    initialDelayMillis = 10_000,
+                    inputJson = "updated-2",
+                    policy = ExistingPolicy.UPDATE,
+                    tags = setOf("new", "extra"),
+                    isIdempotent = false
+                )
+            ).receipt()
+            val secondTask = assertNotNull(taskOf(db, "retry-update"))
+            val secondMeta = assertNotNull(metaOf(db, "retry-update"))
+            assertEquals(beforeTask.dueAtMs, secondTask.dueAtMs)
+            assertEquals(retryDue, secondMeta.nextAttemptAt)
+            assertEquals(1, secondMeta.attempt)
+            assertEquals("boom", secondMeta.lastError)
+            assertEquals(1, secondMeta.replayRemaining)
+            assertEquals(1, secondMeta.replayOccurrence)
+            assertEquals("worker-updated-2", secondMeta.workerKey)
+            assertEquals(setOf("new", "extra"), db.useReaderConnection { SchedulerStore.tagsOf(it, "retry-update") })
+            assertEquals("updated-2", DurablePayloadCodec.decode(secondTask.payloadJson).inputJson)
+
+            // Advancing past the retry deadline and the period must run the retry once, not
+            // reinterpret it as missed periodic occurrences.
+            clock.now = retryDue + interval * 2
+            awaitCondition(description = "the pending retry to execute once") {
+                calls == 3 && metaOf(db, "retry-update")?.lastError == null
+            }
+            assertEquals(1, host.requests.last().attempt, "the retried run must keep its attempt number")
+            assertTrue(
+                !awaitConditionOrFalse(300L) { calls > 3 },
+                "the pending retry must not be replayed as missed periodic occurrences"
+            )
+        } finally {
+            backend.close()
+            db.close()
+        }
+    }
+
+    @Test
+    fun `UPDATE of a chain preserves checkpoint output for the resumed stage`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val db = openTestDatabase("chain-update", BundledSQLiteDriver())
+        var stageBCalls = 0
+        val host = RecordingHost { request ->
+            when (request.workerKey) {
+                "chain-a" -> WorkerResult.Success(
+                    "stage-a",
+                    buildJsonObject { put("from", "stage-a") }
+                )
+                else -> {
+                    stageBCalls += 1
+                    if (stageBCalls == 1) WorkerResult.Failure("stage-b-boom")
+                    else WorkerResult.Success("stage-b-done")
+                }
+            }
+        }
+        val backend = start(db, clock, host)
+        try {
+            backend.enqueueChain(
+                BackendChainRequest(
+                    id = "chain-update",
+                    steps = listOf(
+                        listOf(TaskRequest("chain-a")),
+                        listOf(
+                            TaskRequest(
+                                "chain-b",
+                                inputJson = """{"base":"original"}""",
+                                mergeOutputFromPreviousStep = true
+                            )
+                        )
+                    )
+                )
+            ).receipt()
+
+            awaitCondition(description = "the chain to fail after committing its first stage") {
+                val meta = metaOf(db, "chain-update")
+                stageBCalls == 1 &&
+                    meta?.state == DurableWorkState.ENQUEUED &&
+                    meta.attempt == 1 &&
+                    meta.completedStepIndex == 1 &&
+                    meta.chainOutput != null &&
+                    meta.nextAttemptAt != null
+            }
+            val beforeTask = assertNotNull(taskOf(db, "chain-update"))
+            val beforeMeta = assertNotNull(metaOf(db, "chain-update"))
+            val retryDue = assertNotNull(beforeMeta.nextAttemptAt)
+            val confirmedOutput = assertNotNull(beforeMeta.chainOutput)
+            assertEquals(retryDue, beforeTask.dueAtMs)
+            assertTrue(confirmedOutput.contains("stage-a"), "the first stage output was not checkpointed")
+
+            backend.enqueueChain(
+                BackendChainRequest(
+                    id = "chain-update",
+                    steps = listOf(
+                        listOf(TaskRequest("chain-a-updated")),
+                        listOf(
+                            TaskRequest(
+                                "chain-b",
+                                inputJson = """{"base":"updated"}""",
+                                mergeOutputFromPreviousStep = true
+                            )
+                        )
+                    ),
+                    policy = ExistingPolicy.UPDATE
+                )
+            ).receipt()
+
+            val afterTask = assertNotNull(taskOf(db, "chain-update"))
+            val afterMeta = assertNotNull(metaOf(db, "chain-update"))
+            assertEquals(beforeTask.dueAtMs, afterTask.dueAtMs, "UPDATE moved the retry deadline")
+            assertEquals(retryDue, afterMeta.nextAttemptAt, "UPDATE cleared the retry deadline")
+            assertEquals(1, afterMeta.attempt, "UPDATE reset the attempt")
+            assertEquals(1, afterMeta.completedStepIndex, "UPDATE changed the confirmed checkpoint")
+            assertEquals(confirmedOutput, afterMeta.chainOutput, "UPDATE erased the confirmed chain output")
+            assertEquals("chain-a-updated", afterMeta.workerKey, "UPDATE did not refresh worker_key")
+
+            clock.now = retryDue
+            awaitCondition(description = "the updated chain to resume and finish") {
+                stageBCalls == 2 && metaOf(db, "chain-update")?.state == DurableWorkState.SUCCEEDED
+            }
+            val resumed = host.requests.last { it.workerKey == "chain-b" }
+            val input = assertNotNull(resumed.inputJson)
+            assertTrue(
+                input.contains("\"from\":\"stage-a\""),
+                "the resumed stage lost the confirmed output: $input"
+            )
+            assertTrue(
+                input.contains("\"base\":\"updated\""),
+                "the resumed stage did not use the updated payload input: $input"
+            )
+            assertEquals(2, assertNotNull(metaOf(db, "chain-update")).completedStepIndex)
+        } finally {
+            backend.close()
+            db.close()
         }
     }
 

@@ -273,7 +273,8 @@ internal class RoomSchedulerEngine(
                     """.trimIndent(),
                     mergedJson, now, payload.workId, row.version
                 )
-                SchedulerStore.upsertMetadata(connection, merged, DurableWorkState.ENQUEUED)
+                hooks.afterRegistrationTaskWrite?.invoke()
+                SchedulerStore.updateRequestMetadata(connection, merged, now)
                 RegistrationResult.Success(RegistrationOutcome.UPDATED)
             }
 

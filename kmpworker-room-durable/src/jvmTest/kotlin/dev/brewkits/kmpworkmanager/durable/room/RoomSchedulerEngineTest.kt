@@ -103,6 +103,50 @@ class RoomSchedulerEngineTest {
     }
 
     @Test
+    fun `UPDATE rolls back the scheduler payload when metadata write fails`() = withEngine {
+        val fixture = it
+        register(
+            fixture, "update-atomic",
+            dueAt = fixture.clock.now + 60_000,
+            workerKey = "worker-old",
+            inputJson = """{"v":1}"""
+        )
+        val beforeTask = assertNotNull(runBlockingCompat { fixture.engine.taskRow("update-atomic") })
+        val beforeMeta = assertNotNull(runBlockingCompat { fixture.engine.metaRow("update-atomic") })
+        fixture.hooks.afterRegistrationTaskWrite = { throw IllegalStateException("injected metadata failure") }
+
+        val payload = DurableWorkPayload(
+            workId = "update-atomic",
+            workerKey = "worker-new",
+            inputJson = """{"v":2}""",
+            isIdempotent = false,
+            trigger = DurableTrigger.OneTime(120_000),
+            createdAtEpochMillis = fixture.clock.now,
+            updatedAtEpochMillis = fixture.clock.now
+        )
+        assertFailsWith<IllegalStateException> {
+            fixture.engine.register(
+                payload = payload,
+                payloadJson = DurablePayloadCodec.encode(payload),
+                dueAtMs = fixture.clock.now + 120_000,
+                policy = ExistingPolicy.UPDATE,
+                now = fixture.clock.now
+            )
+        }
+
+        assertEquals(
+            beforeTask,
+            assertNotNull(runBlockingCompat { fixture.engine.taskRow("update-atomic") }),
+            "the scheduler payload change must roll back"
+        )
+        assertEquals(
+            beforeMeta,
+            assertNotNull(runBlockingCompat { fixture.engine.metaRow("update-atomic") }),
+            "the metadata change must roll back"
+        )
+    }
+
+    @Test
     fun `a registration commits the scheduler row and metadata together`() = withEngine {
         val fixture = it
         val result = register(fixture, "committed", inputJson = """{"v":1}""")

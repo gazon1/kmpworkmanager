@@ -161,6 +161,46 @@ internal object SchedulerStore {
         replaceTags(connection, payload.workId, payload.tags)
     }
 
+    /**
+     * Updates only the request-owned metadata of an UPDATE registration.
+     *
+     * The execution-owned columns (state, attempt, error, retry deadline, replay bookkeeping,
+     * chain checkpoint/output, running marker and follow-up/deferred state) are left untouched.
+     */
+    suspend fun updateRequestMetadata(
+        connection: PooledConnection,
+        payload: DurableWorkPayload,
+        now: Long
+    ) {
+        connection.updateCount(
+            """
+            INSERT INTO ${SchedulerSchema.META_TABLE} (
+                work_id, worker_key, payload_version, state, attempt, is_idempotent,
+                created_at, updated_at, completed_step_index, terminal, chain_output,
+                running_step_index, next_attempt_at, replay_remaining, replay_occurrence,
+                current_execution_id, current_is_follow_up, follow_up_pending,
+                follow_up_execution_id, follow_up_payload_json, deferred_due_ms,
+                deferred_attempt, deferred_next_attempt_at, deferred_last_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL)
+            ON CONFLICT(work_id) DO UPDATE SET
+                worker_key = excluded.worker_key,
+                payload_version = excluded.payload_version,
+                is_idempotent = excluded.is_idempotent,
+                updated_at = excluded.updated_at
+            """.trimIndent(),
+            payload.workId,
+            payload.workerKey,
+            payload.schemaVersion,
+            DurableWorkState.ENQUEUED.name,
+            payload.attempt,
+            if (payload.isIdempotent) 1 else 0,
+            payload.createdAtEpochMillis,
+            now,
+            payload.completedStepIndex
+        )
+        replaceTags(connection, payload.workId, payload.tags)
+    }
+
     @Suppress("LongParameterList", "CyclomaticComplexMethod", "TooManyFunctions", "SpreadOperator")
     suspend fun updateMeta(
         connection: PooledConnection,
