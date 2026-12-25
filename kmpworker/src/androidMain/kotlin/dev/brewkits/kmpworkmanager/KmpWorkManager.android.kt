@@ -63,6 +63,9 @@ internal class AndroidServiceRegistry(
         schedulerProvider = { nativeScheduler },
         onClose = {
             cleanupJob.cancelAndJoin()
+            // The execution reservations of the native path go with the backend: a closed
+            // scheduler starts no new work, and nobody waits for an outcome any more.
+            dev.brewkits.kmpworkmanager.background.data.NativeExecutionCoordinatorHolder.shutdown()
             KmpWorkManagerAndroid.release(this)
         },
         taskLimitation = ::androidTaskLimitation,

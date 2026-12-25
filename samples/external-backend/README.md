@@ -87,8 +87,9 @@ staging step:
 
 - **Declared capabilities:** `ONE_TIME` (guaranteed), `IMMEDIATE_EXECUTION` and
   `TASK_CANCELLATION` (best effort). The declaration is truthful - the conformance suite proves it.
-- **Supported operations:** `enqueue` (one-time trigger, with or without an initial delay) and
-  `cancel(id)` for a task that has not run yet.
+- **Supported operations:** `enqueue` (one-time trigger, with or without an initial delay),
+  `runNow(id)` for a task that was already registered and `cancel(id)` for a task that has not run
+  yet.
 - **Intentionally unsupported:** every other trigger (periodic, exact, windowed, content URI),
   chains, tags, deadlines, query, state observation, execution history, cancellation by tag or by
   worker key. Each of them returns an explicit `BackendResult.Unsupported` naming the missing

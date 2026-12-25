@@ -15,16 +15,26 @@ Let's get KMP WorkManager running in your project. Should take about 5 minutes.
 
 ## Installation
 
+Add the JitPack repository to `settings.gradle.kts`:
+
+```kotlin
+repositories {
+    mavenCentral()
+    google()
+    maven { url = uri("https://jitpack.io") }
+}
+```
+
 Add KMP WorkManager to your `build.gradle.kts` (module level):
 
 ```kotlin
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("dev.brewkits:kmpworkmanager:3.3.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
             // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
             // Requires Ktor 3; see docs/MIGRATION_V3.0.0.md.
-            implementation("dev.brewkits:kmpworkmanager-http:3.1.0")
+            implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")
         }
     }
 }
@@ -105,7 +115,7 @@ androidMain.dependencies {
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0") // JVM backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0") // JVM backend (includes Core)
 }
 ```
 
@@ -195,6 +205,60 @@ suspend fun uploadFile() {
 
 ---
 
+## Run a Task Right Now
+
+A registered task can be started without waiting for its schedule - and the result of the
+request tells you what happened to it:
+
+```kotlin
+suspend fun syncNow() {
+    when (val outcome = scheduler.runNow("data-sync")) {
+        is RunNowOutcome.Started -> {
+            // The task is running. Wait for *this* run to finish.
+            val result = scheduler.awaitExecution(outcome.executionId)
+            if (result is ExecutionOutcome.Failed) println("failed: ${result.message}")
+        }
+        is RunNowOutcome.Coalesced -> println("sharing an execution already requested")
+        is RunNowOutcome.Queued -> println("will run again after the current run")
+        is RunNowOutcome.UnknownTask -> println("no such task")
+        is RunNowOutcome.Rejected -> println("refused: ${outcome.reason}")
+    }
+}
+```
+
+The contract is the same on Android and on the JVM backend: two executions of one task
+never run side by side. Requests during a running execution share one pending follow-up.
+
+---
+
+## Optional: Resolve Workers from Koin
+
+If your application uses Koin, the optional `kmpworkmanager-koin` artifact resolves the
+workers for you - without putting Koin into any other artifact of this library:
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-koin:4.0.0")
+}
+```
+
+```kotlin
+val koin = koinApplication {
+    modules(module {
+        factory<Worker>(named("data-sync")) { SyncWorker(get()) }
+    })
+}.koin
+
+val runtime = BackendRuntime.create(
+    backend = backend,
+    workerFactory = koinWorkerFactory(koin),
+)
+```
+
+See [the Koin integration guide](koin-integration.md) for the full contract.
+
+---
+
 ## Create a Worker
 
 Implement the actual work that will be executed in the background. KMP WorkManager encourages writing the core logic in your `commonMain` module and using platform-specific wrappers. 
@@ -272,6 +336,7 @@ That's it! You now have KMP WorkManager set up. Here's what you can do next:
 3. **[Configure constraints](constraints-triggers.md#constraints)** - Fine-tune when tasks run
 4. **[Platform-specific setup](platform-setup.md)** - Advanced Android & JVM Desktop configuration
 5. **[API Reference](api-reference.md)** - Complete API documentation
+6. **[Koin integration](koin-integration.md)** - Optional DI adapter, if you use Koin
 
 ---
 

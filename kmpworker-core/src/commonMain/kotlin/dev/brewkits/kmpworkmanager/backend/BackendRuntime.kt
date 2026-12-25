@@ -4,6 +4,8 @@ package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.EventSyncManager
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ProgressListener
 import dev.brewkits.kmpworkmanager.background.domain.RuntimeEventContext
 import dev.brewkits.kmpworkmanager.background.domain.TaskCompletionEvent
@@ -191,7 +193,7 @@ internal class RuntimeImpl(
         synchronized(lock) { accepting = true }
         try {
             backend.start(BackendContext(
-                executionHost = BackendExecutionHost { request -> execute(request) },
+                executionHost = executionHost(),
                 logger = backendLogger,
                 configuration = configuration
             ))
@@ -224,6 +226,27 @@ internal class RuntimeImpl(
         }
     }
 
+    /**
+     * The execution host the backend talks to.
+     *
+     * It answers two questions: how a worker is run, and whether a worker key can be resolved at
+     * all. The second one is what lets a backend that recovers persisted work tell a renamed
+     * worker from a missing one - see [BackendExecutionHost.supports].
+     */
+    private fun executionHost(): BackendExecutionHost = object : BackendExecutionHost {
+        override suspend fun execute(request: BackendExecutionRequest): WorkerResult =
+            this@RuntimeImpl.execute(request)
+
+        override fun supports(workerKey: String): Boolean {
+            // A factory that does not publish its worker keys cannot answer the question: the
+            // backend then discovers a missing worker when the first execution fails. A factory
+            // that publishes them gets an exact answer, and a renamed worker is unresolved work
+            // instead of a failed run.
+            val keys = workerFactory.supportedWorkerKeys()
+            return if (keys.isEmpty()) true else workerKey in keys
+        }
+    }
+
     private fun unavailable(): BackendResult.Rejected = BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
 
     private fun checkCapabilities(required: Set<BackendCapability>): BackendResult.Unsupported? =
@@ -239,13 +262,14 @@ internal class RuntimeImpl(
     // caller cancellation. Closing the runtime cancels and joins only its own operations.
     private suspend fun <T> asyncCall(
         required: Set<BackendCapability>,
+        start: CoroutineStart = CoroutineStart.DEFAULT,
         operation: suspend () -> BackendResult<T>
     ): BackendResult<T> {
         val callerContext = currentCoroutineContext().minusKey(Job).minusKey(RuntimeEventContext)
         val deferred = synchronized(lock) {
             if (!accepting) return unavailable()
             checkCapabilities(required)?.let { return it }
-            scope.async(callerContext) { capture { operation() } }
+            scope.async(callerContext, start = start) { capture { operation() } }
         }
         return try {
             deferred.await()
@@ -523,14 +547,18 @@ internal class RuntimeImpl(
             if (closed) return@withLock
             synchronized(lock) { accepting = false }
             var failure: Throwable? = null
+            // The backend is closed *before* the runtime's job is cancelled. A closed
+            // backend completes the waiters of its executions with a terminal outcome, and
+            // a waiter that is cancelled together with the runtime's job would never learn
+            // how the execution ended - it would only see a cancellation.
+            val backendFailure = closeBackendOnce()
+            if (backendFailure != null) {
+                failure = backendFailure
+            }
             try {
                 job.cancelAndJoin()
             } catch (cause: Throwable) {
-                failure = cause
-            }
-            val backendFailure = closeBackendOnce()
-            if (backendFailure != null) {
-                if (failure == null) failure = backendFailure else failure.addSuppressed(backendFailure)
+                if (failure == null) failure = cause else failure.addSuppressed(cause)
             }
             closed = true
             cleanupScope.cancel()
@@ -609,8 +637,12 @@ internal class RuntimeImpl(
             backend.enqueue(request)
         }
 
-        override suspend fun enqueueChain(request: BackendChainRequest) = asyncCall(request.requiredCapabilities()) {
-            validateChainRequest(request) ?: backend.enqueueChain(request)
+        override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
+            val policyRejection = validateChainPolicy(request.policy)
+            val required = if (policyRejection == null) request.requiredCapabilities() else emptySet()
+            return asyncCall(required) {
+                policyRejection ?: validateChainRequest(request) ?: backend.enqueueChain(request)
+            }
         }
 
         override fun cancel(id: String) = syncCall(setOf(BackendCapability.TASK_CANCELLATION)) { backend.cancel(id) }
@@ -642,6 +674,23 @@ internal class RuntimeImpl(
         override fun flushPendingProgress() = syncCall(setOf(BackendCapability.CHAIN_PROGRESS)) {
             backend.flushPendingProgress()
         }
+
+        override suspend fun runNow(request: BackendRunNowRequest) =
+            asyncCall(setOf(BackendCapability.IMMEDIATE_EXECUTION)) {
+                if (request.id.isBlank()) {
+                    BackendResult.Rejected(RejectionReason.INVALID_REQUEST, "The task id must not be blank")
+                } else {
+                    backend.runNow(request)
+                }
+            }
+
+        override suspend fun awaitExecution(executionId: ExecutionId) =
+            // The observation starts undispatched: a caller that awaits an execution has to
+            // be subscribed to it *now*, not one dispatch later - a backend that is closed
+            // in between would answer "unknown" for an execution it knows.
+            asyncCall(setOf(BackendCapability.EXECUTION_OUTCOME_OBSERVATION), start = CoroutineStart.UNDISPATCHED) {
+                backend.awaitExecution(executionId)
+            }
     }
 
     override suspend fun <T> dispatch(action: suspend () -> T): T =

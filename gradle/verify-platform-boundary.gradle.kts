@@ -36,6 +36,7 @@ val boundaryModules = listOf(
     "kmpworker",
     "kmpworker-http",
     "kmpworker-jvm",
+    "kmpworker-jvm-durable",
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-annotations",
@@ -536,6 +537,17 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         allowAndroidX = true,
         allowAndroidArtifacts = true,
         forbiddenProjects = setOf(":kmpworker")
+    ),
+    // The durable JVM backend: a plain JVM artifact (kotlin("jvm")) that carries the
+    // scheduler engine. It must not drag the Android facade in, and it must not resolve an
+    // Android archive either - the engine is a JDBC library, not an Android one.
+    BoundaryClasspath(
+        path = ":kmpworker-jvm-durable",
+        configuration = "runtimeClasspath",
+        allowAndroidX = false,
+        allowAndroidArtifacts = false,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = androidFacadeCoordinates
     ),
     // The reusable conformance suite: a plain JVM artifact that a backend author
     // depends on, so it must not drag the Android facade into a desktop classpath.

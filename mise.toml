@@ -1,0 +1,11 @@
+# One toolchain file for the external binaries the release automation shells out to.
+# mise installs and pins these; CI and local runs read the same file.
+# Gradle/JVM tooling is managed by ./gradlew and gradle.properties, not here.
+#
+# Node runs the release toolchain: semantic-release decides the version, the tag
+# and the release notes, and commitlint lints pull request titles. The pin matches
+# the Node line every release dependency supports: semantic-release 26 and its
+# first-party plugins ask for ">= 26.13", so 26.15.0 is the pinned LTS line that
+# satisfies all of them (see package.json "engines").
+[tools]
+node = "26.15.0"

@@ -43,10 +43,25 @@ jobs:
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
+      # Robolectric does not come through Gradle: it resolves the
+      # `android-all-instrumented` jars from Maven Central into ~/.m2 on the first
+      # test run, and that download is the most common reason this job goes red
+      # for a reason that has nothing to do with the code (it cost PR #53 a run).
+      # The jar is content-addressed by version, so the key is the version
+      # catalog rather than the commit. The restore has to happen *before* the
+      # tests, otherwise the download is still paid on every run.
+      - name: Restore the Robolectric android-all jars
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-android-all-
       - name: kmpworker checks (excludes platform-specific tests)
         run: >-
           ./gradlew :kmpworker-core:check :kmpworker:check :kmpworker-http:check
           :kmpworker-testing-android:check :kmpworker-testing:check :kmpworker-jvm:check
+          :kmpworker-jvm-durable:check :kmpworker-koin:check
           -x :kmpworker:connectedAndroidTest
           -x :kmpworker-http:connectedAndroidTest
       - name: KSP processor tests
@@ -65,6 +80,8 @@ jobs:
             kmpworker-ksp/build/test-results/
             kmpworker-testing/build/reports/tests/
             kmpworker-testing/build/test-results/
+            kmpworker-jvm-durable/build/reports/tests/
+            kmpworker-jvm-durable/build/test-results/
           retention-days: 7
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -192,6 +209,32 @@ jobs:
       - name: Run the JVM backend against the publication
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-jvm-backend-consumer.sh
 
+  jvm-durable-backend:
+    name: Published durable JVM backend sample
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build the durable backend without an Android SDK
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT ./gradlew :kmpworker-jvm-durable:clean :kmpworker-jvm-durable:build
+      # The consumer runs the *published* conformance suite against the *published* durable
+      # artifact, from a standalone Gradle build that resolves both from Maven.
+      - name: Run the durable backend and the shared conformance suite against the publication
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT scripts/test-jvm-durable-backend-consumer.sh
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvm-durable-backend-test-results
+          path: |
+            samples/jvm-durable-backend/build/reports/tests/
+            samples/jvm-durable-backend/build/test-results/
+          retention-days: 7
+
   # ───────────────────────────────────────────────────────────────────────────
   # db-scheduler spike (issue #39). Not a published module: it only proves the
   # claims made in docs/decisions/2026-12-23-db-scheduler-spike.md.
@@ -240,6 +283,7 @@ jobs:
           ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt
           :kmpworker-ksp:detekt :kmpworker-annotations:detekt
           :kmpworker-testing-android:detekt :kmpworker-testing:detekt :kmpworker-jvm:detekt
+          :kmpworker-jvm-durable:detekt :kmpworker-koin:detekt
       - name: Upload detekt reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -254,7 +298,8 @@ jobs:
         run: >-
           ./gradlew :kmpworker-core:apiCheck :kmpworker:apiCheck :kmpworker-http:apiCheck
           :kmpworker-annotations:apiCheck :kmpworker-testing-android:apiCheck
-          :kmpworker-testing:apiCheck :kmpworker-jvm:apiCheck
+          :kmpworker-testing:apiCheck :kmpworker-jvm:apiCheck :kmpworker-jvm-durable:apiCheck
+          :kmpworker-koin:apiCheck
 
       - name: Verify published Android facade and Core boundary
         run: ./gradlew testAndroidFacadePublicationVerification
@@ -287,18 +332,33 @@ jobs:
           path: build/maven-central-staging/
           retention-days: 7
 
-  # Release tooling. scripts/release-version.sh decides which version the release
-  # workflow writes into gradle.properties, the README coordinates, the changelog and
-  # the git tag, so its rules (strict MAJOR.MINOR.PATCH, the major release after 3.x,
-  # no downgrade, no re-publish) are asserted here rather than discovered while a
+  # Release automation policy. semantic-release is the single authoritative version
+  # calculator: its commit-analysis rules, the version-sync plugin, the notes limit
+  # and the changelog decision are asserted here instead of being discovered while a
   # release is being cut.
-  release-tooling:
-    name: Release version rules
+  release-policy:
+    name: Release automation policy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Release version calculation tests
-        run: scripts/test-release-version.sh
+        with:
+          fetch-depth: 0
+      - name: Fetch main for the commitlint range
+        run: git fetch --no-tags --force origin main:refs/remotes/origin/main
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          install: true
+      - name: Install the release toolchain from the lockfile
+        run: npm ci
+      - name: Lint PR commit messages
+        run: npm run lint:commits
+      - name: Lint PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$PR_TITLE" | npx commitlint
+      - name: Run the semantic-release policy tests
+        run: scripts/test-release-policy.sh
 
   # ───────────────────────────────────────────────────────────────────────────
   # Android unit tests (Robolectric). Cheap — runs on every commit.
@@ -314,19 +374,13 @@ jobs:
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
-      - name: testDebugUnitTest
-        run: >-
-          ./gradlew :kmpworker:testDebugUnitTest :kmpworker-http:testDebugUnitTest
-          :kmpworker-testing-android:testDebugUnitTest
-      # The release variant has its own Robolectric test config and was never exercised by CI.
-      - name: testReleaseUnitTest
-        run: ./gradlew :kmpworker:testReleaseUnitTest :kmpworker-http:testReleaseUnitTest
       # Robolectric does not come through Gradle: it resolves the
       # `android-all-instrumented` jars from Maven Central into ~/.m2 on the first
       # test run, and that download is the most common reason this job goes red
       # for a reason that has nothing to do with the code (it cost PR #53 a run).
       # The jar is content-addressed by version, so the key is the version
-      # catalog rather than the commit.
+      # catalog rather than the commit. Restore it BEFORE the tests so a warm
+      # cache actually removes the network dependency.
       - name: Restore the Robolectric android-all jars
         uses: actions/cache/restore@v4
         with:
@@ -334,6 +388,15 @@ jobs:
           key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: |
             robolectric-android-all-
+      - name: testDebugUnitTest
+        run: >-
+          ./gradlew :kmpworker:testDebugUnitTest :kmpworker-http:testDebugUnitTest
+          :kmpworker-testing-android:testDebugUnitTest :kmpworker-koin:testDebugUnitTest
+      # The release variant has its own Robolectric test config and was never exercised by CI.
+      - name: testReleaseUnitTest
+        run: >-
+          ./gradlew :kmpworker:testReleaseUnitTest :kmpworker-http:testReleaseUnitTest
+          :kmpworker-koin:testReleaseUnitTest
       - name: Save the Robolectric android-all jars
         if: success() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -549,6 +612,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           GATE_JOB_NAME: PR gate (all checks)
+          RELEASE_JOB_NAME: Semantic release
         run: |
           set -u
           deadline=$(( $(date +%s) + 3300 ))
@@ -568,6 +632,12 @@ jobs:
             for row in "${rows[@]}"; do
               IFS='|' read -r status conclusion name <<<"$row"
               [ "$name" = "$GATE_JOB_NAME" ] && continue
+              # The release job waits on this gate (it is a consumer of the gate,
+              # not a CI check the gate waits on), so counting it here would deadlock.
+              # A reusable workflow's jobs can appear as "<caller name> / <job name>".
+              case "$name" in
+                "$RELEASE_JOB_NAME"|"$RELEASE_JOB_NAME / "*) continue ;;
+              esac
               if [ "$status" != "completed" ]; then
                 echo "still running: $name"
                 pending=1
@@ -585,3 +655,20 @@ jobs:
             sleep 30
           done
           echo "every job of this run succeeded"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Release automation. Runs only on a push to main, only after the PR gate
+  # (the aggregate over every CI check) succeeded, and only for the commit that
+  # gate verified. The reusable workflow owns the dry-run vs publish separation,
+  # the main-tip checks and the minimal token permissions; see
+  # .github/workflows/semantic-release.yml and docs/releasing.md.
+  # ───────────────────────────────────────────────────────────────────────────
+  release:
+    name: Semantic release
+    needs: [ pr-gate ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/semantic-release.yml
+    with:
+      publish: true
+    permissions:
+      contents: write

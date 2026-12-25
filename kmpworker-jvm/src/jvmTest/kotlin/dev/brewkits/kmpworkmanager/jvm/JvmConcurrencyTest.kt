@@ -7,6 +7,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.BackoffPolicy
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
@@ -426,7 +427,7 @@ class JvmConcurrencyTest {
         // request: the run-now is queued behind it instead of starting a second execution.
         assertEquals(
             JvmImmediateResult.QUEUED,
-            engine.runNow("job"),
+            engine.runNow("job").disposition,
             "a run-now during a recurring execution was not queued behind it"
         )
         assertEquals(1, runner.runs.get(), "the queued run-now started an execution at once")
@@ -450,11 +451,11 @@ class JvmConcurrencyTest {
             val racers = listOf(
                 async(Dispatchers.Default) {
                     go.await()
-                    engine.runNow("job")
+                    engine.runNow("job").disposition
                 },
                 async(Dispatchers.Default) {
                     go.await()
-                    engine.runNow("job")
+                    engine.runNow("job").disposition
                 }
             )
             go.complete(Unit)
@@ -465,7 +466,7 @@ class JvmConcurrencyTest {
         // the reservation the first one took, even though neither worker has run yet.
         assertEquals(
             JvmImmediateResult.ALREADY_RUNNING,
-            engine.runNow("job"),
+            engine.runNow("job").disposition,
             "a third run-now did not see the run that was already in flight"
         )
 
@@ -484,7 +485,7 @@ class JvmConcurrencyTest {
         // The recurring task waits an hour for its first run, so nothing is running yet.
         engine.schedule(plan(schedule = hourly))
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the run-now did not start")
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition, "the run-now did not start")
         advanceTimeBy(1.minutes)
         runCurrent()
 
@@ -492,29 +493,26 @@ class JvmConcurrencyTest {
     }
 
     @Test
-    fun `repeated run-nows during one execution are coalesced into that execution`() = runTest {
+    fun `repeated run-nows during one execution share one follow-up`() = runTest {
         val runner = ParkingRunner()
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = hourly))
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the first run-now did not start")
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition, "the first run-now did not start")
         runner.started.await()
 
-        // Every one of them arrives while the execution is in flight: they are all satisfied
-        // by that execution, and none of them starts a second one.
+        val queued = engine.runNow("job")
+        assertEquals(JvmImmediateResult.QUEUED, queued.disposition)
         repeat(5) {
-            assertEquals(
-                JvmImmediateResult.ALREADY_RUNNING,
-                engine.runNow("job"),
-                "a run-now during an in-flight execution was not coalesced into it"
-            )
+            assertEquals(queued, engine.runNow("job"))
         }
+        assertEquals(1, runner.runs.get(), "the follow-up started while its predecessor was still running")
 
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()
 
-        assertEquals(1, runner.runs.get(), "the coalesced run-nows executed the worker more than once")
+        assertEquals(2, runner.runs.get(), "the coalesced run-nows must add exactly one execution")
     }
 
     @Test
@@ -523,7 +521,7 @@ class JvmConcurrencyTest {
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = hourly))
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the first run-now did not start")
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition, "the first run-now did not start")
         advanceTimeBy(1.minutes)
         runCurrent()
         assertEquals(1, runner.runs.get(), "the first run-now did not run the worker")
@@ -532,7 +530,7 @@ class JvmConcurrencyTest {
         // not a coalesced one.
         assertEquals(
             JvmImmediateResult.STARTED,
-            engine.runNow("job"),
+            engine.runNow("job").disposition,
             "a run-now after the execution finished was coalesced into the finished execution"
         )
         advanceTimeBy(1.minutes)
@@ -549,7 +547,7 @@ class JvmConcurrencyTest {
         // the recurring loop wakes up.
         engine.schedule(plan(schedule = hourly))
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"), "the run-now did not start")
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition, "the run-now did not start")
         runner.started.await()
 
         // The recurring loop wakes up while the run-now is still in flight. It has to wait:
@@ -580,7 +578,7 @@ class JvmConcurrencyTest {
             val racers = (1..8).map {
                 async(Dispatchers.Default) {
                     go.await()
-                    engine.runNow("job")
+                    engine.runNow("job").disposition
                 }
             }
             go.complete(Unit)
@@ -602,7 +600,7 @@ class JvmConcurrencyTest {
         val runner = ParkingRunner()
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = hourly))
-        engine.runNow("job")
+        engine.runNow("job").disposition
         runner.started.await()
 
         assertTrue(engine.cancel("job"), "the cancel of a registered task reported nothing")
@@ -755,7 +753,7 @@ class JvmConcurrencyTest {
                 val racers = listOf(
                     async(Dispatchers.Default) {
                         go.await()
-                        results.add(engine.runNow("job"))
+                        results.add(engine.runNow("job").disposition)
                     },
                     async(Dispatchers.Default) {
                         go.await()
@@ -865,7 +863,7 @@ class JvmConcurrencyTest {
         engine.schedule(plan(schedule = hourly))
         engine.cancel("job")
 
-        assertEquals(JvmImmediateResult.CANCELLED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.CANCELLED, engine.runNow("job").disposition)
 
         advanceTimeBy(2.hours + 1.minutes)
         runCurrent()
@@ -984,7 +982,7 @@ class JvmConcurrencyTest {
 
         assertEquals(
             JvmImmediateResult.CLOSED,
-            engine.runNow("job"),
+            engine.runNow("job").disposition,
             "an engine whose scope died started a run-now"
         )
         assertEquals(0, runner.runs.get(), "a run-now of a dead scope ran")
@@ -1069,7 +1067,7 @@ class JvmConcurrencyTest {
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
 
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job").disposition)
         assertEquals(1, runner.runs.get(), "the queued run-now started a second execution at once")
 
         runner.release.complete(Unit)
@@ -1089,7 +1087,7 @@ class JvmConcurrencyTest {
         repeat(5) {
             assertEquals(
                 JvmImmediateResult.QUEUED,
-                engine.runNow("job"),
+                engine.runNow("job").disposition,
                 "a run-now during a recurring execution was not queued behind it"
             )
         }
@@ -1109,7 +1107,7 @@ class JvmConcurrencyTest {
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
 
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job").disposition)
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()
@@ -1131,7 +1129,7 @@ class JvmConcurrencyTest {
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job").disposition)
 
         engine.cancel("job")
         runner.release.complete(Unit)
@@ -1147,7 +1145,8 @@ class JvmConcurrencyTest {
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        val queued = engine.runNow("job")
+        assertEquals(JvmImmediateResult.QUEUED, queued.disposition)
 
         // The replacement waits an hour, so only the stale worker can produce a run.
         engine.schedule(
@@ -1156,6 +1155,7 @@ class JvmConcurrencyTest {
                 policy = ExistingPolicy.REPLACE
             )
         )
+        assertEquals(ExecutionOutcome.Cancelled, engine.awaitOutcome(requireNotNull(queued.executionId)))
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()
@@ -1169,7 +1169,7 @@ class JvmConcurrencyTest {
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = JvmSchedule.Periodic(intervalMs = 3_600_000)))
         runner.started.await()
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job").disposition)
 
         engine.close()
         runner.release.complete(Unit)

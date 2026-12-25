@@ -300,11 +300,9 @@ The Core extraction removes `Constraints.exactAlarmIOSBehavior` and
 `BackendConfiguration.minFreeDiskSpaceBytes` from the portable contracts.
 Removing these settings changes the public constructor and property signatures
 and therefore breaks source and binary compatibility with the previous artifact.
-This facade migration requires a major release through the existing
-[release workflow](../../.github/workflows/release.yml) with `bump_type=major`.
-The repository version remains unchanged until the release workflow bumps it.
-The backend SPI major stays at 1 and its operation and lifecycle semantics are
-preserved. See the [migration notes](../../README.md#migration-from-350-to-the-core-split).
+This facade migration requires a major release; releases are produced from Conventional
+Commits by semantic-release (see [docs/releasing.md](../releasing.md)). The backend SPI major
+stays at 1 and its operation and lifecycle semantics are preserved. See the [migration notes](../../README.md#migration-from-350-to-the-core-split).
 
 Future incompatible changes to the SPI contract require a new SPI major. Additive capabilities
 and backward-compatible optional operations may be introduced without changing the major.

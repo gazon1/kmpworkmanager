@@ -225,8 +225,15 @@ internal object OverflowFileRegistry {
         }
     }
 
-    /** Separator between a chain id and its step/task suffix in a chain-step registry key. */
-    private const val CHAIN_STEP_KEY_SEPARATOR = "#"
+    /**
+     * Separator between the parts of a registry key: a chain id and its step, a task id and
+     * the id of one of its executions.
+     *
+     * A key that starts with the id of a task and this separator is found again by
+     * [consumeAndDeleteForChain], which is how the overflow file of an execution is deleted
+     * together with the other overflow files of its task.
+     */
+    internal const val KEY_SEPARATOR = "#"
 
     /**
      * The registry key a chain step's overflow file is registered under — stable and
@@ -239,7 +246,7 @@ internal object OverflowFileRegistry {
      * exact-alarm overflow files, not chain-step ones).
      */
     fun chainStepKey(chainId: String, stepIndex: Int, taskIndex: Int): String =
-        "$chainId$CHAIN_STEP_KEY_SEPARATOR$stepIndex$CHAIN_STEP_KEY_SEPARATOR$taskIndex"
+        "$chainId$KEY_SEPARATOR$stepIndex$KEY_SEPARATOR$taskIndex"
 
     /**
      * Consumes every registry entry belonging to [chainId] (i.e. every key produced by
@@ -257,7 +264,7 @@ internal object OverflowFileRegistry {
      */
     fun consumeAndDeleteForChain(context: Context, chainId: String): Int {
         migrateLegacyEntriesIfNeeded(context)
-        val encodedPrefix = encodeTaskIdForFilename("$chainId$CHAIN_STEP_KEY_SEPARATOR")
+        val encodedPrefix = encodeTaskIdForFilename("$chainId$KEY_SEPARATOR")
         val dir = registryDir(context)
         val matches = try {
             dir.listFiles { file -> file.name.startsWith(encodedPrefix) && file.name.endsWith(ENTRY_SUFFIX) }

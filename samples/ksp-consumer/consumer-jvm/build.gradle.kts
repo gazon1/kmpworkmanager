@@ -12,14 +12,15 @@ val backendVersion = providers.gradleProperty("backendVersion").orElse(
         content.lineSequence().first { it.startsWith("VERSION_NAME=") }.substringAfter('=')
     }
 )
+val backendGroup = providers.gradleProperty("backendGroup").getOrElse("dev.brewkits")
 
 dependencies {
     // The published Core artifact (SPI + shared contracts) and the annotations artifact.
-    implementation("dev.brewkits:kmpworkmanager-core:${backendVersion.get()}")
-    implementation("dev.brewkits:kmpworker-annotations:${backendVersion.get()}")
+    implementation("${backendGroup}:kmpworkmanager-core:${backendVersion.get()}")
+    implementation("${backendGroup}:kmpworker-annotations:${backendVersion.get()}")
 
     // The published KSP processor. It generates the portable worker factory.
-    ksp("dev.brewkits:kmpworker-ksp:${backendVersion.get()}")
+    ksp("${backendGroup}:kmpworker-ksp:${backendVersion.get()}")
 
     testImplementation(kotlin("test"))
 }

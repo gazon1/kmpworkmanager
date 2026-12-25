@@ -30,5 +30,11 @@ To point the sample at an already-published version instead:
 
 ```bash
 ./gradlew -p samples/ksp-consumer :consumer-jvm:test :consumer-android:test \
-  -PbackendVersion=4.0.0 -PbackendRepository=https://repo1.maven.org/maven2
+  -PbackendVersion=vX.Y.Z -PbackendGroup=com.github.gazon1.kmpworkmanager \
+  -PbackendRepository=https://jitpack.io
 ```
+
+`scripts/test-jitpack-consumer.sh` reuses this sample with exactly those properties so the
+published `kmpworker-annotations` and `kmpworker-ksp` artifacts are exercised through real KSP
+processing on both JVM and Android. The default group remains `dev.brewkits` for the local
+staging check in `scripts/test-ksp-consumer.sh`.

@@ -12,6 +12,8 @@ plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
+val backendGroup = providers.gradleProperty("backendGroup").getOrElse("dev.brewkits")
+
 dependencyResolutionManagement {
     repositories {
         exclusiveContent {
@@ -21,7 +23,7 @@ dependencyResolutionManagement {
                         .getOrElse("../../build/maven-central-staging"))
                 }
             }
-            filter { includeGroup("dev.brewkits") }
+            filter { includeGroup(backendGroup) }
         }
         mavenCentral()
         google()

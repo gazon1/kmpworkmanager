@@ -1,7 +1,43 @@
+public final class dev/brewkits/kmpworkmanager/testing/BackendContractSuite {
+	public static final field CLOSE_TIMEOUT_MS J
+	public static final field Companion Ldev/brewkits/kmpworkmanager/testing/BackendContractSuite$Companion;
+	public static final field FAILURE_MESSAGE Ljava/lang/String;
+	public static final field WORKER_KEY Ljava/lang/String;
+	public fun <init> (Ldev/brewkits/kmpworkmanager/testing/ContractSubject;)V
+	public final fun checkBlankIdIsRejected (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkCancelledExecutionIsReported (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkCancellingOneWaiterKeepsTheExecution (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkCloseCompletesWaiters (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkConcurrentWaitersShareTheOutcome (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkFailedExecutionIsReported (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkLaterExecutionDoesNotChangeAnEarlierOutcome (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkRepeatedRequestIsCoalesced (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkRunNowStartsAnIdleTask (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkUnknownExecutionIsUnknown (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun checkUnknownTaskIsRefused (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/BackendContractSuite$Companion {
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/testing/ContractSubject {
+	public abstract fun closeBackend (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun finishWorker (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun finishWorkerWith (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionOutcome;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun getScheduler ()Ldev/brewkits/kmpworkmanager/background/domain/BackgroundTaskScheduler;
+	public abstract fun registerIdleTask (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun startWorker-_VyaIrc (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/brewkits/kmpworkmanager/testing/ContractSubject$DefaultImpls {
+	public static fun finishWorker (Ldev/brewkits/kmpworkmanager/testing/ContractSubject;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
 public final class dev/brewkits/kmpworkmanager/testing/FakeBackgroundTaskScheduler : dev/brewkits/kmpworkmanager/background/domain/BackgroundTaskScheduler {
 	public fun <init> ()V
 	public fun <init> (Ldev/brewkits/kmpworkmanager/background/domain/ScheduleResult;)V
 	public synthetic fun <init> (Ldev/brewkits/kmpworkmanager/background/domain/ScheduleResult;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun beginWith (Ldev/brewkits/kmpworkmanager/background/domain/TaskRequest;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
 	public fun beginWith (Ljava/util/List;)Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;
 	public fun cancel (Ljava/lang/String;)V
@@ -11,6 +47,8 @@ public final class dev/brewkits/kmpworkmanager/testing/FakeBackgroundTaskSchedul
 	public fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun enqueue (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/TaskTrigger;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/Constraints;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;Ljava/util/Set;Ljava/lang/Long;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/background/domain/TaskChain;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExistingPolicy;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun finishExecution-fHrLeyY (Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionOutcome;)V
+	public static synthetic fun finishExecution-fHrLeyY$default (Ldev/brewkits/kmpworkmanager/testing/FakeBackgroundTaskScheduler;Ljava/lang/String;Ldev/brewkits/kmpworkmanager/background/domain/ExecutionOutcome;ILjava/lang/Object;)V
 	public fun flushPendingProgress ()V
 	public final fun getCancelAllCalled ()Z
 	public final fun getCancelledIds ()Ljava/util/List;
@@ -19,7 +57,9 @@ public final class dev/brewkits/kmpworkmanager/testing/FakeBackgroundTaskSchedul
 	public final fun getEnqueuedChains ()Ljava/util/List;
 	public final fun getEnqueuedTasks ()Ljava/util/List;
 	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun getExecutionOutcomes ()Ljava/util/Map;
 	public final fun getFlushCount ()I
+	public final fun getStartedExecutions ()Ljava/util/List;
 	public final fun hasCancelled (Ljava/lang/String;)Z
 	public final fun hasEnqueued (Ljava/lang/String;)Z
 	public final fun isPending (Ljava/lang/String;)Z
@@ -27,6 +67,7 @@ public final class dev/brewkits/kmpworkmanager/testing/FakeBackgroundTaskSchedul
 	public final fun pendingTaskCount ()I
 	public fun queryTasks (Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun reset ()V
+	public fun runNow (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 
 public final class dev/brewkits/kmpworkmanager/testing/FakeBackgroundTaskScheduler$EnqueuedChain {

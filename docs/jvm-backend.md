@@ -1,13 +1,19 @@
-# JVM backend (`dev.brewkits:kmpworkmanager-jvm`)
+# JVM backend (`com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm`)
 
 The in-process backend for JVM Desktop applications. It implements the published Core SPI v1
-(`PlatformBackend`) and depends on `dev.brewkits:kmpworkmanager-core` only.
+(`PlatformBackend`) and depends on `com.github.gazon1.kmpworkmanager:kmpworkmanager-core` only.
 
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")
 }
 ```
+
+> **A durable variant exists.** `kmpworker-jvm-durable` is a **separate, opt-in** artifact that
+> persists its registrations in a database the caller owns and reconciles them when the
+> application starts again. It implements the same SPI, it does not change this backend, and
+> its guarantees are its own - see [the durable JVM backend](jvm-durable-backend.md) and
+> [ADR-003](decisions/2026-12-24-durable-jvm-backend.md).
 
 ## In-process semantics
 
@@ -24,7 +30,7 @@ What the backend does guarantee, for as long as the process lives:
 | One loop per task identity | Recurring loops are keyed by task id; registering the same id again replaces the loop instead of adding a second one. |
 | `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an *active* task id does not reset its schedule. A task that succeeded, failed or was cancelled is not an active schedule any more - `KEEP` arms it again. |
 | `UPDATE` changes the payload | `ExistingPolicy.UPDATE` on an active task id changes the payload without resetting its timer. It applies to the runs that come next - never to the execution that is already running, and never to its retries. |
-| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A run-now asked for while a recurring execution is in flight is queued behind it; a run-now asked for while another run-now is in flight is satisfied by it. |
+| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. Requests during a running execution share one follow-up. |
 | One execution per task | A task id is never executed twice at the same time - not by two run-nows, not by a run-now next to the recurring loop, and not across a replacement. |
 | Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
 | Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
@@ -48,7 +54,9 @@ table: an absent capability means the operation is rejected with
 | `EXACT_TIME` | `BEST_EFFORT` | Runs at the requested instant while the process lives; no operating system wakes it. |
 | `WINDOWED` | `BEST_EFFORT` | Runs at the start of the window; the window end acts as the deadline. |
 | `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
-| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | One-time tasks start without waiting for a scheduler tick. |
+| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | `runNow()` can start a registered standalone task. |
+| `EXECUTION_OUTCOME_OBSERVATION` | `BEST_EFFORT` | The outcome of one execution can be awaited while the process lives; the outcomes are gone when it exits. |
+| `FOLLOW_UP_SCHEDULING` | `GUARANTEED` | Exactly one follow-up execution per task identity, started only after the running execution has physically exited. |
 | `TASK_TAGS` | `GUARANTEED` | Tags are held in memory for the lifetime of the process. |
 | `TASK_DEADLINE` | `BEST_EFFORT` | A task whose deadline passed is skipped instead of executed - a run-now does not start it either. |
 | `TASK_CANCELLATION` | `BEST_EFFORT` | Cancels the loop and requests cooperative cancellation of a running worker. |
@@ -170,19 +178,15 @@ What a caller sees:
 | Situation | What happens |
 | --- | --- |
 | The task is waiting for its next period | The worker runs at once. The recurring schedule is not touched. |
-| A **recurring** execution of the task is in flight | The request is **queued**: no second execution starts next to it, and the queued run starts as soon as the recurring execution is over. The call still succeeds. |
-| Several run-nows arrive during one recurring execution | They are coalesced into one queued run: the worker runs once more, after the recurring execution is over. |
-| A **run-now** of the task is in flight | The request is **coalesced** into that run: the worker runs once, and the running one satisfies the request. |
+| An immediate run is waiting to start | The request is **coalesced** into the same execution ID. |
+| An execution is running | The request is **queued**. Run-now requests during that execution share the ID of its one successor. |
 | The task was cancelled | The call is refused: a cancelled task stays cancelled. |
 | The deadline of the task has passed | The call is refused with `BackendResult.Rejected(DEADLINE_ALREADY_PASSED)`. |
 | The backend is closed | The call is refused with `BackendResult.Rejected(BACKEND_NOT_READY)`. |
 
-A run-now during a *recurring* execution is not satisfied by that execution: the recurring
-worker may already have read its data, and the request would be lost until the next period.
-The request is therefore queued - exactly one queued run, no matter how many run-nows arrive -
-and it starts as soon as the recurring execution is over. The queued run never runs next to the
-execution it was queued behind, and a cancellation, a replacement and a close drop it. Neither
-the interval nor the calendar boundary is moved by any of it.
+The follow-up starts after the running worker exits. Once it starts, it can have one
+successor of its own. Cancellation, replacement and backend close discard a pending
+follow-up. The original interval and calendar boundary still apply.
 
 The deadline of the task applies to a run-now as well: a task whose deadline has passed is stale
 work, and a run-now does not start it. The deadline is checked again right before the worker
@@ -193,6 +197,29 @@ The other side of the rule is a recurring execution that wakes up while a run-no
 flight: it waits for that run instead of running the worker a second time at the same moment.
 The wait shifts the cadence of that one execution - the next period is measured from its end
 - and it never produces a catch-up burst.
+
+## Execution identities
+
+Every execution the backend runs has a stable identity. The receipt of a run-now names it,
+and `awaitExecution(executionId)` waits for the terminal outcome of exactly that run:
+
+```kotlin
+val receipt = backend.runNow("sync")   // BackendResult.Success(RunNowReceipt)
+val executionId = receipt.value.executionId
+val outcome = backend.awaitExecution(executionId)   // BackendResult.Success(ExecutionOutcome)
+```
+
+The rules:
+
+- **The identity belongs to the run, not to the task.** One task runs many times; only the
+  execution identity says which run a waiter is waiting for.
+- **Several waiters share one answer.** Cancelling one waiter cancels that waiter only.
+- **An unknown identity answers with `ExecutionOutcome.Unknown`** instead of waiting
+  forever - never issued, or already pruned from the retention window.
+- **The outcomes live in the process.** They are gone when the JVM exits; a caller that
+  needs the outcome to survive a restart has to persist it itself. (On Android the
+  identity is the id of the WorkManager request, so a caller can reattach to an execution
+  after the process was recreated.)
 
 ## Time
 
@@ -225,8 +252,36 @@ backend's loops with it. The backend then refuses new work with
 `BackendResult.Rejected(BACKEND_NOT_READY)` instead of handing out a receipt for a task that
 can never run. The backend never cancels the caller's scope itself.
 
+## Consuming it locally
+
+The artifact is published as `dev.brewkits:kmpworkmanager-jvm`, and the JVM-specific variant
+as `dev.brewkits:kmpworkmanager-jvm-jvm`. Gradle selects the variant through the module
+metadata, so a consumer declares the *root* coordinate and Core comes in transitively:
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0")
+}
+```
+
+The local workflow needs no signing key and no Maven Central publication:
+
+```sh
+./gradlew verifyMavenStaging      # publishes into build/maven-central-staging
+```
+
+`build/maven-central-staging` is then a plain local Maven repository - point a consumer at it
+and use the version from `VERSION_NAME` in `gradle.properties`. The repository contains an
+isolated consumer that does exactly this, and the check it runs proves that the JVM variant
+was selected and that Core was resolved transitively. It needs a JDK only: no Android SDK and
+no Apple tooling. See [the sample](../samples/jvm-backend/README.md) for the step-by-step
+workflow.
+
 ## See also
 
+- [The durable JVM backend](jvm-durable-backend.md) - the opt-in backend that persists its
+  registrations in a caller-owned database.
 - [Module README](../kmpworker-jvm/README.md) - coordinates, usage, samples.
 - [Core SPI and runtime](../kmpworker-core/README.md) - the contract this backend implements.
 - [SPI ADR](decisions/2026-12-23-platform-backend-spi.md) - why the capability contract exists.
+- [JVM backend sample](../samples/jvm-backend/README.md) - the local Maven consumer workflow.

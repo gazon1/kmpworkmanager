@@ -620,7 +620,7 @@ class JvmRecurrenceTest {
         engine.schedule(plan(rule = RecurrenceRule.Daily(3, 0), zone = utc))
         runCurrent()
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition)
         runCurrent()
         assertEquals(1, runner.runs, "the run-now did not run the worker")
 
@@ -653,7 +653,7 @@ class JvmRecurrenceTest {
         assertEquals(1, runs, "the task did not run at its boundary")
 
         // The recurring run is still in flight: the run-now is queued behind it.
-        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job"))
+        assertEquals(JvmImmediateResult.QUEUED, engine.runNow("job").disposition)
         runCurrent()
         assertEquals(1, runs, "the queued run started next to the running one")
 

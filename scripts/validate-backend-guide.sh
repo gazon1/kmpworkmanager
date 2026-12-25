@@ -106,9 +106,9 @@ published = {
     "kmpworker-testing",
     "kmpworker-testing-android",
 }
-for coordinate in set(re.findall(r"dev\.brewkits:(kmpworkmanager[-\w]*|kmpworker[-\w]*)", text)):
+for coordinate in set(re.findall(r"(?:dev\.brewkits|com\.github\.gazon1\.kmpworkmanager):(kmpworkmanager[-\w]*|kmpworker[-\w]*)", text)):
     if coordinate not in published:
-        errors.append("the guide mentions the unpublished coordinate dev.brewkits:" + coordinate)
+        errors.append("the guide mentions the unpublished coordinate " + coordinate)
 
 # ── 4. the links ──────────────────────────────────────────────────────────────
 base = os.path.dirname(guide)

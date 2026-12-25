@@ -4,9 +4,9 @@
 
 # KMP WorkManager
 
-[![Maven Central](https://img.shields.io/maven-central/v/dev.brewkits/kmpworkmanager?color=7C3AED&label=Maven%20Central)](https://central.sonatype.com/artifact/dev.brewkits/kmpworkmanager)
+[![JitPack](https://jitpack.io/v/gazon1/kmpworkmanager.svg)](https://jitpack.io/#gazon1/kmpworkmanager)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.21-7C3AED?logo=kotlin&logoColor=white)](https://kotlinlang.org)
-[![CI](https://github.com/brewkits/kmpworkmanager/actions/workflows/build.yml/badge.svg)](https://github.com/brewkits/kmpworkmanager/actions/workflows/build.yml)
+[![CI](https://github.com/gazon1/kmpworkmanager/actions/workflows/build.yml/badge.svg)](https://github.com/gazon1/kmpworkmanager/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
 **Background task scheduling for Android and JVM Desktop.**
@@ -17,6 +17,27 @@
 
 ## Installation
 
+KMP WorkManager is published through [JitPack](https://jitpack.io/) from its immutable
+`vX.Y.Z` Git tags. Add the JitPack repository and use the coordinates below
+(the module list and the current release tag are also documented in
+[docs/releasing.md](docs/releasing.md)).
+
+```kotlin
+// settings.gradle.kts
+repositories {
+    mavenCentral()
+    google()
+    maven { url = uri("https://jitpack.io") }
+}
+```
+
+```kotlin
+dependencies {
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0") // JVM Desktop backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0") // Core only, for a custom backend
+}
+```
+
 Android and JVM Desktop are the supported first-party platforms. The Android artifact
 includes the existing WorkManager/AlarmManager implementation. JVM Desktop uses the new
 [Core SPI and runtime](kmpworker-core/README.md) together with the official
@@ -26,19 +47,33 @@ themselves.
 > **iOS support was removed in 4.0.0.** The last iOS-compatible release is **3.5.0**. See the
 > [4.0.0 migration guide](docs/MIGRATION_V4.0.0.md) for what was removed and how to migrate.
 
+The **durable** JVM backend is a separate, opt-in artifact: it persists its registrations in a
+database the caller owns and reconciles them when the application starts again.
+
 ```kotlin
 dependencies {
-    implementation("dev.brewkits:kmpworkmanager-jvm:4.0.0") // JVM Desktop backend (includes Core)
-    implementation("dev.brewkits:kmpworkmanager-core:4.0.0") // Core only, for a custom backend
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.0.0") // Durable JVM backend
+    implementation("org.xerial:sqlite-jdbc:3.55.0.0") // The consumer supplies the JDBC driver
 }
 ```
+
+> **Optional: Koin.** Koin is *not* a dependency of this library. It lives in its own
+> artifact, which is only pulled in when an application asks for it:
+>
+> ```kotlin
+> dependencies {
+>     implementation("dev.brewkits:kmpworkmanager-koin:4.0.0") // Optional Koin integration
+> }
+> ```
+>
+> See [the Koin integration guide](docs/koin-integration.md).
 
 ```kotlin
 // build.gradle.kts
 androidMain.dependencies {
-    implementation("dev.brewkits:kmpworkmanager:4.0.0")          // Android engine (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")          // Android engine (includes Core)
     // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
-    implementation("dev.brewkits:kmpworkmanager-http:4.0.0")     // Ktor 3 HTTP workers
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.0.0")     // Ktor 3 HTTP workers
 }
 ```
 
@@ -46,7 +81,7 @@ androidMain.dependencies {
 > longer depends on Ktor at all. The HTTP workers live in `kmpworkmanager-http`, which needs
 > **Ktor 3.1.x**. Because Ktor 2 and Ktor 3 share the same Maven coordinates and are
 > binary-incompatible, an app still on Ktor 2 cannot mix them — if your project is not yet on
-> Ktor 3, **pin `dev.brewkits:kmpworkmanager:2.5.1`** until you migrate. See
+> Ktor 3, pin the last Ktor 2-compatible release (`2.5.1`) until you migrate. See
 > [`docs/MIGRATION_V3.0.0.md`](docs/MIGRATION_V3.0.0.md).
 
 <details>
@@ -317,12 +352,29 @@ without an Android SDK and without Apple tooling. It is documented as
 [in-process only](docs/jvm-backend.md) - it does not claim OS-managed background transfer
 or process-death survival.
 
+**A durable JVM backend.** `kmpworker-jvm-durable` is the opt-in counterpart: it keeps the
+registrations in a database the **caller** owns, so a schedule survives the process. It is
+**at-least-once, never exactly-once**, it supports **one backend owner per database**, and it
+does not claim OS boot recovery. See [the durable JVM backend](docs/jvm-durable-backend.md)
+and [ADR-003](docs/decisions/2026-12-24-durable-jvm-backend.md).
+
 **Compose Desktop sample.** The sample app now has a `jvm()` target that runs against the
 JVM backend, next to the existing Android app target.
 
 **HTTP workers on the JVM.** `kmpworker-http` publishes a JVM variant with a supported
 Ktor engine; the common worker semantics (streaming, checksums, cancellation, partial-file
 policy) are unchanged.
+
+**Run-now requests and execution observation.** `runNow()` starts a registered task
+right now - without touching its schedule - and `awaitExecution()` waits for the outcome of
+one particular run of it. The contract is the same on Android and on the JVM backend: a
+request during any running execution shares the one pending follow-up of the task.
+The follow-up starts after the running execution exits. See the
+[API reference](docs/api-reference.md#run-now-requests-and-execution-observation-v400).
+
+**An optional Koin integration.** `kmpworkmanager-koin` resolves workers from a Koin
+instance you pass in - no global container, no DI framework in Core. See the
+[Koin integration guide](docs/koin-integration.md).
 
 **A platform boundary guard.** `./gradlew verifySupportedPlatforms` fails the build when an
 Apple or Kotlin/Native dependency leaks into the supported artifacts. It inspects the
@@ -388,7 +440,13 @@ the JVM consumer and Android unit tests.
 scripts/test-core-consumer.sh
 scripts/test-jvm-backend-consumer.sh
 scripts/test-ksp-consumer.sh
+JITPACK_VERSION=<tag> scripts/test-jitpack-consumer.sh
 ```
+
+The JitPack consumer verification resolves all nine published coordinates, main/test classpaths
+and KMP variants, plus real KSP processing on JVM and Android. `scripts/test-release-policy.sh`
+also covers commitlint behavior; CI enforces PR commit messages and PR titles through the
+existing `@commitlint/cli`/`@commitlint/config-conventional` configuration from `package.json`.
 
 The test inventory below describes the current 4.0.0 layout. Every source set listed
 runs on Linux CI - there is no simulator-only or Apple-only test set any more.
@@ -401,6 +459,7 @@ runs on Linux CI - there is no simulator-only or Apple-only test set any more.
 | `kmpworker` androidInstrumentedTest | device / emulator |
 | `kmpworker-http` commonTest / jvmTest | JVM |
 | `kmpworker-jvm` jvmTest | JVM |
+| `kmpworker-jvm-durable` test | JVM (own SQLite file, child processes) |
 | `kmpworker-ksp` test | JVM |
 | `kmpworker-testing-android` commonTest | JVM |
 | `kmpworker-testing` test (conformance suite) | JVM |
@@ -428,7 +487,7 @@ depending on `kmpworker-testing` and using `FakeBackgroundTaskScheduler`:
 
 ```kotlin
 commonTest.dependencies {
-    implementation("dev.brewkits:kmpworker-testing:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworker-testing:v4.0.0")
 }
 ```
 
@@ -452,8 +511,11 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Platform Setup](docs/platform-setup.md) | Android & JVM Desktop configuration |
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
+| [Koin Integration](docs/koin-integration.md) | Optional Koin adapter - Koin stays out of every other artifact |
+| [Durable JVM Backend](docs/jvm-durable-backend.md) | Opt-in durable JVM backend: [capability table](docs/jvm-durable-backend.md) and [sample](samples/jvm-durable-backend/README.md) |
 | [Backend Developer Guide](docs/backend-developer-guide.md) | How to implement, test and publish your own backend: artifacts, SPI, capability semantics, conformance suite, troubleshooting |
 | [CI](docs/ci.md) | The CI matrix, the required status checks and their local equivalents |
+| [Releasing](docs/releasing.md) | JitPack distribution, semantic-release, Conventional Commits, JitPack build logs and recovery |
 | [KSP Consumer Sample](samples/ksp-consumer/README.md) | Published KSP processor against a standalone consumer (JVM + Android) |
 | [Future iOS Backend Guide](docs/future-backends/ios-backend-guide.md) | How an independent iOS backend would integrate with the Core SPI (not a supported platform) |
 | [API Reference](docs/api-reference.md) | Full public API |
@@ -486,7 +548,8 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 scripts/test-core-consumer.sh
 ```
 
-Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/).
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/); releases,
+tags and `CHANGELOG.md` are produced by semantic-release. See [docs/releasing.md](docs/releasing.md).
 
 ---
 
@@ -498,6 +561,6 @@ Apache 2.0. See [LICENSE](LICENSE).
 
 <div align="center">
 
-[GitHub](https://github.com/brewkits/kmpworkmanager) · [Maven Central](https://central.sonatype.com/artifact/dev.brewkits/kmpworkmanager) · [Issues](https://github.com/brewkits/kmpworkmanager/issues)
+[GitHub](https://github.com/gazon1/kmpworkmanager) · [JitPack](https://jitpack.io/#gazon1/kmpworkmanager) · [Issues](https://github.com/gazon1/kmpworkmanager/issues)
 
 </div>

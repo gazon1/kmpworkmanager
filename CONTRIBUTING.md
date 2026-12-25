@@ -22,8 +22,8 @@ cd kmpworkmanager
 
 ### 3. Workflow
 1. **Branch**: Create a branch from `main` (e.g., `fix/timeout-hang`).
-2. **Commit**: Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat: add battery guard`).
-3. **Test**: Run `./gradlew :kmpworker-core:build :kmpworker:allTests` before pushing. We aim for 100% coverage on critical scheduling paths.
+2. **Commit**: Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat: add battery guard`, `fix: correct retry backoff`, `feat!: ...` / `BREAKING CHANGE:` for a major release). Releases, tags, `CHANGELOG.md` and the synchronized `VERSION_NAME`/README coordinates are produced by semantic-release; do not bump the version or create tags by hand. See [docs/releasing.md](docs/releasing.md).
+3. **Test**: Run `./gradlew :kmpworker-core:build :kmpworker:allTests` before pushing. We aim for 100% coverage on critical scheduling paths. Release-tooling changes also run `npm ci && scripts/test-release-policy.sh`.
 4. **PR**: Open a Pull Request. Ensure your code follows the [Kotlin Coding Conventions](https://kotlinlang.org/docs/coding-conventions.html).
 
 ---

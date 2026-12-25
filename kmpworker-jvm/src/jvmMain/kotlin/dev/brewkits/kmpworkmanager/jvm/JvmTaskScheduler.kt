@@ -2,17 +2,25 @@ package dev.brewkits.kmpworkmanager.jvm
 
 import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
 import dev.brewkits.kmpworkmanager.backend.BackendOperations
+import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
+import dev.brewkits.kmpworkmanager.backend.UnsupportedBackendCapabilityException
+import dev.brewkits.kmpworkmanager.backend.toRunNowOutcome
+import dev.brewkits.kmpworkmanager.backend.validateChainPolicy
+import dev.brewkits.kmpworkmanager.backend.valueOrThrow
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
 import dev.brewkits.kmpworkmanager.background.domain.QueriedTask
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ScheduleResult
 import dev.brewkits.kmpworkmanager.background.domain.TaskChain
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
@@ -95,6 +103,34 @@ class JvmTaskScheduler(
         report(operations.cancel(id), "cancel '$id'")
     }
 
+    /**
+     * Runs a registered task right now, without touching its schedule.
+     *
+     * The contract is the portable one: an idle task starts, an immediate run that is already
+     * in flight satisfies the request, and a scheduled execution that is in flight gets the
+     * one pending follow-up of the task. The outcome names the execution that satisfies the
+     * request, so the caller can await *that* execution with [awaitExecution].
+     */
+    override suspend fun runNow(id: String): RunNowOutcome =
+        operations.runNow(BackendRunNowRequest(id)).toRunNowOutcome()
+
+    /**
+     * Awaits the outcome of one execution.
+     *
+     * The outcomes of the JVM backend live in the process: they are gone when it exits. An
+     * execution id the backend never issued - or one whose outcome was already pruned - comes
+     * back as [ExecutionOutcome.Unknown] instead of waiting forever.
+     */
+    override suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome =
+        when (val result = operations.awaitExecution(executionId)) {
+            is BackendResult.Success -> result.value
+            is BackendResult.Unsupported -> throw UnsupportedBackendCapabilityException(
+                result.capability, result.message
+            )
+            is BackendResult.Rejected -> ExecutionOutcome.Unknown
+            is BackendResult.Failure -> throw result.cause
+        }
+
     override fun cancelAll() {
         report(operations.cancelAll(), "cancelAll()")
     }
@@ -112,6 +148,7 @@ class JvmTaskScheduler(
     override fun beginWith(tasks: List<TaskRequest>): TaskChain = TaskChain(this, tasks)
 
     override suspend fun enqueueChain(chain: TaskChain, id: String?, policy: ExistingPolicy) {
+        validateChainPolicy(policy)?.valueOrThrow()
         val steps = chain.getSteps()
         val chainId = id ?: steps.firstOrNull()?.firstOrNull()?.let { "chain-${it.workerClassName}" } ?: "chain"
         report(
@@ -189,7 +226,11 @@ class JvmTaskScheduler(
         RejectionReason.INVALID_REQUEST,
         RejectionReason.OS_POLICY,
         RejectionReason.STORAGE_UNAVAILABLE,
-        RejectionReason.BACKEND_NOT_READY -> ScheduleResult.REJECTED_OS_POLICY
+        RejectionReason.BACKEND_NOT_READY,
+        RejectionReason.UNKNOWN_TASK,
+        // The work item is running: the request was not applied, and reporting a success
+        // would be a lie. The scheduler SPI has no finer vocabulary for it.
+        RejectionReason.WORK_ITEM_CURRENTLY_EXECUTING -> ScheduleResult.REJECTED_OS_POLICY
     }
 }
 

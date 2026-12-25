@@ -1,11 +1,11 @@
 # KMP WorkManager Android Facade
 
-[![Maven Central](https://img.shields.io/maven-central/v/dev.brewkits/kmpworkmanager?label=Maven%20Central)](https://central.sonatype.com/artifact/dev.brewkits/kmpworkmanager)
+[![JitPack](https://jitpack.io/v/gazon1/kmpworkmanager.svg)](https://jitpack.io/#gazon1/kmpworkmanager)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Kotlin](https://img.shields.io/badge/kotlin-2.1.21-blue.svg?logo=kotlin)](http://kotlinlang.org)
 [![Platform](https://img.shields.io/badge/platform-android-lightgrey)](https://kotlinlang.org/docs/multiplatform.html)
 
-The Android compatibility artifact (`dev.brewkits:kmpworkmanager`) provides
+The Android compatibility artifact (`com.github.gazon1.kmpworkmanager:kmpworkmanager`) provides
 WorkManager and AlarmManager integration and exposes the portable
 [Core SPI and runtime](../kmpworker-core/README.md) transitively.
 Android and JVM Desktop are the supported first-party platforms; JVM backend
@@ -83,7 +83,7 @@ KmpWorkManager.initialize(
 
 ```kotlin
 commonMain.dependencies {
-    implementation("dev.brewkits:kmpworkmanager:4.0.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.0.0")
 }
 ```
 
@@ -91,10 +91,10 @@ commonMain.dependencies {
 
 ```toml
 [versions]
-kmpworkmanager = "4.0.0"
+kmpworkmanager = "v4.0.0"
 
 [libraries]
-kmpworkmanager = { module = "dev.brewkits:kmpworkmanager", version.ref = "kmpworkmanager" }
+kmpworkmanager = { module = "com.github.gazon1.kmpworkmanager:kmpworkmanager", version.ref = "kmpworkmanager" }
 ```
 
 ## Quick Start
@@ -362,7 +362,7 @@ Logger.setCustomLogger(null)                // restores Logcat
 
 The original `Throwable` is passed through to `CustomLogger.log` (not a pre-stringified stack trace).
 
-**Platform output.** The facade is platform-neutral: it lives in Core (`dev.brewkits:kmpworkmanager-core`) and publishes every record to the sink supplied by the host artifact — `dev.brewkits.kmpworkmanager.utils.PlatformLogSink`, discovered through `java.util.ServiceLoader`. Core therefore pulls in no platform SDK, and the host decides where the text ends up.
+**Platform output.** The facade is platform-neutral: it lives in Core (`com.github.gazon1.kmpworkmanager:kmpworkmanager-core`) and publishes every record to the sink supplied by the host artifact — `dev.brewkits.kmpworkmanager.utils.PlatformLogSink`, discovered through `java.util.ServiceLoader`. Core therefore pulls in no platform SDK, and the host decides where the text ends up.
 
 On Android the facade registers a sink that writes to Logcat: the caller's tag becomes the Logcat tag, the message text is passed through unchanged, and the original `Throwable` is handed to `android.util.Log` as a throwable. `%`, `%@`, and `%s` in caller-supplied messages are therefore emitted literally and are never interpreted as format specifiers. When no host sink is present (Core used on its own, e.g. on the JVM), records go to stdout.
 

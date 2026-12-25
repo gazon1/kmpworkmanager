@@ -1,13 +1,13 @@
 # KMP WorkManager backend conformance suite
 
 The reusable, capability-aware conformance suite of the public Core/SPI contract. It is
-published as `dev.brewkits:kmpworkmanager-testing` and depends on
-`dev.brewkits:kmpworkmanager-core` only - no Android facade, no internal Core declaration, no
+published as `com.github.gazon1.kmpworkmanager:kmpworkmanager-testing` and depends on
+`com.github.gazon1.kmpworkmanager:kmpworkmanager-core` only - no Android facade, no internal Core declaration, no
 friend path and no repository source path.
 
 ```kotlin
 dependencies {
-    testImplementation("dev.brewkits:kmpworkmanager-testing:4.0.0")
+    testImplementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-testing:v4.0.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 ```
@@ -34,6 +34,28 @@ consumer discovers them - no custom runner, no reflection, no test service.
 
 The suite is deterministic: it drives the backends with the virtual time of
 `kotlinx-coroutines-test` and waits for explicit signals instead of sleeping.
+
+## The durable profile
+
+A backend whose registrations outlive the process cannot be checked by the in-process groups
+alone: the guarantee "the work survives the restart" needs a second backend over the same
+storage. Such a backend implements the durable seam of the suite:
+
+```kotlin
+class MyDurableConformanceTest : BackendConformanceTest() {
+    override fun createBackend(scope: CoroutineScope): PlatformBackend = MyBackend(dataSource)
+
+    override fun durableProfile(): DurableConformanceProfile = object : DurableConformanceProfile {
+        override fun open(scope: CoroutineScope): PlatformBackend = MyBackend(dataSource)
+        override fun reopen(scope: CoroutineScope): PlatformBackend = MyBackend(dataSource)
+    }
+}
+```
+
+The suite then closes the backend, opens a second one against the same storage and checks that
+the pending work item runs. The run is reported in the **durable profile**: the coverage of a
+group depends on it, so the guarantee an in-process backend cannot express is checked instead
+of reported as *not covered*.
 
 ## The report
 

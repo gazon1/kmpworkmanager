@@ -133,6 +133,7 @@ val expectedMavenArtifacts = listOf(
     "kmpworkmanager-core-jvm",
     "kmpworkmanager-jvm",
     "kmpworkmanager-jvm-jvm",
+    "kmpworkmanager-jvm-durable",
     "kmpworkmanager",
     "kmpworkmanager-android",
     "kmpworkmanager-http",
@@ -145,6 +146,9 @@ val expectedMavenArtifacts = listOf(
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-testing-jvm",
+    "kmpworkmanager-koin",
+    "kmpworkmanager-koin-android",
+    "kmpworkmanager-koin-jvm",
     "kmpworkmanager-testing",
 )
 
@@ -636,6 +640,384 @@ val verifyJvmBackendPublication by tasks.registering {
     }
 }
 
+// The isolated consumer check for the JVM backend (issue 62).
+//
+// The publication checks above look at the staged *files*. This task proves what an
+// independent consumer actually gets: a separate Gradle build that declares
+// `dev.brewkits:kmpworkmanager-jvm:<VERSION_NAME>` as an ordinary external dependency,
+// resolves it from the staging repository, selects the JVM variant through the module
+// metadata and compiles against the public API with Core resolved transitively.
+//
+// The fixture is a build of its own (`samples/jvm-backend`): it never sees a `project(...)`
+// dependency, a composite build or an unpublished project output, and it needs neither the
+// Android SDK nor Apple tooling.
+val verifyJvmBackendConsumer by tasks.registering(GradleBuild::class) {
+    group = "publishing"
+    description = "Compile and run an isolated consumer against the staged JVM backend."
+
+    dependsOn(":kmpworker-core:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val stagingDir = layout.buildDirectory.dir("maven-central-staging")
+
+    dir = layout.projectDirectory.dir("samples/jvm-backend").asFile
+    tasks = listOf("clean", "test", "verifyPublishedJvmVariant")
+    startParameter.projectProperties = startParameter.projectProperties + mapOf(
+        "backendVersion" to versionName,
+        "backendRepository" to stagingDir.get().asFile.absolutePath
+    )
+}
+
+// The Koin integration is optional, and optional has to mean optional: Koin may appear in
+// the publication of the integration artifact and in nothing else. Core, the Android facade
+// and the JVM backend must stay usable by an application that has no DI container at all.
+val koinArtifacts = setOf("kmpworkmanager-koin", "kmpworkmanager-koin-jvm", "kmpworkmanager-koin-android")
+val stagedPublicationProjects = listOf(
+    ":kmpworker-core", ":kmpworker", ":kmpworker-jvm", ":kmpworker-http", ":kmpworker-annotations",
+    ":kmpworker-ksp", ":kmpworker-testing", ":kmpworker-testing-android", ":kmpworker-koin",
+    ":kmpworker-jvm-durable"
+)
+val koinVerificationVersion = (rootProject.findProperty("VERSION_NAME") as? String)
+    ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+val koinVerificationStaging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+
+// Remove the files the verifier requires before the existing publishers run. A publisher
+// that stops producing module metadata must fail verification even with a warm staging tree.
+val cleanKoinVerificationMetadata by tasks.registering(Delete::class) {
+    delete(koinVerificationStaging.map { repository ->
+        expectedMavenArtifacts.flatMap { artifact ->
+            listOf("pom", "module").map { extension ->
+                repository.file("$artifact/$koinVerificationVersion/$artifact-$koinVerificationVersion.$extension")
+            }
+        }
+    })
+}
+
+subprojects {
+    tasks.withType<org.gradle.api.publish.maven.tasks.AbstractPublishToMaven>()
+        .configureEach { mustRunAfter(cleanKoinVerificationMetadata) }
+}
+
+fun verifyKoinArtifacts(repository: File, versionName: String) {
+    val koinCore = "io.insert-koin" to "koin-core"
+    fun leaksKoin(dependency: Pair<String, String>): Boolean =
+        dependency.first == koinCore.first || (dependency.first == "dev.brewkits" && dependency.second in koinArtifacts)
+
+    fun checkIsolation(location: String, dependencies: List<Pair<String, String>>) {
+        check(dependencies.none(::leaksKoin)) { "Koin leaked into $location: $dependencies" }
+    }
+
+    expectedMavenArtifacts.forEach { artifact ->
+        val base = File(repository, "$artifact/$versionName/$artifact-$versionName")
+        val pom = File(base.path + ".pom")
+        val metadata = File(base.path + ".module")
+        check(pom.isFile) { "Missing POM for $artifact at $pom" }
+        check(metadata.isFile) { "Missing Gradle module metadata for $artifact at $metadata" }
+        val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pom)
+        val root = xml.documentElement
+        check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
+            "Wrong groupId in the POM of $artifact"
+        }
+        check(root.getElementsByTagName("artifactId").item(0).textContent == artifact) {
+            "Wrong artifactId in the POM of $artifact"
+        }
+        val deps = root.getElementsByTagName("dependency")
+        val declared = (0 until deps.length).map { index ->
+            val dep = deps.item(index) as org.w3c.dom.Element
+            dep.getElementsByTagName("groupId").item(0).textContent to
+                dep.getElementsByTagName("artifactId").item(0).textContent
+        }
+        val optional = artifact in koinArtifacts
+        if (optional) {
+            val koinCoreJvm = koinCore.first to "koin-core-jvm"
+            check(koinCore in declared || koinCoreJvm in declared) {
+                "The POM of $artifact must depend on Koin, found $declared"
+            }
+            check(declared.all { it.first in setOf(koinCore.first, "dev.brewkits", "org.jetbrains.kotlin") }) {
+                "$artifact must depend on Koin, Core and the Kotlin runtime only, found $declared"
+            }
+        } else {
+            checkIsolation(pom.name, declared)
+        }
+
+        val model = groovy.json.JsonSlurper().parse(metadata) as Map<*, *>
+        val variants = model["variants"] as? List<*>
+        check(!variants.isNullOrEmpty()) { "No published variants in $metadata" }
+        var koinLibraries = 0
+        for (entry in variants) {
+            val variant = entry as Map<*, *>
+            val location = "${metadata.name} variant ${variant["name"]}"
+            fun coordinates(value: Any?): Pair<String, String> {
+                val reference = value as Map<*, *>
+                return reference["group"].toString() to reference["module"].toString()
+            }
+            val dependencies = (variant["dependencies"] as? List<*>).orEmpty().map(::coordinates)
+            val constraints = (variant["dependencyConstraints"] as? List<*>).orEmpty().map(::coordinates)
+            val redirect = variant["available-at"]?.let(::coordinates)
+            if (!optional) {
+                checkIsolation(location, dependencies + constraints + listOfNotNull(redirect))
+            } else if (redirect != null) {
+                check(redirect.first == "dev.brewkits" && redirect.second in koinArtifacts) {
+                    "$location must redirect to a Koin integration artifact, found $redirect"
+                }
+            } else if ((variant["attributes"] as? Map<*, *>)?.get("org.gradle.category") == "library") {
+                check(koinCore in dependencies) { "$location must depend on Koin, found $dependencies" }
+                koinLibraries++
+            }
+        }
+        check(!optional || koinLibraries > 0) { "No library variant in ${metadata.name} declares Koin" }
+    }
+}
+
+val verifyKoinPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify Koin isolation in the staged POMs and Gradle module metadata."
+    dependsOn(cleanKoinVerificationMetadata)
+    dependsOn(stagedPublicationProjects.map { "$it:publishAllPublicationsToMavenCentralLocalRepository" })
+    doLast {
+        verifyKoinArtifacts(koinVerificationStaging.get().asFile, koinVerificationVersion)
+    }
+}
+
+val verifyKoinPublicationSelfTest by tasks.registering {
+    group = "verification"
+    description = "Exercise Koin publication verification on isolated metadata fixtures."
+    dependsOn(verifyKoinPublication)
+    val versionName = koinVerificationVersion
+
+    doLast {
+        val pristine = koinVerificationStaging.get().asFile
+        verifyKoinArtifacts(pristine, versionName)
+        logger.lifecycle("Accepted the healthy optional Koin publication")
+
+        data class Scenario(val artifact: String, val message: String, val corrupt: (File) -> Unit)
+
+        val scenarios = listOf(
+            Scenario("kmpworkmanager-jvm-jvm", "Koin leaked") { metadata ->
+                val model = groovy.json.JsonSlurper().parse(metadata) as Map<*, *>
+                @Suppress("UNCHECKED_CAST")
+                val variants = model["variants"] as List<MutableMap<String, Any?>>
+                val runtime = variants.first { it["name"] == "jvmRuntimeElements-published" }
+                val dependencies = runtime["dependencies"] as List<*>
+                runtime["dependencies"] = dependencies + mapOf(
+                    "group" to "io.insert-koin",
+                    "module" to "koin-core",
+                    "version" to mapOf("requires" to "4.0.0")
+                )
+                metadata.writeText(groovy.json.JsonOutput.toJson(model))
+            },
+            Scenario("kmpworkmanager-koin-android", "must depend on Koin") { metadata ->
+                val model = groovy.json.JsonSlurper().parse(metadata) as Map<*, *>
+                @Suppress("UNCHECKED_CAST")
+                val variants = model["variants"] as List<MutableMap<String, Any?>>
+                variants.forEach { variant ->
+                    val dependencies = variant["dependencies"] as? List<*> ?: return@forEach
+                    variant["dependencies"] = dependencies.filterNot { (it as Map<*, *>)["group"] == "io.insert-koin" }
+                }
+                metadata.writeText(groovy.json.JsonOutput.toJson(model))
+            },
+            Scenario("kmpworkmanager-core-jvm", "Missing Gradle module metadata") { metadata ->
+                check(metadata.delete()) { "Could not prepare the missing metadata fixture" }
+            }
+        )
+        val missed = mutableListOf<String>()
+        scenarios.forEach { scenario ->
+            val fixture = temporaryDir.resolve(scenario.artifact)
+            fixture.deleteRecursively()
+            pristine.walkTopDown().filter { it.isFile && it.extension in setOf("pom", "module") }
+                .forEach { it.copyTo(File(fixture, it.relativeTo(pristine).path)) }
+            scenario.corrupt(File(fixture, "${scenario.artifact}/$versionName/${scenario.artifact}-$versionName.module"))
+            val failure = runCatching { verifyKoinArtifacts(fixture, versionName) }.exceptionOrNull()
+            if (failure == null) {
+                missed += scenario.artifact
+                logger.lifecycle("Incorrectly accepted broken metadata for " + scenario.artifact)
+            } else {
+                check(failure is IllegalStateException && failure.message.orEmpty().contains(scenario.message)) {
+                    "Rejected ${scenario.artifact} for the wrong reason: " + failure.message
+                }
+                logger.lifecycle("Rejected broken metadata for " + scenario.artifact + ": " + failure.message)
+            }
+        }
+        check(missed.isEmpty()) { "Koin publication check accepted broken metadata: " + missed.joinToString() }
+    }
+}
+
+// ── The durable JVM backend publication ─────────────────────────────────────────────────────
+//
+// The durable backend is a plain JVM artifact: one publication, one POM, one module metadata
+// file. Two things have to be true about it, and both of them are checked against the staged
+// publication - not against the build script, because the build script is exactly the thing
+// that could drift:
+//
+//   - the scheduler engine is a **runtime** dependency and never a compile dependency: a
+//     consumer that compiles against the artifact must not see a type of the engine;
+//   - the artifact does not contain a single class of the engine: the engine is used, not
+//     shaded.
+private fun verifyDurableBackendArtifacts(staging: File, versionName: String) {
+    val artifact = "kmpworkmanager-jvm-durable"
+    val directory = File(staging, artifact + "/" + versionName)
+    check(directory.isDirectory) { "Missing staged publication for " + artifact }
+    val base = artifact + "-" + versionName
+
+    val pom = File(directory, base + ".pom")
+    check(pom.isFile) { "Missing POM for " + artifact }
+    val xml = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        .newDocumentBuilder().parse(pom)
+    val root = xml.documentElement
+    check(root.getElementsByTagName("groupId").item(0).textContent == "dev.brewkits") {
+        "Wrong groupId in the POM of " + artifact
+    }
+    check(root.getElementsByTagName("artifactId").item(0).textContent == artifact) {
+        "Wrong artifactId in the POM of " + artifact
+    }
+    check(root.getElementsByTagName("version").item(0).textContent == versionName) {
+        "Wrong version in the POM of " + artifact
+    }
+    val deps = root.getElementsByTagName("dependency")
+    val declared = (0 until deps.length).map { index ->
+        val dep = deps.item(index) as org.w3c.dom.Element
+        Triple(
+            dep.getElementsByTagName("groupId").item(0).textContent,
+            dep.getElementsByTagName("artifactId").item(0).textContent,
+            dep.getElementsByTagName("scope").item(0)?.textContent ?: "compile"
+        )
+    }
+    // The JVM backend is published twice - the root publication and the JVM variant - and the
+    // dependency of a project resolves to the variant a JVM consumer gets: either name is fine,
+    // as long as it is the JVM backend and not the Android facade.
+    check(declared.any { it.first == "dev.brewkits" && it.second.startsWith("kmpworkmanager-jvm") }) {
+        artifact + " must depend on the JVM backend, found " + declared
+    }
+    check(declared.none { it.first == "dev.brewkits" && it.second == "kmpworkmanager" }) {
+        artifact + " must not depend on the Android facade, found " + declared
+    }
+    val engine = declared.filter { it.first == "com.github.kagkarlsson" }
+    check(engine.isNotEmpty()) {
+        artifact + " must declare the scheduler engine as a dependency, found " + declared
+    }
+    check(engine.all { it.third == "runtime" }) {
+        "The scheduler engine must be a runtime dependency of " + artifact +
+            " - a consumer must not compile against a type of the engine, found " + engine
+    }
+    check(File(directory, base + "-sources.jar").isFile) {
+        "Missing sources JAR for " + artifact
+    }
+    check(File(directory, base + "-javadoc.jar").isFile) {
+        "Missing javadoc JAR for " + artifact
+    }
+
+    // The artifact must not contain a class of the engine: the engine is used, not shaded.
+    val jar = File(directory, base + ".jar")
+    check(jar.isFile) { "Missing JAR for " + artifact }
+    java.util.zip.ZipFile(jar).use { zip ->
+        val engineClasses = zip.entries().asSequence()
+            .map { it.name }
+            .filter { it.startsWith("com/github/kagkarlsson/") }
+            .toList()
+        check(engineClasses.isEmpty()) {
+            "The published artifact of " + artifact + " contains " + engineClasses.size +
+                " class(es) of the scheduler engine"
+        }
+    }
+}
+
+val verifyDurableBackendPublicationSelfTest by tasks.registering {
+    group = "verification"
+    description = "Prove that the durable backend publication check rejects a broken publication."
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    val scratch = layout.buildDirectory.dir("maven-central-staging-selftest-durable")
+
+    doLast {
+        val pristine = staging.get().asFile
+        // The healthy publication must pass.
+        verifyDurableBackendArtifacts(pristine, versionName)
+
+        fun copyDirectory(source: File, target: File) {
+            source.walkTopDown().forEach { file ->
+                val destination = File(target, file.relativeTo(source).path)
+                if (file.isDirectory) {
+                    destination.mkdirs()
+                } else {
+                    destination.parentFile.mkdirs()
+                    file.copyTo(destination, overwrite = true)
+                }
+            }
+        }
+
+        data class Scenario(
+            val name: String,
+            val corrupt: (File) -> Unit,
+            val expectedMessage: String
+        )
+
+        val pomName = "kmpworkmanager-jvm-durable/" + versionName +
+            "/kmpworkmanager-jvm-durable-" + versionName + ".pom"
+
+        val scenarios = listOf(
+            Scenario(
+                name = "the durable artifact publishes under a wrong artifactId",
+                corrupt = { root ->
+                    val pom = File(root, pomName)
+                    pom.writeText(
+                        pom.readText().replace(
+                            "<artifactId>kmpworkmanager-jvm-durable</artifactId>",
+                            "<artifactId>kmpworkmanager-jvm-durable-typo</artifactId>"
+                        )
+                    )
+                },
+                expectedMessage = "Wrong artifactId in the POM of kmpworkmanager-jvm-durable"
+            ),
+            Scenario(
+                name = "the scheduler engine is a compile dependency",
+                corrupt = { root ->
+                    val pom = File(root, pomName)
+                    pom.writeText(pom.readText().replace("<scope>runtime</scope>", "<scope>compile</scope>"))
+                },
+                expectedMessage = "The scheduler engine must be a runtime dependency"
+            )
+        )
+
+        scenarios.forEach { scenario ->
+            val corrupted = File(scratch.get().asFile, scenario.name.replace(" ", "-"))
+            corrupted.deleteRecursively()
+            copyDirectory(pristine, corrupted)
+            scenario.corrupt(corrupted)
+            val failure = try {
+                verifyDurableBackendArtifacts(corrupted, versionName)
+                null
+            } catch (failure: IllegalStateException) {
+                failure
+            }
+            check(failure != null) {
+                "The publication check accepted a broken publication: " + scenario.name
+            }
+            check(failure!!.message!!.contains(scenario.expectedMessage)) {
+                "The publication check rejected " + scenario.name +
+                    " for the wrong reason: " + failure.message
+            }
+            logger.lifecycle("Rejected as expected: " + scenario.name)
+        }
+    }
+}
+
+val verifyDurableBackendPublication by tasks.registering {
+    group = "publishing"
+    description = "Verify the staged durable JVM backend publication coordinates and dependencies."
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(verifyDurableBackendPublicationSelfTest)
+    val versionName = (rootProject.findProperty("VERSION_NAME") as? String)
+        ?: System.getenv("VERSION_NAME") ?: "0.0.0-SNAPSHOT"
+    val staging = layout.buildDirectory.dir("maven-central-staging/dev/brewkits")
+    doLast {
+        verifyDurableBackendArtifacts(staging.get().asFile, versionName)
+    }
+}
+
 // Proves that the publication check rejects a broken publication. Without it the
 // check is only ever exercised against a healthy staging directory, which is exactly
 // the situation in which a check that looks right but checks nothing stays green.
@@ -652,14 +1034,10 @@ val verifyMavenStaging by tasks.registering {
 
     dependsOn(verifyCorePublication)
     dependsOn(verifyJvmBackendPublication)
+    dependsOn(verifyJvmBackendConsumer)
+    dependsOn(verifyKoinPublicationSelfTest)
+    dependsOn(verifyDurableBackendPublication)
     dependsOn("testAndroidFacadePublicationVerification")
-    dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
-    dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
 
     outputs.upToDateWhen { false }
 
@@ -697,12 +1075,15 @@ tasks.register<Zip>("generateFullMavenZip") {
     dependsOn(cleanMavenStaging)
     dependsOn(verifyCorePublication)
     dependsOn(verifyJvmBackendPublication)
+    dependsOn(verifyDurableBackendPublication)
     dependsOn(":kmpworker:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-jvm:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-jvm-durable:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-http:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-annotations:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-ksp:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing:publishAllPublicationsToMavenCentralLocalRepository")
+    dependsOn(":kmpworker-koin:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(":kmpworker-testing-android:publishAllPublicationsToMavenCentralLocalRepository")
     dependsOn(verifyMavenStaging)
     
