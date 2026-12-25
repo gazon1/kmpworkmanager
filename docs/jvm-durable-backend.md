@@ -46,6 +46,7 @@ else. **The `DataSource` and its pool belong to the caller and are never closed 
 | The library's own tables use the **SQLite dialect** in this release. | SQLite is the first embedded desktop use case. A consumer on another database owns the DDL of the scheduler table itself (`DurableBackendConfig.schedulerTableDdl`) **and the indexes of that table**; the library's metadata tables are not portable yet. |
 | The table name is configurable and validated. | `DurableBackendConfig.tableName` - a plain SQL identifier, letters, digits and underscore. The same name is used for the DDL, for the indexes and for the engine, so a schema and an engine that disagree cannot lose a registration silently. |
 | The engine's schema is **pinned**. | db-scheduler ships no DDL and no migrations; the backend owns the schema of its engine. See [the ADR](decisions/2026-12-24-durable-jvm-backend.md). |
+| The database file must be touched by **one** SQLite library. | Two copies of SQLite in one process do not share their lock bookkeeping: the native (JNI) SQLite of Room and the JDBC driver of the backend would write the same file without excluding each other, and the commit of one side fails with a lock protocol error. The database of the backend is therefore **not** the database of the application's Room database - it is a file of its own. See [the research](research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md). |
 
 The tables the backend owns:
 

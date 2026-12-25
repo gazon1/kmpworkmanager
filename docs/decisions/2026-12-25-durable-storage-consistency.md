@@ -5,7 +5,8 @@
 - Issues: [#73](https://github.com/gazon1/kmpworkmanager/issues/73), [#38](https://github.com/gazon1/kmpworkmanager/issues/38), [#42](https://github.com/gazon1/kmpworkmanager/issues/42), [#43](https://github.com/gazon1/kmpworkmanager/issues/43), [#45](https://github.com/gazon1/kmpworkmanager/issues/45), [#46](https://github.com/gazon1/kmpworkmanager/issues/46), [#69](https://github.com/gazon1/kmpworkmanager/issues/69), [#70](https://github.com/gazon1/kmpworkmanager/issues/70)
 - Related: [ADR-003 — the durable JVM backend](./2026-12-24-durable-jvm-backend.md), [ADR-002 — db-scheduler as the persistent JVM scheduler substrate](./2026-12-23-db-scheduler-spike.md)
 - Implementation: `kmpworker-jvm-durable`, [docs/jvm-durable-backend.md](../jvm-durable-backend.md)
-- Evidence: [the transaction experiment of the spike](../spikes/db-scheduler-spike/src/test/kotlin/dev/brewkits/kmpworkmanager/spike/dbscheduler/SharedTransactionExperimentTest.kt)
+- Evidence: [the transaction experiment of the spike](../spikes/db-scheduler-spike/src/test/kotlin/dev/brewkits/kmpworkmanager/spike/dbscheduler/SharedTransactionExperimentTest.kt), [the experiment of the shared database](../spikes/db-scheduler-spike/src/test/kotlin/dev/brewkits/kmpworkmanager/spike/dbscheduler/SharedDatabaseExperimentTest.kt), [the experiment of the Room stack](../spikes/db-scheduler-spike/src/test/kotlin/dev/brewkits/kmpworkmanager/spike/dbscheduler/RoomJdbcIsolationTest.kt)
+- Research: [db-scheduler 17.3.0 — one database, one transaction, one repository](../research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md)
 
 ## Context
 
@@ -125,6 +126,24 @@ attempt rather than for a fixed interval.
 ./gradlew :spikes:db-scheduler-spike:test --tests '*SharedTransactionExperimentTest*'
 ```
 
+### The follow-up research
+
+The research of issue #73 ([the research document](../research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md))
+answers the three questions that this ADR only asked the first of, with the sources of the pinned
+version and with runnable experiments:
+
+| Question | The answer | The evidence |
+| --- | --- | --- |
+| can the library use its **own** `TaskRepository`? | **no** - the interface is public, the injection is not: `SchedulerBuilder#build()` and `SchedulerClient.Builder#build()` construct the `JdbcTaskRepository` themselves, and the client implementation is package-private | the API table of the research, read from the sources of `v17.3.0` |
+| can both stores live in **one** file? | **yes** - the tables and the indexes do not collide, and it is the case today | the experiment *one file holds the scheduler's table and the library's table* |
+| can both stores share **one** transaction? | **technically yes, with a wrapper of the consumer's own** - and only for the calls the library makes | the experiment of the shared database, and the call chains of the registration and of the claim |
+
+The research **confirms** this ADR and does not overturn it: the shared transaction with the engine's
+client API buys exactly what step 3 below reaches without the engine, it has no supported path, and
+it does not survive the platform of the target application - there, the application's own data
+lives in Room, on a native SQLite, and a Room transaction is not a JDBC transaction (see the
+limitation below).
+
 ## The cross-store operations and their crash boundaries
 
 Every operation that touches both stores, the window between its writes, and what the database
@@ -176,7 +195,8 @@ downgraded" - makes it a **requirement on #70**, and the implementation breakdow
 
 | Design | What it buys | What it costs | Verdict |
 | --- | --- | --- | --- |
-| **A. Shared transaction through the engine's client API** (a transaction-aware `DataSource`) | the engine's client writes and the library's writes commit together | no public API for it: the wrapper has to re-implement the connection ownership, and it depends on the engine closing the connection it borrows (proved by the experiment) - a behaviour of the pinned version, not a contract; it covers only the calls the library makes - the claim, the heartbeat and the completion stay outside; two ways of writing the same table | **rejected** (see below) |
+| **A. Shared transaction through the engine's client API** (a transaction-aware `DataSource`) | the engine's client writes and the library's writes commit together | no public API for it: the wrapper has to re-implement the connection ownership, and it depends on the engine closing the connection it borrows (proved by the experiment) - a behaviour of the pinned version, not a contract; it covers only the calls the library makes - the claim, the heartbeat and the completion stay outside; two ways of writing the same table; and it does not exist on the platform of the target application, where the application's own data lives in Room | **rejected** (see below) |
+| **A2. An own `TaskRepository`** | the library would own the engine's table completely | the interface is public, the injection is not: the builders of the pinned version construct the `JdbcTaskRepository` themselves, and the client implementation is package-private. An own implementation would have to reproduce the version semantics of the engine's table exactly - the cost of a fork, without the freedom of one | **rejected** (see [the research](../research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md)) |
 | **B. Durable operation journal** (a new table with the intent and the phase of every cross-store operation) | an explicit, replayable record of every cross-store operation | the library's metadata table **already is** that journal for the engine-driven operations: its state column records the decision before the effect; a second table would duplicate the state machine, the schema version and the migration | **rejected as a separate table**; its *intent* is adopted inside the existing table (the cancellation intent) |
 | **C. KMP-owned persistent source of truth** (work identity, schedule, execution state and checkpoints in one store; db-scheduler only wakes up and claims) | one store decides everything | the engine's lease and its dead-execution detection are load-bearing for the at-least-once contract; the wake-up row is a second store anyway; it is a rewrite of the backend | **rejected as a rewrite**; its *ownership* - the library decides, the engine executes - is adopted |
 | **D. Reduced metadata** (drop the fields that can be reconstructed from the row or the payload) | a smaller table | the metadata is nearly all unique facts: the state, the attempt counter, the retry deadline, the replay counter, the chain checkpoint, the chain output and the timestamps exist nowhere else. Only the worker key, the payload version, the idempotency assertion, the tags and the creation time are derived - and the tag index is needed while the process runs | **rejected**; the derived columns are documented as derived instead |
@@ -216,6 +236,8 @@ including the two windows it leaves open.
    for the payload-only update. The engine's version semantics (`picked = 0` and `version = ?`) are
    reproduced by those statements, and every engine upgrade has to re-validate them, next to the
    existing engine-version test.
+   An own `TaskRepository` is not an alternative to this: the pinned engine has no public injection
+   point for one (see [the research](../research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md)).
 
 ### Why the shared transaction with the engine's API is rejected
 
@@ -271,6 +293,13 @@ including the two windows it leaves open.
   ends the lease. The transactions of the library are short, but the interaction is real and is
   documented (see [docs/jvm-durable-backend.md](../jvm-durable-backend.md)).
 - The at-least-once guarantee is unchanged: an external side effect may happen twice.
+- The database file of the backend must be touched by **one** SQLite library. Two copies of SQLite in
+  one process do not share their lock bookkeeping: the native (JNI) SQLite of Room and the JDBC
+  driver of the backend would write the same file without excluding each other, and the commit of
+  one side fails with a lock protocol error. The database of the backend is therefore **not** the
+  database of an application's Room database - it is a file of its own. This is measured by the
+  spike's experiment of the Room stack and it is documented in
+  [docs/jvm-durable-backend.md](../jvm-durable-backend.md).
 - A `REPLACE`/`UPDATE` of a chain overwrites the confirmed checkpoint of the previous registration
   - see [#70](https://github.com/gazon1/kmpworkmanager/issues/70).
 
@@ -362,6 +391,7 @@ The steps are ordered by the risk they carry, and every step is independently sh
 
 - [ADR-002 — db-scheduler as the persistent JVM scheduler substrate](./2026-12-23-db-scheduler-spike.md)
 - [ADR-003 — the durable JVM backend](./2026-12-24-durable-jvm-backend.md)
+- [the research of issue #73 — db-scheduler 17.3.0: one database, one transaction, one repository](../research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md)
 - [docs/jvm-durable-backend.md](../jvm-durable-backend.md) — the operational documentation
 - [the transaction experiment](../spikes/db-scheduler-spike/src/test/kotlin/dev/brewkits/kmpworkmanager/spike/dbscheduler/SharedTransactionExperimentTest.kt)
   — the runnable evidence, in the spike module

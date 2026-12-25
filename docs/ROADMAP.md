@@ -845,6 +845,12 @@ is [docs/jvm-durable-backend.md](jvm-durable-backend.md).
   writes are reconciled from the library's store; the crash-boundary matrix of every
   cross-store operation is documented, and the two gaps it found (the cancellation intent and
   the retry deadline) are closed by issue #77.
+  The follow-up research ([the research document](research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md))
+  confirmed the model against the sources of db-scheduler 17.3.0 and against the target platform:
+  an own `TaskRepository` is not injectable, one file may hold both stores, and a shared
+  transaction exists only for the calls the library makes - and only over JDBC, which is why the
+  database of the backend is a file of its own and not the database of an application's Room
+  database.
 - ⏳ **Multi-process** (issue #48) — deferred on purpose: one backend owner per database is the
   supported model, and the multi-instance semantics would have to be proven together with the
   metadata, the cancellation, the chain and the claim semantics.
