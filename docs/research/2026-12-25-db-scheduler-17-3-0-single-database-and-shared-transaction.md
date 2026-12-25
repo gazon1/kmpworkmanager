@@ -348,7 +348,6 @@ therefore not a convenience — it is a hazard, and it is measured as one.
 Room integration. The JDBC + JDBC result is valid for the durable backend itself (the library's own
 tables and the engine's table are both written over JDBC, in one process, with one SQLite library) —
 and there it is a **technical possibility**, not a supported contract of the engine.
-and there it is a **technical possibility**, not a supported contract of the engine.
 
 ## 5. The comparison of the variants
 
