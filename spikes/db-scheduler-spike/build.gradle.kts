@@ -27,6 +27,14 @@ dependencies {
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.junit)
     testRuntimeOnly("org.slf4j:slf4j-simple:1.7.36")
+
+    // Research dependency of issue #73 (spike only, never published): the target application
+    // stores its data with Room on top of the AndroidX SQLite driver, so the question "can the
+    // engine share a transaction with the library's own storage?" has to be answered for that
+    // stack too - not only for JDBC. Room 3.0.3 / AndroidX SQLite 2.7.0 are the versions the
+    // target application pins.
+    testImplementation("androidx.room3:room3-runtime-jvm:3.0.3")
+    testImplementation("androidx.sqlite:sqlite-bundled-jvm:2.7.0")
 }
 
 kotlin {

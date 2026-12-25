@@ -46,6 +46,7 @@ else. **The `DataSource` and its pool belong to the caller and are never closed 
 | The library's own tables use the **SQLite dialect** in this release. | SQLite is the first embedded desktop use case. A consumer on another database owns the DDL of the scheduler table itself (`DurableBackendConfig.schedulerTableDdl`) **and the indexes of that table**; the library's metadata tables are not portable yet. |
 | The table name is configurable and validated. | `DurableBackendConfig.tableName` - a plain SQL identifier, letters, digits and underscore. The same name is used for the DDL, for the indexes and for the engine, so a schema and an engine that disagree cannot lose a registration silently. |
 | The engine's schema is **pinned**. | db-scheduler ships no DDL and no migrations; the backend owns the schema of its engine. See [the ADR](decisions/2026-12-24-durable-jvm-backend.md). |
+| The database file must be touched by **one** SQLite library. | Two copies of SQLite in one process do not share their lock bookkeeping: the native (JNI) SQLite of Room and the JDBC driver of the backend would write the same file without excluding each other, and the commit of one side fails with a lock protocol error. The database of the backend is therefore **not** the database of the application's Room database - it is a file of its own. See [the research](research/2026-12-25-db-scheduler-17-3-0-single-database-and-shared-transaction.md). |
 
 The tables the backend owns:
 
@@ -56,6 +57,93 @@ The tables the backend owns:
 | `kmp_work_tag` | the tag index, so that a tag cancellation is one query | the library |
 | `kmp_work_schema` | the schema version | the library |
 | `kmp_work_quarantine` | the work items this build could not resolve, with their payload bytes and the reason | the library |
+
+## The ownership and the transaction model
+
+Two stores, one database file, and a protocol between them. This section says what each store
+owns, what a transaction may span, and where the commit point of an operation is. The decision
+and its evidence are in
+[ADR-004](decisions/2026-12-25-durable-storage-consistency.md) - including the crash-boundary
+matrix of every operation that touches both stores.
+
+### What owns what
+
+| Fact | Owner | Where it lives |
+| --- | --- | --- |
+| The due time of a registration | the engine | `scheduled_tasks.execution_time` |
+| The claim and the lease of an execution | the engine | `scheduled_tasks.picked`, `last_heartbeat`, `version` |
+| The payload of a registration | the engine | `scheduled_tasks.task_data` - the versioned JSON envelope |
+| The identity of a work item | the library | `kmp_work_meta.work_id` |
+| The state of a work item | the library | `kmp_work_meta.state` |
+| The attempt counter, the retry deadline, the replay counter | the library | `kmp_work_meta.attempt`, `next_attempt_at`, `replay_remaining` |
+| The chain checkpoint and the confirmed chain output | the library | `kmp_work_meta.completed_step_index`, `chain_output` |
+| The cancellation of a work item | the library | `kmp_work_meta.state = CANCELLED` |
+| The tags | the library | `kmp_work_tag` |
+
+Neither store duplicates the other: the engine's table carries the **schedule** and the **claim**,
+the library's table carries the **decision**. The payload of the engine's row carries the identity
+of the work item, the worker key, the tags and the trigger - it is the truth about *what was
+registered*, and it is what the reconciliation uses to rebuild a metadata row that a crash left
+missing.
+
+### What a transaction may span
+
+| Level | Holds? | Why |
+| --- | --- | --- |
+| Same database file | **yes** | the library's tables are SQLite and live next to the engine's table |
+| Same `DataSource` | **yes** | the same pool serves both stores |
+| Same JDBC connection | **only for the writes the library performs itself** | the engine borrows a connection per statement - and closes it after every statement |
+| Same transaction | **only for the writes the library performs itself** | the engine's client writes are their own transaction |
+| Atomicity across both stores | **no**, by construction | the claim, the heartbeat and the completion are the engine's own transactions, on the engine's threads |
+
+The levels are **not** interchangeable: *same file* and *same pool* are facts about the storage,
+*atomicity* is a fact about a transaction. The first two are never evidence for the last one.
+
+The engine's API offers no way to run its writes on a connection of the caller: the `DataSource`
+is the only injection point, the engine closes every connection it borrows after every statement,
+and it neither commits nor rolls back a transaction it borrowed into. A wrapper that hands the
+ambient transaction to the engine therefore exists - it is proven in the spike module - but it is a
+**technical workaround, not a supported contract** of the engine: it has to re-implement the
+connection ownership (it neutralises the engine's `close()`) and it depends on the behaviour of the
+pinned engine version instead of on an API. It is not used, because it would cover only the calls
+the library makes. The evidence is in
+[ADR-004](decisions/2026-12-25-durable-storage-consistency.md).
+
+### The order of the writes and the commit point
+
+The library always writes its **decision** before the effect it authorises, and the receipt is
+returned only after the decision is committed:
+
+| Operation | The writes, in order | The receipt is returned after |
+| --- | --- | --- |
+| `enqueue` (a fresh registration) | 1. the row of the scheduler - 2. the metadata | the metadata is committed |
+| `REPLACE` / `UPDATE` | 1. the row of the scheduler - 2. the metadata | the metadata is committed |
+| `cancel` | 1. the row of the scheduler is removed - 2. the metadata says `CANCELLED` | the state of the work item is settled |
+| a run | 1. the metadata (`RUNNING`, the checkpoint, the terminal state) - 2. the engine's effect (the removal, the reschedule) | the metadata of the outcome is committed |
+
+A crash in one of those windows is not a lost work item - the matrix of
+[ADR-004](decisions/2026-12-25-durable-storage-consistency.md) names the state after the restart
+and the outcome of every one of them. Two of them are gaps that
+[#77](https://github.com/gazon1/kmpworkmanager/issues/77) closes:
+
+- the **cancellation intent** is not durable before the row is removed: a crash in that window
+  leaves an `ENQUEUED` metadata without a row, and the reconciliation reports the item as
+  `UNRESOLVED` instead of `CANCELLED`. The work item never runs again and it is not lost - but the
+  fact that the caller cancelled it is not durable;
+- the **retry deadline** is durable but is not re-applied: a crash between the metadata write and
+  the reschedule leaves the row with its old execution time, so the retry runs earlier than the
+  documented backoff.
+
+### The lock of the database
+
+SQLite serialises the writers. The engine's claim and heartbeat are writes, and the library's
+metadata transaction is a write: while the library writes, the engine's claim loses the race and
+the work item is **delayed**, not lost - it runs as soon as the transaction is committed. The
+claim waits for the busy timeout of the consumer's `DataSource` and fails with `SQLITE_BUSY` if
+the lock is held longer than that; the engine retries the claim on a later poll, so the delay is
+bounded by the next poll. A heartbeat that loses four times in a row ends the lease, so the window
+in which the library holds the write lock is kept short on purpose. The backend is not a
+concurrent multi-writer system, and it does not pretend to be one.
 
 ## Capability table
 
@@ -268,6 +356,10 @@ This is the exact boundary of the limitation: the **progress** of a chain lives 
 table, and the registration row does not carry it. Making the progress survive the window needs
 a change of the registration protocol - it is a separate task
 ([#69](https://github.com/gazon1/kmpworkmanager/issues/69)), not a detail of this release.
+
+The whole window - every cross-store operation, every crash boundary and the outcome of each one
+- is written down in
+[ADR-004](decisions/2026-12-25-durable-storage-consistency.md).
 
 ### The worst-case recovery delay
 
@@ -591,5 +683,8 @@ scripts/test-jvm-durable-backend-consumer.sh
 
 - [The ADR](decisions/2026-12-24-durable-jvm-backend.md) - why the substrate, the storage
   contract, the identity model and the failure semantics are what they are.
+- [ADR-004](decisions/2026-12-25-durable-storage-consistency.md) - the ownership and the
+  transaction model of the two stores, the evidence of the pinned engine and the crash-boundary
+  matrix of every cross-store operation.
 - [The in-process JVM backend](jvm-backend.md) - the default, and the one without a database.
 - [ADR-002](decisions/2026-12-23-db-scheduler-spike.md) - the spike that chose the engine.
