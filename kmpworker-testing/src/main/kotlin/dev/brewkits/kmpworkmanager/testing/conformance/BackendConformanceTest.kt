@@ -6,12 +6,15 @@ import dev.brewkits.kmpworkmanager.backend.BackendCapabilities
 import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
 import dev.brewkits.kmpworkmanager.backend.BackendExecutionRequest
 import dev.brewkits.kmpworkmanager.backend.BackendResult
+import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.Guarantee
 import dev.brewkits.kmpworkmanager.backend.PlatformBackend
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
+import dev.brewkits.kmpworkmanager.backend.RunNowDisposition
+import dev.brewkits.kmpworkmanager.backend.RunNowReceipt
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
@@ -553,7 +556,15 @@ abstract class BackendConformanceTest {
             try {
                 requireCapability(fixture, BackendCapability.IMMEDIATE_EXECUTION)
                 requireCapability(fixture, BackendCapability.ONE_TIME)
-                fixture.runtime.operations.enqueue(request("immediate"))
+                assertIs<BackendResult.Success<ScheduleReceipt>>(
+                    fixture.runtime.operations.enqueue(
+                        request("immediate", trigger = TaskTrigger.OneTime(options().futureDelayMs))
+                    )
+                )
+                val receipt = assertIs<BackendResult.Success<RunNowReceipt>>(
+                    fixture.runtime.operations.runNow(BackendRunNowRequest("immediate"))
+                ).value
+                assertEquals(RunNowDisposition.STARTED, receipt.disposition)
                 val event = fixture.runtime.completionEvents.first { it.message == "done:immediate" }
                 assertTrue(event.success)
             } finally {

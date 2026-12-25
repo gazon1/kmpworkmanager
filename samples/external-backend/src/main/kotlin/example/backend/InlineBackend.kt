@@ -40,7 +40,6 @@ import kotlin.concurrent.Volatile
  * The capabilities it declares are the ones it implements:
  *
  * - [BackendCapability.ONE_TIME] - a one-time task, with or without a delay;
- * - [BackendCapability.IMMEDIATE_EXECUTION] - a task without a delay starts at once;
  * - [BackendCapability.TASK_CANCELLATION] - a task that has not run yet is dropped.
  *
  * Everything else - tags, deadlines, chains, queries, history, the other cancellation
@@ -60,11 +59,6 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                 BackendCapability.ONE_TIME,
                 Guarantee.GUARANTEED,
                 "One-time tasks with an optional delay"
-            ),
-            CapabilitySupport(
-                BackendCapability.IMMEDIATE_EXECUTION,
-                Guarantee.BEST_EFFORT,
-                "A one-time task without a delay starts at once"
             ),
             CapabilitySupport(
                 BackendCapability.TASK_CANCELLATION,

@@ -74,6 +74,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/durable/DurableJvmBackend : d
 	public static final field PLATFORM Ljava/lang/String;
 	public fun <init> (Ljavax/sql/DataSource;Ldev/brewkits/kmpworkmanager/jvm/durable/DurableBackendConfig;)V
 	public synthetic fun <init> (Ljavax/sql/DataSource;Ldev/brewkits/kmpworkmanager/jvm/durable/DurableBackendConfig;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
@@ -90,6 +91,7 @@ public final class dev/brewkits/kmpworkmanager/jvm/durable/DurableJvmBackend : d
 	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public final fun purgeTerminalHistory (J)I
 	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ldev/brewkits/kmpworkmanager/backend/BackendRunNowRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
 	public final fun unresolvedWork ()Ljava/util/List;
 }

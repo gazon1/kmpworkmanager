@@ -71,7 +71,6 @@ Guarantees are `BEST_EFFORT` unless noted. An absent capability is rejected with
 | `EXACT_TIME` | `BEST_EFFORT` | The due time is persisted; a restart does not move it. |
 | `WINDOWED` | `BEST_EFFORT` | The window start is the due time, the window end acts as the deadline. |
 | `PERIODIC_FLEX` | `BEST_EFFORT` | The run is placed in the second half of the flex window of each period. |
-| `IMMEDIATE_EXECUTION` | `BEST_EFFORT` | A one-time registration without a delay runs as soon as the scheduler polls it. |
 | `PERSISTENT_SCHEDULE` | `GUARANTEED` | The registration, its payload and its next run time survive a restart of the process. |
 | `PROCESS_DEATH_RECOVERY` | `BEST_EFFORT` | An interrupted registration is reconciled at startup. Idempotent work is retried; non-idempotent work is reported as interrupted instead of being replayed. |
 | `TASK_TAGS` | `GUARANTEED` | The tags are indexed in the database, so a tag cancellation survives a restart. |

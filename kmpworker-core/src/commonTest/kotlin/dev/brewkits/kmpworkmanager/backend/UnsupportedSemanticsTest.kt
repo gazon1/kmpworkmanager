@@ -1,7 +1,9 @@
 package dev.brewkits.kmpworkmanager.backend
 
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
 import dev.brewkits.kmpworkmanager.background.domain.InternalKmpWorkManagerApi
+import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskState
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
@@ -25,6 +27,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -264,10 +267,45 @@ class UnsupportedSemanticsTest {
         val backend = TestBackend()
         val runtime = BackendRuntime.create(backend, emptyFactory)
         try {
-            val result = runtime.operations.enqueueChain(
-                BackendChainRequest("chain", listOf(listOf(dev.brewkits.kmpworkmanager.background.domain.TaskRequest("worker"))))
-            )
-            assertEquals(BackendResult.Unsupported(TASK_CHAINS), result)
+            val request = BackendChainRequest("chain", listOf(listOf(TaskRequest("worker"))))
+            assertEquals(BackendResult.Unsupported(TASK_CHAINS), runtime.operations.enqueueChain(request))
+            val invalid = runtime.operations.enqueueChain(request.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP))
+            assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(invalid).reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aFollowUpPolicyOnAChainIsRejectedBeforeDispatch() = runTest {
+        var dispatched = 0
+        val backend = object : TestBackend(setOf(TASK_CHAINS)) {
+            override suspend fun enqueueChain(request: BackendChainRequest): BackendResult<ScheduleReceipt> {
+                dispatched++
+                return BackendResult.Success(ScheduleReceipt(request.id))
+            }
+        }
+        val runtime = BackendRuntime.create(backend, emptyFactory)
+        try {
+            val request = BackendChainRequest("chain", listOf(listOf(TaskRequest("worker"))))
+            assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueueChain(request))
+
+            val result = runtime.operations.enqueueChain(request.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP))
+            assertEquals(1, dispatched, "The chain's follow-up policy reached the backend")
+            assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(result).reason)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aStandaloneFollowUpRequiresTheFollowUpCapability() = runTest {
+        val backend = TestBackend()
+        val runtime = BackendRuntime.create(backend, emptyFactory)
+        try {
+            val followUp = request().copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+            assertEquals(BackendResult.Unsupported(BackendCapability.FOLLOW_UP_SCHEDULING), runtime.operations.enqueue(followUp))
+            assertEquals(0, backend.enqueues)
         } finally {
             runtime.close()
         }
@@ -295,7 +333,10 @@ class UnsupportedSemanticsTest {
             BackendCapability.UNMETERED_NETWORK_CONSTRAINT,
             BackendCapability.CHARGING_CONSTRAINT,
             BackendCapability.TASK_TAGS,
-            BackendCapability.TASK_DEADLINE
+            BackendCapability.TASK_DEADLINE,
+            // The one-follow-up policy is a request field: a request that asks for it needs
+            // a backend that can keep the one-follow-up bound.
+            BackendCapability.FOLLOW_UP_SCHEDULING
         )
         val operationGated = setOf(
             BackendCapability.TASK_CANCELLATION,
@@ -306,19 +347,20 @@ class UnsupportedSemanticsTest {
             BackendCapability.TASK_QUERY,
             BackendCapability.EXECUTION_HISTORY,
             BackendCapability.TASK_CHAINS,
-            BackendCapability.CHAIN_PROGRESS
+            BackendCapability.CHAIN_PROGRESS,
+            BackendCapability.IMMEDIATE_EXECUTION,
+            // The observation of one execution is an operation: a backend that cannot report
+            // it says so instead of resolving every wait with a made-up answer.
+            BackendCapability.EXECUTION_OUTCOME_OBSERVATION
         )
-        // Backend behaviour claims: they describe what the backend guarantees, not a request
-        // field the runtime can gate. IMMEDIATE_EXECUTION in particular is not a gate: a plain
-        // one-time task without a delay is not an "immediate execution" request.
-        // CALENDAR_RECURRENCE is not a gate either: recurrence is scheduled through its own
-        // request type, so it is never part of the fields of a BackendTaskRequest.
+        // These claims describe backend behavior outside the ordinary task request.
         val behaviourOnly = setOf(
+            // A calendar recurrence is a backend behaviour claim as well: no request field
+            // of the SPI v1 model produces it.
+            BackendCapability.CALENDAR_RECURRENCE,
             BackendCapability.PERSISTENT_SCHEDULE,
             BackendCapability.PROCESS_DEATH_RECOVERY,
-            BackendCapability.BOOT_RECOVERY,
-            BackendCapability.IMMEDIATE_EXECUTION,
-            BackendCapability.CALENDAR_RECURRENCE
+            BackendCapability.BOOT_RECOVERY
         )
 
         assertEquals(
@@ -349,6 +391,9 @@ class UnsupportedSemanticsTest {
         ).requiredCapabilities()
         produced += request().copy(tags = setOf("tag")).requiredCapabilities()
         produced += request().copy(deadlineEpochMillis = Long.MAX_VALUE).requiredCapabilities()
+        produced += request()
+            .copy(policy = dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+            .requiredCapabilities()
 
         assertEquals(requestGated, produced)
     }

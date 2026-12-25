@@ -191,4 +191,30 @@ class SchedulingPolicyTest {
             backend.close()
         }
     }
+
+    @Test
+    fun `QUEUE_ONE_FOLLOW_UP keeps the registration and never produces a second row`() {
+        // At the registration level the policy is KEEP: the existing registration keeps its
+        // payload and its schedule. The retained follow-up is an execution-level concern, and
+        // this substrate has one row per id - the engine's primary key forbids a second one.
+        val dir = SpikeSupport.freshDir("policy-follow-up")
+        val backend = DurableSpikeBackend(SqliteDataSource(SpikeSupport.dbFile(dir)), RecordingWorker())
+        try {
+            backend.enqueue(oneTime("follow-up-1", "{\"v\":1}", ExistingPolicy.REPLACE, delayMs = 60_000))
+            val before = backend.rawRows().single()
+
+            val outcome = backend.enqueue(
+                oneTime("follow-up-1", "{\"v\":2}", ExistingPolicy.QUEUE_ONE_FOLLOW_UP, delayMs = 120_000)
+            )
+
+            assertFalse(outcome.scheduled)
+            assertTrue(outcome.keptExisting)
+            val after = backend.rawRows().single()
+            assertEquals("{\"v\":1}", backend.payloadOf("follow-up-1")?.inputJson)
+            assertEquals(before.executionTimeMillis, after.executionTimeMillis)
+            assertEquals(1, backend.rawRows().size, "the follow-up must not create a second row")
+        } finally {
+            backend.close()
+        }
+    }
 }

@@ -12,6 +12,8 @@ Complete API documentation for KMP WorkManager.
 - [TaskChain](#taskchain)
 - [Events](#events)
 - [Enums](#enums)
+- [Run-now requests and execution observation (v4.0.0+)](#run-now-requests-and-execution-observation-v400)
+- [Koin integration (optional)](#koin-integration-optional)
 - [Platform-Specific APIs](#platform-specific-apis)
 
 ---
@@ -368,6 +370,158 @@ suspend fun cancelAll()
 ```kotlin
 scheduler.cancelAll()
 ```
+
+---
+
+
+## Run-now requests and execution observation (v4.0.0+)
+
+Two operations that belong together: `runNow()` starts a registered task right now,
+`awaitExecution()` waits for the outcome of **one particular run** of it.
+
+They are part of the platform-neutral SPI, so the same code works on Android and on the
+JVM backend. A backend that cannot do it says so through its capabilities
+(`IMMEDIATE_EXECUTION`, `EXECUTION_OUTCOME_OBSERVATION`) instead of pretending.
+
+### `runNow()`
+
+```kotlin
+suspend fun runNow(id: String): RunNowOutcome
+```
+
+Starts the task registered under `id` right now, without touching its schedule.
+
+**The contract - the same on every backend:**
+
+| Situation | Outcome |
+| --- | --- |
+| No execution of the task is active | `Started(executionId)` - the request starts one execution |
+| An immediate execution has been requested and is waiting to start | `Coalesced(executionId)` shares that execution's ID |
+| An execution is running | `Queued(executionId)` reserves or joins its one pending follow-up. That execution starts after its predecessor physically exits |
+| An earlier generation is still running after replacement | `Rejected(INVALID_REQUEST)` while it holds the execution slot |
+| The id names no registered task | `UnknownTask` |
+| The request itself is invalid | `Rejected(reason)` - for example a blank id or a deadline that has passed |
+
+The result describes the **request**, not the work: the work is finished when the execution
+it names reports its outcome.
+
+```kotlin
+when (val outcome = scheduler.runNow("sync")) {
+    is RunNowOutcome.Started -> println("running as ${outcome.executionId.value}")
+    is RunNowOutcome.Coalesced -> println("sharing an execution already requested")
+    is RunNowOutcome.Queued -> println("will run again after the current run")
+    is RunNowOutcome.UnknownTask -> println("no such task")
+    is RunNowOutcome.Rejected -> println("refused: ${outcome.reason}")
+}
+```
+
+### `awaitExecution()`
+
+```kotlin
+suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome
+```
+
+Awaits the terminal outcome of one execution.
+
+- An **execution id** is not a task id. One task runs many times; only the execution
+  identity says which run the caller is waiting for. The identity comes from the receipt
+  of a `runNow()` request.
+- Several waiters of the same execution share one answer. Cancelling one waiter cancels
+  that waiter only - the execution keeps running and the other waiters keep their answer.
+- An identity that was never issued - or one that has already aged out of the retention
+  window - answers with `Unknown` instead of waiting forever.
+
+**When the process is gone.** An execution outcome is a fact about a *process*: the worker
+that ran the execution reports it. What is left of it after the process was recreated
+depends on the backend, and the difference is part of the contract:
+
+| Backend | An execution of an earlier process |
+| --- | --- |
+| Android | The identity is the id of the WorkManager request, and WorkManager still knows it: the caller reattaches and gets the terminal outcome of the work. The report of the worker of *this* process is authoritative - the state of the work is only the fallback for an execution of an earlier process |
+| JVM backend | The outcomes live in the memory of the process: they are gone when it exits. The answer is `Unknown` - a defined answer instead of waiting forever. A caller that needs the outcome to survive a restart has to persist it itself |
+
+The retention window of the outcomes is 500 executions per backend: an outcome that has
+aged out of it answers with `Unknown`, like an identity that was never issued.
+
+Closing the backend completes the waiters of its executions with `Cancelled`, so a waiter
+never hangs forever - not even when the backend goes away.
+
+```kotlin
+val request = scheduler.runNow("sync")
+val executionId = (request as? RunNowOutcome.Started)?.executionId ?: return
+when (val result = scheduler.awaitExecution(executionId)) {
+    is ExecutionOutcome.Succeeded -> showSynced()
+    is ExecutionOutcome.Failed -> showError(result.message)
+    is ExecutionOutcome.Cancelled -> showCancelled()
+    else -> Unit
+}
+```
+
+### The types
+
+```kotlin
+value class ExecutionId(val value: String)
+
+sealed interface ExecutionOutcome {
+    data class Succeeded(val message: String? = null, val data: JsonObject? = null) : ExecutionOutcome
+    data class Failed(val message: String? = null, val cause: Throwable? = null) : ExecutionOutcome
+    data object Cancelled : ExecutionOutcome
+    data class Skipped(val reason: String? = null) : ExecutionOutcome
+    data object Abandoned : ExecutionOutcome
+    data object Unknown : ExecutionOutcome
+}
+
+sealed interface RunNowOutcome {
+    data class Started(val executionId: ExecutionId) : RunNowOutcome
+    data class Coalesced(val executionId: ExecutionId) : RunNowOutcome
+    data class Queued(val executionId: ExecutionId) : RunNowOutcome
+    data object UnknownTask : RunNowOutcome
+    data class Rejected(val reason: RunNowRejection, val message: String? = null) : RunNowOutcome
+}
+```
+
+**Platforms:** ✅ Android and ✅ JVM backend - the same contract, checked by the same
+shared test suite (`kmpworker-testing`).
+
+---
+
+
+## Koin integration (optional)
+
+Koin is **not** a dependency of this library. It lives in its own artifact,
+`dev.brewkits:kmpworkmanager-koin`, which is only pulled in when an application asks
+for it. Core, the Android facade and the JVM backend stay free of any DI container.
+
+```kotlin
+dependencies {
+    implementation("dev.brewkits:kmpworkmanager-koin:4.0.0")
+}
+```
+
+```kotlin
+val koin = koinApplication {
+    modules(module {
+        factory<Worker>(named("sync")) { SyncWorker(get()) }
+    })
+}.koin
+
+val runtime = BackendRuntime.create(
+    backend = backend,
+    workerFactory = koinWorkerFactory(koin),
+)
+```
+
+The **worker key** of a request is the *named key* of the Koin definition - a string the
+application chooses, not a class name a minifier may rewrite. The factory never looks at a
+process-global container, so two applications (or two runtimes in one process) can use two
+Koin instances and resolve their own definitions.
+
+A `factory { }` definition produces a new worker per execution (the safe default);
+a `single { }` definition shares one instance on purpose. A key without a definition
+resolves to `null`, exactly like any other `WorkerFactory` that does not handle it, and the
+backend reports the standard failure `"Worker not registered: <key>"`.
+
+See [`koin-integration.md`](koin-integration.md) for the full contract.
 
 ---
 
@@ -1135,10 +1289,31 @@ enum class ExistingPolicy {
     REPLACE,  // Cancel existing, schedule new
     UPDATE    // (v3.4.0+) Update a periodic task's constraints/input without resetting its
               // interval timer. Degrades to REPLACE for one-time tasks and chains.
+    QUEUE_ONE_FOLLOW_UP // (v4.0.0+) Retain exactly one successor for the work that is
+              // already there. The successor starts only after the running execution has
+              // physically exited, and it never runs next to it. A request that arrives
+              // while that follow-up is pending is coalesced into it - the backlog never
+              // grows beyond one.
 }
 ```
 
-**Platforms:** ✅ Android — full parity, all three values.
+**Platforms:** ✅ Android and ✅ JVM backend - full parity for all four values.
+
+`QUEUE_ONE_FOLLOW_UP` needs the `FOLLOW_UP_SCHEDULING` capability. A backend that does
+not advertise it rejects the request instead of pretending to retain it.
+
+**Which payload the follow-up runs.** The rule is deterministic, and it is the same on both
+backends:
+
+- the task is **running**: the follow-up runs the payload of the **first** request that
+  reserved it. A request that arrives while that follow-up is pending is coalesced into it
+  and contributes nothing - its payload is not merged in, and the running execution's own
+  input is never replaced;
+- the task is **armed but not started**: the request is coalesced into the pending execution,
+  and the payload of the **first registration** wins.
+
+A cancel, a replace, a deadline expiry and a close drop the pending follow-up; no waiter is
+left behind, and the recurring schedule of the task is never reset by a follow-up request.
 
 `APPEND`/`APPEND_OR_REPLACE` do **not** exist on this enum. Appending steps to an
 already-queued-or-running chain is a real, tracked, unimplemented gap — see

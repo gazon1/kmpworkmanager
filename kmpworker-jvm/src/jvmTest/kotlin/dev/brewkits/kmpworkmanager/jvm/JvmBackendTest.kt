@@ -8,6 +8,8 @@ import dev.brewkits.kmpworkmanager.backend.RejectionReason
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
 import dev.brewkits.kmpworkmanager.backend.BackendRecurrenceRequest
+import dev.brewkits.kmpworkmanager.backend.RunNowDisposition
+import dev.brewkits.kmpworkmanager.backend.RunNowReceipt
 import dev.brewkits.kmpworkmanager.backend.ScheduleReceipt
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionStatus
@@ -63,6 +65,13 @@ import kotlin.time.Duration.Companion.seconds
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class JvmBackendTest {
+
+    /** The disposition of a run-now request, or a failure when the request was refused. */
+    private fun BackendResult<RunNowReceipt>.disposition(): RunNowDisposition = when (this) {
+        is BackendResult.Success -> value.disposition
+        else -> throw AssertionError("expected an accepted run-now request, got $this")
+    }
+
 
     /**
      * The value of a successful result.
@@ -232,7 +241,7 @@ class JvmBackendTest {
             runCurrent()
             assertEquals(1, worker.runs.get())
 
-            assertEquals(BackendResult.Success(Unit), backend.runNow("periodic"))
+            assertEquals(RunNowDisposition.STARTED, backend.runNow("periodic").disposition())
             runCurrent()
             assertEquals(2, worker.runs.get(), "the immediate run did not add exactly one run")
 
@@ -1060,7 +1069,7 @@ class JvmBackendTest {
                 )
             )
 
-            assertEquals(BackendResult.Success(Unit), backend.runNow("fresh"))
+            assertEquals(RunNowDisposition.STARTED, backend.runNow("fresh").disposition())
             runCurrent()
             assertEquals(1, worker.runs.get(), "the run-now did not run the worker")
         } finally {
@@ -1091,7 +1100,7 @@ class JvmBackendTest {
             )
 
             // The deadline is still in the future: the run-now is accepted.
-            assertEquals(BackendResult.Success(Unit), backend.runNow("late"))
+            assertEquals(RunNowDisposition.STARTED, backend.runNow("late").disposition())
 
             // ... and it passes before the worker starts.
             clock.offsetMs = deadline + 1

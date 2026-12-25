@@ -164,6 +164,21 @@ abstract class BaseKmpWorker : CoroutineWorker {
         var historyStatus: ExecutionStatus? = null
         var historyDuration = 0L
         var historyErrorMessage: String? = null
+        var outcomeMessage: String? = null
+
+        // The execution slot of the task. Two executions of one task identity never run side
+        // by side: a worker that finds the slot busy waits for the other execution instead of
+        // starting next to it. The wait is a retry, so the execution keeps its identity.
+        val taskId = inputData.getString(NativeTaskScheduler.KEY_TASK_ID)
+        val executionId = inputData.getString(NativeTaskScheduler.KEY_EXECUTION_ID)
+        val isRunNowExecution = inputData.getBoolean(NativeTaskScheduler.KEY_RUN_NOW, false)
+        val coordinator = NativeExecutionCoordinatorHolder.current()
+        if (taskId != null && executionId != null && coordinator != null) {
+            if (!coordinator.onExecutionStarted(taskId, executionId, isRunNowExecution)) {
+                Logger.i(LogTags.WORKER, "$workerLogTag waits - the task is busy with another execution")
+                return Result.retry()
+            }
+        }
 
         KmpWorkManagerRuntime.notifyTaskStarted(
             TelemetryHook.TaskStartedEvent(
@@ -247,6 +262,7 @@ abstract class BaseKmpWorker : CoroutineWorker {
             when (result) {
                 is WorkerResult.Success -> {
                     val message = result.message ?: "Worker completed successfully"
+                    outcomeMessage = message
                     Logger.i(LogTags.WORKER, "$workerLogTag success: $workerClassName — $message")
                     
                     val completionEvent = TaskCompletionEvent(
@@ -469,6 +485,28 @@ abstract class BaseKmpWorker : CoroutineWorker {
         } finally {
             val nowMs = System.currentTimeMillis()
             withContext(NonCancellable) {
+                // The execution is over: the slot of the task is free again, and the outcome
+                // is recorded under the identity of the execution. A retry is not the end of
+                // an execution - the same execution runs again - so the slot stays taken.
+                if (!isRetrying) {
+                    val outcome = when {
+                        wasCancelled -> ExecutionOutcome.Cancelled
+                        historyStatus == ExecutionStatus.SUCCESS -> ExecutionOutcome.Succeeded(outcomeMessage)
+                        historyStatus == ExecutionStatus.SKIPPED -> ExecutionOutcome.Skipped(historyErrorMessage)
+                        historyStatus == ExecutionStatus.ABANDONED -> ExecutionOutcome.Abandoned
+                        historyStatus == ExecutionStatus.FAILURE -> ExecutionOutcome.Failed(
+                            historyErrorMessage,
+                            null
+                        )
+                        else -> ExecutionOutcome.Cancelled
+                    }
+                    // The worker of an execution of a known task reports the outcome of that
+                    // execution under its id and releases the slot of the task.
+                    if (taskId != null && executionId != null && coordinator != null) {
+                        coordinator.onExecutionFinished(taskId, executionId, outcome)
+                    }
+                }
+
                 // WorkManager uses UUID as work ID — `id.toString().contains("periodic")` is
                 // always false. Only the tags check is reliable.
                 val isPeriodic = tags.contains("type-periodic")

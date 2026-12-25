@@ -14,6 +14,7 @@ import dev.brewkits.kmpworkmanager.KmpWorkManagerAndroid
 import dev.brewkits.kmpworkmanager.background.data.AlarmBootReceiver
 import dev.brewkits.kmpworkmanager.background.data.AlarmStore
 import dev.brewkits.kmpworkmanager.background.data.DefaultAlarmReceiver
+import dev.brewkits.kmpworkmanager.background.data.NativeExecutionCoordinatorHolder
 import dev.brewkits.kmpworkmanager.background.domain.*
 import dev.brewkits.kmpworkmanager.backend.BackendCapability.*
 import kotlinx.coroutines.flow.first
@@ -128,6 +129,103 @@ class AndroidBackendConformanceTest {
         assertTrue(AlarmStore.getFutureAlarms(context).none { it.id == "alarm" })
         assertEquals(BackendResult.Unsupported(CHAIN_PROGRESS), operations.flushPendingProgress())
         assertEquals(BackendResult.Unsupported(ALL_TASK_CANCELLATION), operations.cancelAll())
+    }
+
+    @Test
+    fun exactAlarmsRejectFollowUpSchedulingWithAnExplicitCapability() = runTest {
+        val request = BackendTaskRequest(
+            "exact-follow-up", TaskTrigger.Exact(System.currentTimeMillis() + 60_000), "worker", inputJson = "original"
+        )
+        assertIs<BackendResult.Success<ScheduleReceipt>>(operations.enqueue(request))
+        val existing = AlarmStore.getFutureAlarms(context).single()
+        val store = requireNotNull(NativeExecutionCoordinatorHolder.current()).store
+
+        // A request that also carries a WorkManager constraint must still identify the follow-up limitation.
+        val duplicate = request.copy(
+            inputJson = "replacement",
+            policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP,
+            constraints = pending
+        )
+        val rejected = assertIs<BackendResult.Unsupported>(operations.enqueue(duplicate))
+        assertEquals(FOLLOW_UP_SCHEDULING, rejected.capability)
+        assertContains(rejected.message.orEmpty(), "exact alarm", ignoreCase = true)
+        assertEquals(existing, AlarmStore.getFutureAlarms(context).single())
+
+        val fresh = operations.enqueue(duplicate.copy(id = "new-exact"))
+        assertEquals(FOLLOW_UP_SCHEDULING, assertIs<BackendResult.Unsupported>(fresh).capability)
+        assertNull(store.registration("new-exact"))
+        assertEquals(listOf(existing), AlarmStore.getFutureAlarms(context))
+    }
+
+    @Test
+    fun legacyExactFollowUpRequestLeavesTheAlarmAndRegistrationIntact() = runTest {
+        val scheduler = KmpWorkManager.getInstance().backgroundTaskScheduler
+        val trigger = TaskTrigger.Exact(System.currentTimeMillis() + 60_000)
+        val id = "legacy-exact-follow-up"
+        assertEquals(ScheduleResult.ACCEPTED, scheduler.enqueue(id, trigger, "worker", inputJson = "original"))
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val alarm = assertNotNull(shadowOf(alarmManager).peekNextScheduledAlarm())
+        val stored = AlarmStore.getFutureAlarms(context).single()
+        val store = requireNotNull(NativeExecutionCoordinatorHolder.current()).store
+
+        assertEquals(
+            ScheduleResult.ACCEPTED,
+            scheduler.enqueue(id, trigger, "worker", inputJson = "ignored", policy = ExistingPolicy.KEEP)
+        )
+        assertEquals(stored, AlarmStore.getFutureAlarms(context).single())
+        assertSame(alarm, shadowOf(alarmManager).peekNextScheduledAlarm())
+        val registration = assertNotNull(store.registration(id))
+
+        val result = scheduler.enqueue(
+            id, TaskTrigger.Exact(trigger.atEpochMillis + 60_000), "worker",
+            inputJson = "replacement", policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP
+        )
+        assertEquals(stored, AlarmStore.getFutureAlarms(context).single(), "The follow-up request rewrote the alarm")
+        assertSame(alarm, shadowOf(alarmManager).peekNextScheduledAlarm())
+        assertEquals(registration, store.registration(id))
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result)
+    }
+
+    @Test
+    fun aChainFollowUpRequestIsRejectedWithoutReplacingWork() = runTest {
+        val original = BackendChainRequest("chain-follow-up", listOf(listOf(TaskRequest("worker", constraints = pending))))
+        assertIs<BackendResult.Success<ScheduleReceipt>>(operations.enqueueChain(original))
+        val work = nativeManager.getWorkInfosForUniqueWork(original.id).await().single()
+        val store = requireNotNull(NativeExecutionCoordinatorHolder.current()).store
+        val generation = store.generation(original.id)
+
+        val duplicate = original.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+        val rejected = operations.enqueueChain(duplicate)
+        assertEquals(listOf(work.id), nativeManager.getWorkInfosForUniqueWork(original.id).await().map { it.id },
+            "The follow-up request replaced the chain's WorkManager work")
+        assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(rejected).reason)
+        assertEquals(generation, store.generation(original.id))
+
+        val fresh = duplicate.copy(id = "new-chain")
+        assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendResult.Rejected>(operations.enqueueChain(fresh)).reason)
+        assertNull(store.registration(fresh.id))
+        assertTrue(nativeManager.getWorkInfosForUniqueWork(fresh.id).await().isEmpty())
+    }
+
+    @Test
+    fun theLegacyFacadeDoesNotReplaceAChainWhenAskedForAFollowUp() = runTest {
+        val scheduler = KmpWorkManager.getInstance().backgroundTaskScheduler
+        val id = "legacy-chain-follow-up"
+        val original = TaskRequest("worker", inputJson = "original", constraints = pending)
+        scheduler.beginWith(original).enqueue(id)
+        val before = nativeManager.getWorkInfosForUniqueWork(id).await().single()
+        scheduler.beginWith(original.copy(inputJson = "keep")).enqueue(id, ExistingPolicy.KEEP)
+        assertEquals(before.id, nativeManager.getWorkInfosForUniqueWork(id).await().single().id)
+
+        val result = runCatching {
+            scheduler.beginWith(original.copy(inputJson = "replacement")).enqueue(id, ExistingPolicy.QUEUE_ONE_FOLLOW_UP)
+        }
+        assertEquals(listOf(before.id), nativeManager.getWorkInfosForUniqueWork(id).await().map { it.id },
+            "The legacy facade replaced the chain's WorkManager work")
+        assertEquals(RejectionReason.INVALID_REQUEST, assertIs<BackendRejectedException>(result.exceptionOrNull()).reason)
+
+        scheduler.beginWith(original.copy(inputJson = "updated")).enqueue(id, ExistingPolicy.UPDATE)
+        assertNotEquals(before.id, nativeManager.getWorkInfosForUniqueWork(id).await().single().id)
     }
 
     @Test

@@ -241,6 +241,7 @@ public final class dev/brewkits/kmpworkmanager/testing/conformance/DurableConfor
 
 public final class dev/brewkits/kmpworkmanager/testing/conformance/FailingStartBackend : dev/brewkits/kmpworkmanager/backend/PlatformBackend {
 	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
@@ -256,11 +257,13 @@ public final class dev/brewkits/kmpworkmanager/testing/conformance/FailingStartB
 	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ldev/brewkits/kmpworkmanager/backend/BackendRunNowRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
 }
 
 public final class dev/brewkits/kmpworkmanager/testing/conformance/RecordingBackend : dev/brewkits/kmpworkmanager/backend/PlatformBackend {
 	public fun <init> (Ldev/brewkits/kmpworkmanager/backend/PlatformBackend;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
@@ -278,6 +281,7 @@ public final class dev/brewkits/kmpworkmanager/testing/conformance/RecordingBack
 	public final fun getStartCount ()I
 	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
 	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ldev/brewkits/kmpworkmanager/backend/BackendRunNowRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
 }
 

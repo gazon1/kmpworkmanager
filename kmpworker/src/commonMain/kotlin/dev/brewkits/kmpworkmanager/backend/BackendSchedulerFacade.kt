@@ -3,6 +3,9 @@ package dev.brewkits.kmpworkmanager.backend
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ScheduleResult
 import dev.brewkits.kmpworkmanager.background.domain.TaskChain
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
@@ -44,6 +47,34 @@ internal class BackendSchedulerFacade(
     override fun cancel(id: String) =
         if (legacyCompatibility) legacyRuntime.legacySync { nativeScheduler.cancel(id) }
         else operations.cancel(id).valueOrThrow()
+
+    /**
+     * Runs a registered task right now, without touching its schedule.
+     *
+     * The backend owns the guarantee: an idle task starts, an immediate run that is already in
+     * flight satisfies the request, and a scheduled execution that is in flight gets the one
+     * pending follow-up of the task. The outcome says what became of the *request* - the work
+     * itself is observed with [awaitExecution].
+     */
+    override suspend fun runNow(id: String): RunNowOutcome =
+        operations.runNow(BackendRunNowRequest(id)).toRunNowOutcome()
+
+    /**
+     * Awaits the terminal outcome of one particular execution.
+     *
+     * An execution id the backend never issued - or one whose outcome was already pruned - comes
+     * back as [ExecutionOutcome.Unknown] instead of waiting forever.
+     */
+    override suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome =
+        when (val result = operations.awaitExecution(executionId)) {
+            is BackendResult.Success -> result.value
+            is BackendResult.Unsupported -> throw UnsupportedBackendCapabilityException(
+                result.capability,
+                result.message
+            )
+            is BackendResult.Rejected -> ExecutionOutcome.Unknown
+            is BackendResult.Failure -> throw result.cause
+        }
     override fun cancelAll() =
         if (legacyCompatibility) legacyRuntime.legacySync { nativeScheduler.cancelAll() }
         else operations.cancelAll().valueOrThrow()

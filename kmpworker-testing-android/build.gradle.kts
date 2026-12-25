@@ -30,6 +30,7 @@ kotlin {
     // A real JVM target: the fake scheduler is a test double for the Core SPI, so it must
     // be usable from a plain JVM (desktop) test suite — not only from an Android one.
     jvm()
+    jvmToolchain(17)
 
     // Support Maven Central requirements
     withSourcesJar()

@@ -2,12 +2,17 @@ package dev.brewkits.kmpworkmanager.testing
 
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.Constraints
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
+import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionRecord
 import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
+import dev.brewkits.kmpworkmanager.background.domain.RunNowRejection
 import dev.brewkits.kmpworkmanager.background.domain.ScheduleResult
 import dev.brewkits.kmpworkmanager.background.domain.TaskChain
 import dev.brewkits.kmpworkmanager.background.domain.TaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Test double for [BackgroundTaskScheduler].
@@ -59,6 +64,21 @@ class FakeBackgroundTaskScheduler(
     var flushCount: Int = 0
         private set
 
+    /** The executions that a run-now request started, in call order. */
+    val startedExecutions: MutableList<ExecutionId> = mutableListOf()
+
+    /** The outcome of every execution that finished. */
+    val executionOutcomes: MutableMap<ExecutionId, ExecutionOutcome> = mutableMapOf()
+
+    /** The executions that are still running: their outcome is not known yet. */
+    private val runningExecutions: MutableMap<ExecutionId, CompletableDeferred<ExecutionOutcome>> = mutableMapOf()
+
+    /** The execution that the last run-now request of a task started, if any. */
+    private val executionByTask: MutableMap<String, ExecutionId> = mutableMapOf()
+
+    /** How many executions the fake starts; the ids are readable, not random. */
+    private var executionCounter: Int = 0
+
     // ── BackgroundTaskScheduler implementation ─────────────────────────────
 
     override suspend fun enqueue(
@@ -109,6 +129,55 @@ class FakeBackgroundTaskScheduler(
 
     override suspend fun clearExecutionHistory() {}
 
+    /**
+     * Starts the registered task [id] right now.
+     *
+     * The fake has no separate worker-start callback. Repeated requests share the same
+     * accepted execution until [finishExecution] is called. Use [BackendContractSuite]
+     * to verify follow-up scheduling against a backend with real worker callbacks.
+     */
+    override suspend fun runNow(id: String): RunNowOutcome {
+        if (id.isBlank()) {
+            return RunNowOutcome.Rejected(
+                RunNowRejection.INVALID_REQUEST,
+                "The task id must not be blank"
+            )
+        }
+        if (!enqueuedTasks.any { it.id == id }) return RunNowOutcome.UnknownTask
+        val running = executionByTask[id]
+        if (running != null && running in runningExecutions) {
+            return RunNowOutcome.Coalesced(running)
+        }
+        val executionId = ExecutionId("fake-execution-${++executionCounter}")
+        executionByTask[id] = executionId
+        runningExecutions[executionId] = CompletableDeferred()
+        startedExecutions += executionId
+        return RunNowOutcome.Started(executionId)
+    }
+
+    /**
+     * Awaits the outcome of one execution.
+     *
+     * An execution that the fake never started answers with [ExecutionOutcome.Unknown]
+     * instead of waiting for an outcome that cannot arrive.
+     */
+    override suspend fun awaitExecution(executionId: ExecutionId): ExecutionOutcome {
+        executionOutcomes[executionId]?.let { return it }
+        val running = runningExecutions[executionId] ?: return ExecutionOutcome.Unknown
+        return running.await()
+    }
+
+    /**
+     * Finishes an execution that a run-now request started.
+     *
+     * The waiters of that execution - the ones that called [awaitExecution] - are woken with
+     * [outcome].
+     */
+    fun finishExecution(executionId: ExecutionId, outcome: ExecutionOutcome = ExecutionOutcome.Succeeded(null)) {
+        executionOutcomes[executionId] = outcome
+        runningExecutions.remove(executionId)?.complete(outcome)
+    }
+
     // ── Test helpers ───────────────────────────────────────────────────────
 
     /** Clears all recorded state. Useful for reuse across test cases. */
@@ -120,6 +189,11 @@ class FakeBackgroundTaskScheduler(
         cancelAllCalled = false
         enqueuedChains.clear()
         flushCount = 0
+        startedExecutions.clear()
+        executionOutcomes.clear()
+        runningExecutions.clear()
+        executionByTask.clear()
+        executionCounter = 0
     }
 
     /** Returns true if a task with [workerClassName] was enqueued. */
