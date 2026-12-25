@@ -360,9 +360,8 @@ class BackendContractSuite(private val subject: ContractSubject) {
     /**
      * A closed backend leaves nobody waiting.
      *
-     * The waiter of an execution that is still running when the backend closes has to be
-     * released: the backend either completes it with a terminal outcome or cancels it. What
-     * it must never do is leave it waiting for an outcome that will never arrive.
+     * Closing releases the waiter. An execution cancelled by the backend reports Cancelled.
+     * When the backend hands off ownership and stops observing, the waiter receives Unknown.
      */
     suspend fun checkCloseCompletesWaiters() {
         val taskId = "kmp-contract-close"
@@ -395,7 +394,7 @@ class BackendContractSuite(private val subject: ContractSubject) {
                 }
             }
         }
-        check(answer == null || answer is ExecutionOutcome.Cancelled) {
+        check(answer == null || answer == ExecutionOutcome.Cancelled || answer == ExecutionOutcome.Unknown) {
             "A closed backend must release the waiters of its executions, was $answer"
         }
     }

@@ -145,15 +145,15 @@ internal class NativeOutcomeRegistry(private val lock: Any) {
         )
     }
 
-    /** Closes observation and releases waiters whose execution can still be recovered with Unknown. */
-    fun completeAll(outcome: ExecutionOutcome, recoverable: Set<String>) {
+    /** Retains confirmed cancellations and detaches every other waiter with Unknown. */
+    fun completeAll(cancelled: Set<String>) {
         val deliveries = synchronized(lock) {
             closed = true
-            val terminal = knownExecutions.filter { it !in recoverable && it !in outcomes }
-                .mapNotNull { prepareOutcome(it, outcome) }
-            val pending = waiters.map { (id, waiter) ->
-                val answer = if (id in recoverable) ExecutionOutcome.Unknown else outcome
-                val deliver: () -> Unit = { waiter.complete(answer) }
+            val terminal = cancelled.filterNot { it in outcomes }.mapNotNull {
+                prepareOutcome(it, ExecutionOutcome.Cancelled)
+            }
+            val pending = waiters.values.map { waiter ->
+                val deliver: () -> Unit = { waiter.complete(ExecutionOutcome.Unknown) }
                 deliver
             }
             waiters.clear()

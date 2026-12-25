@@ -9,10 +9,17 @@ import androidx.work.WorkManager
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -57,9 +64,68 @@ internal class NativeExecutionWork(
     /** Allows testing a failed WorkManager lookup before the recovery attempt completes. */
     internal var refuseLookup: ((UUID) -> Unit)? = null
 
-    suspend fun findFollowUpWork(executionId: UUID): WorkInfo? {
+    suspend fun findWork(executionId: UUID): WorkInfo? {
         refuseLookup?.invoke(executionId)
         return workManager.getWorkInfoById(executionId).await()
+    }
+
+    // Cancelling an await cannot prove that WorkManager stopped enqueuing.
+    suspend fun awaitAcknowledgement(operation: Operation) = withContext(NonCancellable) { operation.result.await() }
+
+    /** A failed acknowledgement may still have committed the work under this execution ID. */
+    @Suppress("TooGenericExceptionCaught") // WorkManager propagates failures from its database executor.
+    suspend fun acknowledgeImmediate(executionId: String, operation: Operation): Result<WorkInfo?> {
+        val failure = try {
+            awaitAcknowledgement(operation)
+            return Result.success(null)
+        } catch (cause: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            IllegalStateException("WorkManager cancelled the enqueue", cause)
+        } catch (cause: Exception) {
+            currentCoroutineContext().ensureActive()
+            cause
+        }
+        val workId = UUID.fromString(executionId)
+        var retryDelay = INITIAL_WORK_MANAGER_RETRY_MS
+        while (true) {
+            val lookup = runCatching { findWork(workId) }
+            lookup.getOrNull()?.let { return Result.success(it) }
+            if (outcomes.isOwned(executionId) || outcomes.outcomeOf(executionId) != null) {
+                return Result.success(null)
+            }
+            if (lookup.isSuccess) return Result.failure(failure)
+            delay(retryDelay)
+            retryDelay = nextWorkManagerRetryDelay(retryDelay)
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // WorkManager forwards failures from its database executor.
+    suspend fun whenFinished(workId: UUID, complete: suspend () -> Unit) {
+        // The worker reports before WorkManager records the result. Wait outside the
+        // worker so APPEND_OR_REPLACE sees a failed prerequisite and can drop it.
+        val finished = try {
+            findWork(workId)?.state?.isFinished != false
+        } catch (cause: Exception) {
+            currentCoroutineContext().ensureActive()
+            Logger.w(LogTags.SCHEDULER, "Could not inspect predecessor $workId: " + cause.message)
+            false
+        }
+        if (finished) {
+            complete()
+        } else {
+            scope.launch {
+                var waitMillis = INITIAL_WORK_MANAGER_RETRY_MS
+                workManager.getWorkInfoByIdFlow(workId)
+                    .retryWhen { cause, _ ->
+                        if (cause !is Exception || cause is CancellationException) return@retryWhen false
+                        delay(waitMillis)
+                        waitMillis = nextWorkManagerRetryDelay(waitMillis)
+                        true
+                    }
+                    .first { it == null || it.state.isFinished }
+                complete()
+            }
+        }
     }
 
     /**
@@ -145,12 +211,22 @@ internal class NativeExecutionWork(
      * is reached by its id. A work that was never handed to WorkManager is not an error: it
      * has nothing to cancel.
      */
-    fun cancel(executionId: String) {
-        val workId = runCatching { UUID.fromString(executionId) }.getOrNull() ?: return
-        runCatching { workManager.cancelWorkById(workId) }
+    fun cancel(executionId: String): Operation? {
+        val workId = runCatching { UUID.fromString(executionId) }.getOrNull() ?: return null
+        return runCatching { workManager.cancelWorkById(workId) }
             .onFailure { cause ->
                 Logger.w(LogTags.SCHEDULER, "Could not cancel the work of the execution: " + cause.message)
             }
+            .getOrNull()
+    }
+
+    /** Requests cancellation and checks for a terminal cancellation without waiting for WorkManager. */
+    fun cancelAndCheck(executionId: String): Boolean {
+        cancel(executionId)
+        return runCatching {
+            val info = workManager.getWorkInfoById(UUID.fromString(executionId))
+            info.isDone && info.get()?.state == WorkInfo.State.CANCELLED
+        }.getOrDefault(false)
     }
 
     private fun WorkInfo.toOutcome(): ExecutionOutcome = when (state) {
@@ -168,3 +244,9 @@ internal class NativeExecutionWork(
         fun executionWorkName(taskId: String): String = "kmp-execution:" + taskId
     }
 }
+
+internal const val INITIAL_WORK_MANAGER_RETRY_MS = 1_000L
+private const val MAX_WORK_MANAGER_RETRY_MS = 30_000L
+
+internal fun nextWorkManagerRetryDelay(waitMillis: Long): Long =
+    (waitMillis * 2).coerceAtMost(MAX_WORK_MANAGER_RETRY_MS)

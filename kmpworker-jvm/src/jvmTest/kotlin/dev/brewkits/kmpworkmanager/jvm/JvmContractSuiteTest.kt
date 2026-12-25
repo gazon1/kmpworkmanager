@@ -5,6 +5,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.background.domain.BackgroundTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionId
 import dev.brewkits.kmpworkmanager.background.domain.ExecutionOutcome
+import dev.brewkits.kmpworkmanager.background.domain.RunNowOutcome
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
@@ -12,9 +13,13 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import dev.brewkits.kmpworkmanager.testing.BackendContractSuite
 import dev.brewkits.kmpworkmanager.testing.ContractSubject
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
 
 /**
  * The JVM backend against the shared contract suite.
@@ -227,6 +232,24 @@ class JvmContractSuiteTest {
         val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
         try {
             suite(worker, runtime).checkCloseCompletesWaiters()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `closing the JVM backend actually cancels its execution`() = runTest {
+        val worker = GatedWorker()
+        val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
+        val subject = JvmSubject(runtime, worker)
+        try {
+            val id = "jvm-cancelled-at-close"
+            subject.registerIdleTask(id, BackendContractSuite.WORKER_KEY)
+            val execution = assertIs<RunNowOutcome.Started>(subject.scheduler.runNow(id)).executionId
+            subject.startWorker(id, execution)
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) { subject.scheduler.awaitExecution(execution) }
+            subject.closeBackend()
+            assertEquals(ExecutionOutcome.Cancelled, waiter.await())
         } finally {
             runtime.close()
         }

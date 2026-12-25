@@ -19,19 +19,15 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.asDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
@@ -61,7 +57,7 @@ import java.util.UUID
  * [NativeExecutionSlots] holds the occupied slots, [NativeOutcomeRegistry] holds the outcomes
  * and their waiters, and [NativeExecutionWork] talks to WorkManager.
  */
-@Suppress("TooManyFunctions") // The coordinator owns the entry points and the handoff protocol.
+@Suppress("TooManyFunctions", "LargeClass") // Lifecycle and handoff decisions share one transition boundary.
 internal class NativeExecutionCoordinator(
     context: Context,
     private val workManager: WorkManager,
@@ -97,6 +93,9 @@ internal class NativeExecutionCoordinator(
 
     /** One owner for lookup, claim and enqueue of a given reservation. */
     private val followUpAttempts = mutableMapOf<String, CompletableDeferred<Unit>>()
+
+    /** Immediate requests submitted under the transition lock and awaiting WorkManager. */
+    private val immediateSubmissions = mutableMapOf<String, ImmediateSubmission>()
 
     /** A retry coroutine per execution ID, recording whether its predecessor reported completion. */
     private val followUpRetries = mutableMapOf<String, Boolean>()
@@ -166,6 +165,7 @@ internal class NativeExecutionCoordinator(
             }
             removed.forEach { cancelExecution(it.executionId) }
             started.forEach { cancelExecution(it) }
+            if (generation != current) invalidateSubmissions(setOf(taskId))
             true
         }
 
@@ -193,6 +193,7 @@ internal class NativeExecutionCoordinator(
             val started = synchronized(lock) { matching.flatMap { startedFollowUps.remove(it).orEmpty() } }
             removed.forEach { cancelExecution(it.executionId) }
             started.forEach { cancelExecution(it) }
+            invalidateSubmissions(matching)
         }
     }
 
@@ -207,6 +208,15 @@ internal class NativeExecutionCoordinator(
         val deliver = outcomes.prepareOutcome(executionId, ExecutionOutcome.Cancelled)
         work.cancel(executionId)
         deliver?.invoke()
+    }
+
+    /** The request was already submitted, so cancellation is ordered after it in WorkManager. */
+    private fun invalidateSubmissions(taskIds: Set<String>) {
+        val obsolete = synchronized(lock) { immediateSubmissions.values.filter { it.taskId in taskIds } }
+        obsolete.forEach { submission ->
+            work.cancel(submission.executionId)
+            submission.acknowledgement.complete(staleImmediateRequest())
+        }
     }
 
     private fun canHandleReservation(taskId: String, followUp: PersistedFollowUp): Boolean =
@@ -264,6 +274,7 @@ internal class NativeExecutionCoordinator(
             val snapshot = store.registration(taskId) ?: return RunNowOutcome.UnknownTask
             when (val decision = decideRunNow(taskId, snapshot, lastChance = attempt >= RUN_NOW_ATTEMPTS)) {
                 is RunNowDecision.Finished -> return decision.outcome
+                is RunNowDecision.AwaitAcknowledgement -> return awaitImmediateWork(decision)
                 // The registration changed while the request was prepared: the request starts
                 // over with the registration that is current now.
                 RunNowDecision.Stale -> Unit
@@ -340,7 +351,7 @@ internal class NativeExecutionCoordinator(
 
                 val unstartedId = slot?.executionId ?: pending?.id?.toString()
                 if (unstartedId != null) {
-                    return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(unstartedId)))
+                    return coalesceImmediateWork(unstartedId)
                 }
 
                 // The task is idle: the request starts an execution of its own.
@@ -348,15 +359,10 @@ internal class NativeExecutionCoordinator(
                 slots.occupy(taskId, executionId, task.generation, executionWork = true)
                 RunNowRequest(task, executionId)
             }
-            val followUp = request.followUp
+            val followUp = request.followUp ?: return startImmediateWork(taskId, request)
             val executionId = ExecutionId(request.executionId)
-            val outcome = if (followUp != null) {
-                if (commitReservation(taskId, followUp)) RunNowOutcome.Queued(executionId)
-                else RunNowOutcome.Rejected(RunNowRejection.INVALID_REQUEST, "The follow-up could not be stored")
-            } else {
-                startImmediateWork(taskId, request)
-                RunNowOutcome.Started(executionId)
-            }
+            val outcome = if (commitReservation(taskId, followUp)) RunNowOutcome.Queued(executionId)
+            else RunNowOutcome.Rejected(RunNowRejection.INVALID_REQUEST, "The follow-up could not be stored")
             RunNowDecision.Finished(outcome)
         }
     }
@@ -367,27 +373,88 @@ internal class NativeExecutionCoordinator(
         else -> scheduled?.id?.toString()
     }
 
-    private data class RunNowRequest(
-        val task: RegisteredTask,
-        val executionId: String,
-        val followUp: PersistedFollowUp? = null
-    )
+    private fun coalesceImmediateWork(executionId: String): RunNowDecision {
+        val submission = immediateSubmissions[executionId]
+        return if (submission == null) RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(executionId)))
+        else RunNowDecision.AwaitAcknowledgement(submission)
+    }
 
-    private fun startImmediateWork(taskId: String, request: RunNowRequest) {
+    /** Called under the transition lock so invalidation cannot overtake the submission. */
+    private fun startImmediateWork(taskId: String, request: RunNowRequest): RunNowDecision.AwaitAcknowledgement {
+        val submission = ImmediateSubmission(taskId, request.executionId, request.task.generation)
+        synchronized(lock) { immediateSubmissions[submission.executionId] = submission }
         var submitted = false
         try {
-            work.enqueue(taskId, request.task, request.executionId, FollowUpOrigin.RUN_NOW)
+            val operation = work.enqueue(taskId, request.task, request.executionId, FollowUpOrigin.RUN_NOW)
             submitted = true
+            return RunNowDecision.AwaitAcknowledgement(submission, operation)
         } finally {
-            synchronized(lock) {
-                if (!submitted) {
-                    slots.release(taskId, request.executionId)
-                } else if (outcomes.outcomeOf(request.executionId) == null) {
-                    outcomes.markKnown(request.executionId)
-                }
+            if (!submitted) synchronized(lock) {
+                immediateSubmissions.remove(submission.executionId)
+                slots.release(taskId, request.executionId)
             }
         }
     }
+
+    private suspend fun awaitImmediateWork(decision: RunNowDecision.AwaitAcknowledgement): RunNowOutcome {
+        val operation = decision.operation
+        if (operation != null) {
+            scope.launch { confirmImmediateWork(decision.submission, operation) }
+        }
+        val outcome = decision.submission.acknowledgement.await()
+        return if (operation == null && outcome is RunNowOutcome.Started) {
+            RunNowOutcome.Coalesced(outcome.executionId)
+        } else outcome
+    }
+
+    private suspend fun confirmImmediateWork(submission: ImmediateSubmission, operation: Operation) {
+        val acknowledged = work.acknowledgeImmediate(submission.executionId, operation)
+        val failure = acknowledged.exceptionOrNull()
+        val finished = acknowledged.getOrNull()?.state?.isFinished == true
+        val (rejection, cancellation, successor) = transition {
+            val refusal = immediateRefusal(submission)
+            val cancel = if (failure == null && refusal?.reason == RunNowRejection.INVALID_REQUEST) {
+                work.cancel(submission.executionId)
+            } else null
+            val followUp = if (failure != null) {
+                releaseImmediateSubmission(submission, releaseSlot = true)
+                // An enqueue-policy successor may already be durable behind this submission.
+                store.followUp(submission.taskId)?.takeIf { it.waitsFor == submission.executionId }
+            } else null
+            Triple(refusal, cancel, followUp)
+        }
+        val cancelled = cancellation != null && runCatching { cancellation.result.await() }.isSuccess
+        if (failure == null) releaseImmediateSubmission(submission, releaseSlot = cancelled || finished)
+        when {
+            rejection != null -> submission.acknowledgement.complete(rejection)
+            failure != null -> submission.acknowledgement.completeExceptionally(failure)
+            else -> submission.acknowledgement.complete(RunNowOutcome.Started(ExecutionId(submission.executionId)))
+        }
+        if (successor != null && rejection == null) {
+            handleFollowUp(submission.taskId, successor, predecessorFinished = true)
+        }
+    }
+
+    private fun releaseImmediateSubmission(submission: ImmediateSubmission, releaseSlot: Boolean) {
+        synchronized(lock) {
+            immediateSubmissions.remove(submission.executionId)
+            if (releaseSlot && slots.current(submission.taskId)?.started == false) {
+                slots.release(submission.taskId, submission.executionId)
+            }
+        }
+    }
+
+    private fun immediateRefusal(submission: ImmediateSubmission): RunNowOutcome.Rejected? = synchronized(lock) {
+        when {
+            closed -> RunNowOutcome.Rejected(RunNowRejection.BACKEND_CLOSED)
+            store.generation(submission.taskId) != submission.generation || store.isBlocked(submission.taskId) ->
+                staleImmediateRequest()
+            else -> null
+        }
+    }
+
+    private fun staleImmediateRequest(): RunNowOutcome.Rejected =
+        RunNowOutcome.Rejected(RunNowRejection.INVALID_REQUEST, "The task registration changed during submission")
 
     /**
      * Decides what an enqueue request with
@@ -525,7 +592,9 @@ internal class NativeExecutionCoordinator(
         synchronized(lock) {
             if (closed) return@synchronized false
             val slot = slots.current(taskId)
-            if (slot != null && slot.executionId != executionId) {
+            val registrationChanged = slot?.generation != store.generation(taskId)
+            val staleSlot = slot?.executionWork == true && (registrationChanged || store.isBlocked(taskId))
+            if (staleSlot || (slot != null && slot.executionId != executionId)) {
                 Logger.i(
                     LogTags.SCHEDULER,
                     "Task is busy with another execution - the new execution waits for it"
@@ -580,38 +649,11 @@ internal class NativeExecutionCoordinator(
         deliver?.invoke()
 
         if (workManagerPredecessor != null) {
-            finishAfterWorkManager(taskId, workManagerPredecessor)
+            work.whenFinished(workManagerPredecessor) {
+                finishWorkManagerExecution(taskId, workManagerPredecessor.toString())
+            }
         } else if (reserved != null) {
             handleFollowUp(taskId, reserved, predecessorFinished = true)
-        }
-    }
-
-    @Suppress("TooGenericExceptionCaught") // WorkManager forwards failures from its database executor.
-    private suspend fun finishAfterWorkManager(taskId: String, workId: UUID) {
-        // The worker reports before WorkManager records the result. Wait outside the
-        // worker so APPEND_OR_REPLACE sees a failed prerequisite and can drop it.
-        val finished = try {
-            work.findFollowUpWork(workId)?.state?.isFinished != false
-        } catch (cause: Exception) {
-            currentCoroutineContext().ensureActive()
-            Logger.w(LogTags.SCHEDULER, "Could not inspect predecessor $workId: " + cause.message)
-            false
-        }
-        if (finished) {
-            finishWorkManagerExecution(taskId, workId.toString())
-        } else {
-            scope.launch {
-                var waitMillis = INITIAL_FOLLOW_UP_RETRY_MS
-                workManager.getWorkInfoByIdFlow(workId)
-                    .retryWhen { cause, _ ->
-                        if (cause !is Exception || cause is CancellationException) return@retryWhen false
-                        delay(waitMillis)
-                        waitMillis = nextRetryDelay(waitMillis)
-                        true
-                    }
-                    .first { it == null || it.state.isFinished }
-                finishWorkManagerExecution(taskId, workId.toString())
-            }
         }
     }
 
@@ -695,7 +737,7 @@ internal class NativeExecutionCoordinator(
 
     private suspend fun retryFollowUpWithBackoff(taskId: String, followUp: PersistedFollowUp) {
         val id = followUp.executionId
-        var waitMillis = INITIAL_FOLLOW_UP_RETRY_MS
+        var waitMillis = INITIAL_WORK_MANAGER_RETRY_MS
         try {
             while (true) {
                 delay(waitMillis)
@@ -710,16 +752,13 @@ internal class NativeExecutionCoordinator(
                         }
                     }
                 }
-                waitMillis = nextRetryDelay(waitMillis)
+                waitMillis = nextWorkManagerRetryDelay(waitMillis)
             }
         } catch (cancelled: CancellationException) {
             synchronized(lock) { followUpRetries.remove(id) }
             throw cancelled
         }
     }
-
-    private fun nextRetryDelay(waitMillis: Long): Long =
-        (waitMillis * 2).coerceAtMost(MAX_FOLLOW_UP_RETRY_MS)
 
     /**
      * Reconciles startup and runtime attempts by WorkManager ID. A TRANSFERRING reservation
@@ -739,7 +778,7 @@ internal class NativeExecutionCoordinator(
             discardFollowUp(taskId, followUp, ExecutionOutcome.Skipped("The follow-up has an invalid execution ID"))
             return
         }
-        val accepted = work.findFollowUpWork(workId)
+        val accepted = work.findWork(workId)
         if (accepted != null) {
             confirmHandoff(taskId, followUp, finished = accepted.state.isFinished)
             return
@@ -755,7 +794,7 @@ internal class NativeExecutionCoordinator(
             // A missing WorkManager record is an ended predecessor. An occupied local
             // slot still takes precedence over a terminal WorkManager record.
             if (synchronized(lock) { slots.current(taskId)?.executionId == followUp.waitsFor }) return
-            if (work.findFollowUpWork(predecessor)?.state?.isFinished == false) return
+            if (work.findWork(predecessor)?.state?.isFinished == false) return
         }
         transferFollowUp(taskId, followUp)
     }
@@ -794,7 +833,7 @@ internal class NativeExecutionCoordinator(
         try {
             // Cancellation of an await cannot prove that WorkManager stopped enqueuing.
             // Hold the attempt until the Operation settles, with no transition lock held.
-            withContext(NonCancellable) { operation.result.await() }
+            work.awaitAcknowledgement(operation)
             confirmed = true
         } finally {
             if (!confirmed) releaseUnstartedFollowUp(taskId, followUp)
@@ -850,8 +889,6 @@ internal class NativeExecutionCoordinator(
     companion object {
         /** How often a run-now request starts over when its registration changed. */
         private const val RUN_NOW_ATTEMPTS = 3
-        private const val INITIAL_FOLLOW_UP_RETRY_MS = 1_000L
-        private const val MAX_FOLLOW_UP_RETRY_MS = 30_000L
     }
 
     /** Releases every reservation: the backend is closing and starts no new work. */
@@ -861,19 +898,25 @@ internal class NativeExecutionCoordinator(
                 if (closed) return
                 closed = true
             }
+            val unconfirmed = synchronized(lock) {
+                immediateSubmissions.values.toList().also { immediateSubmissions.clear() }
+            }
+            unconfirmed.forEach {
+                it.acknowledgement.complete(RunNowOutcome.Rejected(RunNowRejection.BACKEND_CLOSED))
+            }
             val removed = store.dropFollowUps()
             val recoverable = if (removed == null) {
                 store.followUps().values.mapTo(mutableSetOf()) { it.executionId }
-            } else {
-                removed.forEach { cancelExecution(it.executionId) }
-                emptySet()
-            }
+            } else emptySet()
             val started = synchronized(lock) {
                 slots.clear()
                 startedFollowUps.values.flatten().also { startedFollowUps.clear() }
             }
-            started.filterNot { it in recoverable }.forEach(::cancelExecution)
-            outcomes.completeAll(ExecutionOutcome.Cancelled, recoverable)
+            val (reserved, transferring) = removed.orEmpty().partition { it.state == FollowUpState.RESERVED }
+            val cancelled = reserved.mapTo(mutableSetOf()) { it.executionId }
+            val submitted = (started + transferring.map { it.executionId }).toSet() - recoverable - cancelled
+            submitted.filterTo(cancelled, work::cancelAndCheck)
+            outcomes.completeAll(cancelled)
             store.close()
         }
         scope.cancel()
@@ -915,6 +958,24 @@ internal object NativeExecutionCoordinatorHolder {
         coordinator = null
     }
 }
+
+private data class RunNowRequest(
+    val task: RegisteredTask,
+    val executionId: String,
+    val followUp: PersistedFollowUp? = null
+)
+
+private class ImmediateSubmission(val taskId: String, val executionId: String, val generation: Long) {
+    val acknowledgement = CompletableDeferred<RunNowOutcome>()
+}
+
+private sealed interface RunNowDecision {
+    data class Finished(val outcome: RunNowOutcome) : RunNowDecision
+    data class AwaitAcknowledgement(val submission: ImmediateSubmission, val operation: Operation? = null) :
+        RunNowDecision
+    data object Stale : RunNowDecision
+}
+
 
 /** The origin of an execution: a run-now request or a follow-up of an enqueue request. */
 internal enum class FollowUpOrigin { RUN_NOW, ENQUEUE }
@@ -976,15 +1037,6 @@ private fun refusalOf(
         "The deadline of the task has passed"
     )
     else -> null
-}
-
-/** The decision a run-now request came to. */
-internal sealed interface RunNowDecision {
-    /** The request was decided. */
-    data class Finished(val outcome: RunNowOutcome) : RunNowDecision
-
-    /** The registration changed while the request was prepared: the request starts over. */
-    data object Stale : RunNowDecision
 }
 
 /** The execution that occupies the slot of a task. */
