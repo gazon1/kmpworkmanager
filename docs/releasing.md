@@ -188,23 +188,29 @@ npm run lint:commits
    release.
 2. `@semantic-release/release-notes-generator` (angular preset, same `parserOpts`) generates
    notes from the commits since the previous tag.
-3. `@semantic-release/changelog` prepends the generated notes to `CHANGELOG.md`, keeping the
+3. `scripts/release/semantic-release-recovery-guard.cjs` runs before the changelog plugin:
+   for a recovered release commit it verifies the calculated version against the release
+   commit message and removes the existing generated changelog section so
+   `@semantic-release/changelog` writes the identical section back without creating a diff.
+   Normal releases pass through unchanged.
+4. `@semantic-release/changelog` prepends the generated notes to `CHANGELOG.md`, keeping the
    existing header and all previous release entries. **The committed CHANGELOG is preserved**
    as a tested writer decision; `git-cliff` and `cliff.toml` are removed so there is no second
    changelog format or duplicate section.
-4. `scripts/release/semantic-release-version-sync.cjs` (local plugin) writes the version into
+5. `scripts/release/semantic-release-version-sync.cjs` (local plugin) writes the version into
    `gradle.properties` (`VERSION_NAME`, without a `v`) and every current JitPack dependency
    coordinate in the installation READMEs/docs as the exact `vX.Y.Z` Git tag (JitPack's version
    is the tag itself). Historical migration guides, release notes and the deliberate Ktor 2 pin
    are not rewritten. The operation is idempotent.
-5. `@semantic-release/git` commits the updated files with
+6. `@semantic-release/git` commits the updated files with
    `chore(release): <version> [skip ci]` and pushes `main`. Because the commit moves `HEAD`,
    semantic-release tags the **release commit** (not the pre-release commit), so `VERSION_NAME`,
-   the README coordinates and `CHANGELOG.md` at the tag all match the tag.
-6. `scripts/release/semantic-release-notes-limit.cjs` truncates only the GitHub release body if
+   the README coordinates and `CHANGELOG.md` at the tag all match the tag. In recovery there
+   are no updated files left, so it creates no second commit.
+7. `scripts/release/semantic-release-notes-limit.cjs` truncates only the GitHub release body if
    a large release would exceed GitHub's 125000-character limit (at a line boundary, with a
    marker pointing at the compare link). The full notes remain in `CHANGELOG.md`.
-7. `@semantic-release/github` publishes the GitHub Release for the tag with the generated notes.
+8. `@semantic-release/github` publishes the GitHub Release for the tag with the generated notes.
    `draftRelease` is `false` here because this repository has no artifact-attaching release
    workflow that would publish a draft; a draft would otherwise remain unpublished.
 
@@ -232,10 +238,45 @@ first release as `1.0.0`.
 
 ### Recovery
 
-- **Release run failed before the tag was pushed:** fix the cause and re-run the failed job
-  (or let the next push to `main` run it). semantic-release is idempotent: an existing tag is
-  detected as the previous release and no duplicate tag is created. The main-tip checks refuse
-  a stale commit instead of publishing it.
+`@semantic-release/git` commits and pushes the release commit during `prepare`, while
+semantic-release creates and pushes the tag only after `prepare` succeeds. If the job fails in
+between, `main` already contains the release commit but the immutable tag is missing. The
+publication job's state resolver handles this exact state without a second release mechanism:
+
+- **Normal publication:** `origin/main` is the verified `github.sha`; the workflow checks out
+  that commit, verifies the state again immediately before semantic-release, and runs it.
+- **Recovery of an unfinished release:** `origin/main` is exactly one commit whose only parent
+  is `github.sha`, whose message is `chore(release): X.Y.Z [skip ci]`, whose
+  `gradle.properties` `VERSION_NAME` is `X.Y.Z`, and whose tag `vX.Y.Z` does not exist. The
+  workflow checks out that release commit instead of the old `github.sha` and runs
+  semantic-release from it.
+
+The state contract is implemented once in
+`scripts/release/semantic-release-release-state.cjs`: `resolve` chooses the checkout SHA and
+`verify` repeats the same check immediately before `npx semantic-release`. The workflow refuses
+to continue (without creating a tag or release) when `origin/main` is anything else: an
+arbitrary commit, more than one extra commit, a commit whose parent is not `github.sha`, an
+unknown or extra-body release message, a mismatched `VERSION_NAME`, an existing tag, or any
+change of `main` between the two checks. An existing tag is never moved or overwritten.
+
+A recovery rerun is idempotent. The local `semantic-release-recovery-guard.cjs` plugin runs
+before `@semantic-release/changelog` and before `@semantic-release/git`:
+
+- its `verifyRelease` hook refuses a release commit whose message version differs from the
+  version semantic-release calculated (the usual consequence of an arbitrary or stale commit);
+- its `prepare` hook verifies `VERSION_NAME` and every current JitPack coordinate reference is
+  already synchronized, checks that the release notes for `X.Y.Z` exist exactly once, and
+  removes the existing generated section from `CHANGELOG.md` immediately before
+  `@semantic-release/changelog` writes the identical section back. This is required because the
+  installed `@semantic-release/changelog` prepends unconditionally and is not idempotent on its
+  own;
+- `@semantic-release/git` then finds no modified files and does not create a second release
+  commit; semantic-release creates and pushes the tag on the existing release commit;
+- the guard restores the original changelog if a later step fails, so a rejected run leaves no
+  partial working-tree change.
+
+- **Re-run the failed publication job** after an interruption between the release commit and
+  the tag. Do not run a manual publish: `workflow_dispatch` is intentionally dry-run only.
 - **Tag pushed but the GitHub Release is missing** (for example a transient GitHub API error):
   the tag is already the release contract. Do not move or delete it. Create the missing GitHub
   Release for the tag from the generated changelog section:
@@ -244,12 +285,10 @@ first release as `1.0.0`.
   gh release create vX.Y.Z --title vX.Y.Z --notes-file <(sed -n ... CHANGELOG.md)
   ```
 
-- **A release commit is on `main` but the tag push failed:** re-run the release job; the
-  release commit message has no release type, the version calculation produces the same
-  version, the version-sync is idempotent and the tag is created at the release commit.
-- **`main` moved while the release was waiting:** the run ends without a tag or release; the
-  next push to `main` computes the version from all commits since the previous tag, including
-  the skipped commit.
+  The workflow does not accept an already-tagged release as recovery.
+- **`main` moved while the release was waiting:** the resolver/verifier ends without a tag or
+  release; the next push to `main` computes the version from the commits since the previous
+  tag.
 - **A tag must not be rewritten:** published tags and JitPack artifacts are immutable for
   consumers. Fix forward with a new patch/minor/major release.
 

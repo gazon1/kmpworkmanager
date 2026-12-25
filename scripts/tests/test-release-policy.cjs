@@ -137,6 +137,95 @@ function createCommitlintRepo() {
     return { dir, env, git, commit, lintRange, lintTitle, cleanup };
 }
 
+function createReleaseFixture() {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "kmpwm-recovery-"));
+    const work = path.join(temp, "work");
+    const origin = path.join(temp, "origin.git");
+    fs.mkdirSync(work, { recursive: true });
+    const env = { ...process.env, NODE_ENV: "development" };
+    for (const variable of ["CI", "GITHUB_ACTIONS", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REF", "GITHUB_EVENT_NAME"]) {
+        delete env[variable];
+    }
+    const git = (args, allowFailure = false) => {
+        const result = runProcess("git", args, { cwd: work, env });
+        if (result.status !== 0 && !allowFailure) {
+            throw new Error(`git ${args.join(" ")} failed:\n${result.stdout}\n${result.stderr}`);
+        }
+        return result.stdout.trim();
+    };
+    const gitOrigin = (args) => {
+        const result = runProcess("git", args, { cwd: origin, env });
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout.trim();
+    };
+    const config = loadReleaserc();
+    config.plugins = config.plugins.filter((entry) => {
+        const name = Array.isArray(entry) ? entry[0] : entry;
+        return name !== "@semantic-release/github";
+    });
+    fs.writeFileSync(path.join(work, ".releaserc.json"), JSON.stringify(config, null, 2));
+    const gitPlugin = pluginConfig(config, "@semantic-release/git");
+    for (const file of gitPlugin.assets) {
+        const target = path.join(work, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.copyFileSync(path.join(ROOT, file), target);
+    }
+    fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
+    fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "release-test@example.invalid"]);
+    git(["config", "user.name", "release test"]);
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "chore: baseline"]);
+    git(["tag", "v4.0.0"]);
+    const bareInit = runProcess("git", ["init", "-q", "--bare", "--initial-branch=main", origin], { env });
+    assert.equal(bareInit.status, 0, bareInit.stderr);
+    git(["remote", "add", "origin", `file://${origin}`]);
+    git(["push", "-q", "origin", "main", "--tags"]);
+
+    let fileIndex = 0;
+    const commit = (message, files = {}) => {
+        const entries = Object.entries(files);
+        if (entries.length === 0) {
+            fileIndex += 1;
+            fs.writeFileSync(path.join(work, `change-${fileIndex}.txt`), `${fileIndex}\n`);
+        } else {
+            for (const [relative, content] of entries) {
+                fs.writeFileSync(path.join(work, relative), content);
+            }
+        }
+        git(["add", "-A"]);
+        git(["commit", "-q", "-m", message]);
+    };
+    const release = (extraEnv = {}) =>
+        runProcess(
+            path.join(ROOT, "node_modules/.bin/semantic-release"),
+            ["--no-ci", "-r", `file://${origin}`],
+            { cwd: work, env: { ...env, ...extraEnv }, timeout: 120000 }
+        );
+    const runState = (mode, args = []) =>
+        runProcess(
+            process.execPath,
+            [path.join(ROOT, "scripts/release/semantic-release-release-state.cjs"), mode, ...args],
+            { cwd: work, env, timeout: 120000 }
+        );
+    const cleanup = () => fs.rmSync(temp, { recursive: true, force: true });
+    return { work, origin, env, git, gitOrigin, commit, release, runState, cleanup };
+}
+
+function parseKeyValueOutput(stdout) {
+    return Object.fromEntries(
+        stdout
+            .trim()
+            .split(/\n+/)
+            .filter(Boolean)
+            .map((line) => {
+                const index = line.indexOf("=");
+                return [line.slice(0, index), line.slice(index + 1)];
+            })
+    );
+}
+
 async function main() {
     await test("pinned release toolchain and lockfile are consistent", () => {
         const pkg = readJson("package.json");
@@ -242,6 +331,11 @@ async function main() {
         // The changelog is written from the full notes; the git commit updates gitHead and
         // regenerates notes; the limit plugin runs last so the GitHub release body is bounded.
         assert.ok(pluginIndex("@semantic-release/changelog") < pluginIndex("@semantic-release/git"));
+        assert.ok(
+            pluginIndex("./scripts/release/semantic-release-recovery-guard.cjs") <
+                pluginIndex("@semantic-release/changelog"),
+            "recovery guard must run before the changelog prepare hook"
+        );
         assert.ok(pluginIndex("@semantic-release/git") < pluginIndex("./scripts/release/semantic-release-notes-limit.cjs"));
         assert.ok(pluginIndex("./scripts/release/semantic-release-notes-limit.cjs") < pluginIndex("@semantic-release/github"));
     });
@@ -258,10 +352,34 @@ async function main() {
         assert.match(workflow, /contents: write/);
         assert.match(workflow, /fetch-depth: 0/);
         assert.match(workflow, /cancel-in-progress: false/);
-        assert.match(workflow, /The commit must be the tip of main/);
-        assert.match(workflow, /main must still be at this commit/);
         assert.match(workflow, /Require the migration baseline tag/);
         assert.match(workflow, /refs\/tags\/v4\.0\.0/);
+        assert.doesNotMatch(workflow, /The commit must be the tip of main/);
+        assert.doesNotMatch(workflow, /main must still be at this commit/);
+        assert.match(workflow, /Resolve release state/);
+        assert.match(workflow, /semantic-release-release-state\.cjs resolve/);
+        assert.match(workflow, /Check out the verified or recovery commit/);
+        assert.match(workflow, /git checkout --detach/);
+        assert.match(workflow, /Verify release state immediately before release/);
+        assert.match(workflow, /semantic-release-release-state\.cjs verify/);
+        assert.match(workflow, /RELEASE_MODE:/);
+        assert.match(workflow, /RELEASE_TARGET_SHA:/);
+        assert.match(workflow, /RELEASE_MAIN_TIP:/);
+        assert.match(workflow, /RELEASE_CHECKOUT_SHA:/);
+        assert.match(workflow, /RELEASE_VERSION:/);
+        const resolveIndex = workflow.indexOf("semantic-release-release-state.cjs resolve");
+        const checkoutIndex = workflow.indexOf("git checkout --detach");
+        const verifyIndex = workflow.indexOf("semantic-release-release-state.cjs verify");
+        const createIndex = workflow.indexOf("name: Create the release");
+        assert.ok(resolveIndex >= 0, "workflow must resolve the release state before publishing");
+        assert.ok(resolveIndex < checkoutIndex, "workflow must check out the resolved commit after resolving state");
+        assert.ok(checkoutIndex < verifyIndex, "workflow must verify state after checking out the release commit");
+        assert.ok(verifyIndex < createIndex, "workflow must verify state immediately before semantic-release");
+        const dispatchSection = workflow.slice(
+            workflow.indexOf("  workflow_dispatch:"),
+            workflow.indexOf("# Serialised")
+        );
+        assert.doesNotMatch(dispatchSection, /inputs:/, "manual dispatch must remain a dry run without publish inputs");
         assert.match(workflow, /Verify the tagged release from a clean JitPack consumer/);
         assert.match(workflow, /JITPACK_VERSION="\$TAG" scripts\/test-jitpack-consumer\.sh/);
         assert.match(workflow, /git describe --tags --exact-match HEAD/);
@@ -684,6 +802,384 @@ async function main() {
             assert.equal(result.status, 0, `merge commit in range broke commitlint:\n${result.stdout}\n${result.stderr}`);
         } finally {
             repo.cleanup();
+        }
+    });
+
+    await test("release state accepts a normal tip and a single valid recovery release commit", () => {
+        const normal = createReleaseFixture();
+        try {
+            const target = normal.git(["rev-parse", "HEAD"]);
+            const resolved = normal.runState("resolve", ["--target-sha", target]);
+            assert.equal(resolved.status, 0, resolved.stderr);
+            const state = parseKeyValueOutput(resolved.stdout);
+            assert.equal(state.mode, "normal");
+            assert.equal(state.main_tip, target);
+            assert.equal(state.checkout_sha, target);
+            assert.equal(state.version, "");
+            assert.equal(state.tag, "");
+            const verified = normal.runState("verify", [
+                "--target-sha", target,
+                "--expected-mode", "normal",
+                "--expected-main-tip", target,
+                "--expected-checkout-sha", target,
+                "--expected-version", "",
+            ]);
+            assert.equal(verified.status, 0, `${verified.stdout}\n${verified.stderr}`);
+        } finally {
+            normal.cleanup();
+        }
+
+        const recovery = createReleaseFixture();
+        try {
+            const target = recovery.git(["rev-parse", "HEAD"]);
+            recovery.commit("chore(release): 4.1.0 [skip ci]", {
+                "gradle.properties": readFile(recovery.work, "gradle.properties").replace(
+                    /^VERSION_NAME=.*$/m,
+                    "VERSION_NAME=4.1.0"
+                ),
+            });
+            const releaseCommit = recovery.git(["rev-parse", "HEAD"]);
+            recovery.git(["push", "-q", "origin", "main"]);
+            const resolved = recovery.runState("resolve", ["--target-sha", target]);
+            assert.equal(resolved.status, 0, `${resolved.stdout}\n${resolved.stderr}`);
+            const state = parseKeyValueOutput(resolved.stdout);
+            assert.equal(state.mode, "recovery");
+            assert.equal(state.main_tip, releaseCommit);
+            assert.equal(state.checkout_sha, releaseCommit);
+            assert.equal(state.version, "4.1.0");
+            assert.equal(state.tag, "v4.1.0");
+            const verified = recovery.runState("verify", [
+                "--target-sha", target,
+                "--expected-mode", "recovery",
+                "--expected-main-tip", releaseCommit,
+                "--expected-checkout-sha", releaseCommit,
+                "--expected-version", "4.1.0",
+            ]);
+            assert.equal(verified.status, 0, `${verified.stdout}\n${verified.stderr}`);
+        } finally {
+            recovery.cleanup();
+        }
+    });
+
+    await test("release state rejects every invalid recovery shape", () => {
+        const updateVersion = (repo, version) =>
+            readFile(repo.work, "gradle.properties").replace(
+                /^VERSION_NAME=.*$/m,
+                `VERSION_NAME=${version}`
+            );
+        const scenarios = [
+            {
+                name: "an arbitrary commit on top of the verified SHA",
+                expected: /not a recognized release commit|neither the verified commit/i,
+                prepare: (repo, _target) => {
+                    repo.commit("feat: unrelated change");
+                    repo.git(["push", "-q", "origin", "main"]);
+                },
+            },
+            {
+                name: "several commits on top of the verified SHA",
+                expected: /neither the verified commit|single release commit/i,
+                prepare: (repo, _target) => {
+                    repo.commit("chore(release): 4.1.0 [skip ci]", {
+                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    });
+                    repo.commit("fix: unrelated follow-up");
+                    repo.git(["push", "-q", "origin", "main"]);
+                },
+            },
+            {
+                name: "a release commit whose parent is not the verified SHA",
+                expected: /neither the verified commit|single release commit/i,
+                prepare: (repo, _target) => {
+                    repo.commit("feat: intermediate commit");
+                    repo.commit("chore(release): 4.1.0 [skip ci]", {
+                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    });
+                    repo.git(["push", "-q", "origin", "main"]);
+                },
+            },
+            {
+                name: "a release commit with an unknown message format",
+                expected: /not a recognized release commit/i,
+                prepare: (repo, _target) => {
+                    repo.commit("chore(release): 4.1.0", {
+                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    });
+                    repo.git(["push", "-q", "origin", "main"]);
+                },
+            },
+            {
+                name: "a release commit with an extra body",
+                expected: /not a recognized release commit/i,
+                prepare: (repo, _target) => {
+                    repo.commit("chore(release): 4.1.0 [skip ci]\n\nunexpected body", {
+                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    });
+                    repo.git(["push", "-q", "origin", "main"]);
+                },
+            },
+            {
+                name: "a release commit whose version does not match VERSION_NAME",
+                expected: /VERSION_NAME/i,
+                prepare: (repo, _target) => {
+                    repo.commit("chore(release): 4.1.0 [skip ci]");
+                    repo.git(["push", "-q", "origin", "main"]);
+                },
+            },
+            {
+                name: "a release commit whose tag already exists",
+                expected: /tag v4\.1\.0 already exists/i,
+                prepare: (repo, _target) => {
+                    repo.commit("chore(release): 4.1.0 [skip ci]", {
+                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    });
+                    repo.git(["tag", "v4.1.0"]);
+                    repo.git(["push", "-q", "origin", "main", "--tags"]);
+                },
+            },
+        ];
+        for (const scenario of scenarios) {
+            const repo = createReleaseFixture();
+            try {
+                const target = repo.git(["rev-parse", "HEAD"]);
+                scenario.prepare(repo, target);
+                const result = repo.runState("resolve", ["--target-sha", target]);
+                assert.notEqual(result.status, 0, `state resolver accepted: ${scenario.name}`);
+                const output = `${result.stdout}\n${result.stderr}`;
+                assert.match(output, scenario.expected, `wrong rejection reason for ${scenario.name}`);
+            } finally {
+                repo.cleanup();
+            }
+        }
+    });
+
+    await test("release state verify rejects a main change between checks", () => {
+        for (const mode of ["normal", "recovery"]) {
+            const repo = createReleaseFixture();
+            try {
+                const target = repo.git(["rev-parse", "HEAD"]);
+                if (mode === "recovery") {
+                    repo.commit("chore(release): 4.1.0 [skip ci]", {
+                        "gradle.properties": readFile(repo.work, "gradle.properties").replace(
+                            /^VERSION_NAME=.*$/m,
+                            "VERSION_NAME=4.1.0"
+                        ),
+                    });
+                    repo.git(["push", "-q", "origin", "main"]);
+                }
+                const resolved = repo.runState("resolve", ["--target-sha", target]);
+                assert.equal(resolved.status, 0, resolved.stderr);
+                const state = parseKeyValueOutput(resolved.stdout);
+                assert.equal(state.mode, mode);
+
+                repo.commit("feat: main moved while checks were in flight");
+                repo.git(["push", "-q", "origin", "main"]);
+                const verified = repo.runState("verify", [
+                    "--target-sha", target,
+                    "--expected-mode", state.mode,
+                    "--expected-main-tip", state.main_tip,
+                    "--expected-checkout-sha", state.checkout_sha,
+                    "--expected-version", state.version,
+                ]);
+                assert.notEqual(verified.status, 0, `verify accepted moved main in ${mode} mode`);
+                assert.match(`${verified.stdout}\n${verified.stderr}`, /main|release|commit/i);
+            } finally {
+                repo.cleanup();
+            }
+        }
+    });
+
+    await test("recovery rerun is idempotent, tags the release commit and keeps existing tags immutable", () => {
+        const repo = createReleaseFixture();
+        try {
+            repo.commit("feat: add first feature");
+            repo.commit("fix: resolve the bug");
+            const target = repo.git(["rev-parse", "HEAD"]);
+
+            const first = repo.release();
+            assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+            const releaseCommit = repo.git(["rev-parse", "HEAD"]);
+            assert.equal(repo.git(["rev-parse", "HEAD^"]), target);
+            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.gitOrigin(["rev-parse", "refs/heads/main"]), releaseCommit);
+            assert.equal(repo.gitOrigin(["rev-parse", "refs/tags/v4.1.0^{commit}"]), releaseCommit);
+
+            const changelogBefore = readFile(repo.work, "CHANGELOG.md");
+            const gradleBefore = readFile(repo.work, "gradle.properties");
+            const readmeBefore = readFile(repo.work, "README.md");
+            const commitCountBefore = repo.git(["rev-list", "--count", "HEAD"]);
+
+            // Model the failure after @semantic-release/git pushed the release commit but before
+            // semantic-release created/pushed the tag.
+            repo.git(["tag", "-d", "v4.1.0"]);
+            repo.git(["push", "-q", "origin", ":refs/tags/v4.1.0"]);
+            const state = parseKeyValueOutput(
+                repo.runState("resolve", ["--target-sha", target]).stdout
+            );
+            assert.equal(state.mode, "recovery");
+            assert.equal(state.checkout_sha, releaseCommit);
+            assert.equal(state.version, "4.1.0");
+
+            const recoveryEnv = {
+                RELEASE_MODE: state.mode,
+                RELEASE_TARGET_SHA: target,
+                RELEASE_MAIN_TIP: state.main_tip,
+                RELEASE_CHECKOUT_SHA: state.checkout_sha,
+                RELEASE_VERSION: state.version,
+            };
+            const recovered = repo.release(recoveryEnv);
+            assert.equal(recovered.status, 0, `${recovered.stdout}\n${recovered.stderr}`);
+            assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit, "no second release commit");
+            assert.equal(repo.git(["rev-list", "--count", "HEAD"]), commitCountBefore);
+            assert.equal(readFile(repo.work, "CHANGELOG.md"), changelogBefore, "changelog must not duplicate");
+            assert.equal(readFile(repo.work, "gradle.properties"), gradleBefore);
+            assert.equal(readFile(repo.work, "README.md"), readmeBefore);
+            assert.equal(repo.git(["status", "--porcelain"]), "");
+            assert.deepEqual(repo.git(["tag", "--sort=-v:refname"]).split("\n"), ["v4.1.0", "v4.0.0"]);
+            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.gitOrigin(["rev-parse", "refs/tags/v4.1.0^{commit}"]), releaseCommit);
+            assert.equal(repo.gitOrigin(["rev-parse", "refs/heads/main"]), releaseCommit);
+
+            // Re-running after successful completion must not publish or move the existing tag.
+            const stateAfterSuccess = repo.runState("resolve", ["--target-sha", target]);
+            assert.notEqual(stateAfterSuccess.status, 0, "a completed release must not be accepted as recovery");
+            const rerunRecovery = repo.release(recoveryEnv);
+            assert.equal(rerunRecovery.status, 0, `${rerunRecovery.stdout}\n${rerunRecovery.stderr}`);
+            assert.match(`${rerunRecovery.stdout}\n${rerunRecovery.stderr}`, /no (relevant changes|new version)/i);
+            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit);
+            assert.equal(readFile(repo.work, "CHANGELOG.md"), changelogBefore);
+
+            // Direct semantic-release rerun after success stays a clean no-op.
+            const rerun = repo.release();
+            assert.equal(rerun.status, 0, `${rerun.stdout}\n${rerun.stderr}`);
+            assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit);
+            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+        } finally {
+            repo.cleanup();
+        }
+    });
+
+    await test("direct semantic-release recovery from a release commit without a tag is idempotent", () => {
+        const repo = createReleaseFixture();
+        try {
+            repo.commit("feat: add first feature");
+            repo.commit("fix: resolve the bug");
+            const first = repo.release();
+            assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+            const releaseCommit = repo.git(["rev-parse", "HEAD"]);
+            const changelogBefore = readFile(repo.work, "CHANGELOG.md");
+            repo.git(["tag", "-d", "v4.1.0"]);
+            repo.git(["push", "-q", "origin", ":refs/tags/v4.1.0"]);
+
+            const recovered = repo.release();
+            assert.equal(recovered.status, 0, `${recovered.stdout}\n${recovered.stderr}`);
+            assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit);
+            assert.equal(readFile(repo.work, "CHANGELOG.md"), changelogBefore);
+            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.git(["status", "--porcelain"]), "");
+        } finally {
+            repo.cleanup();
+        }
+    });
+
+    await test("recovery fails closed on version mismatch or incomplete release files without leaving changes", () => {
+        const versionMismatch = createReleaseFixture();
+        try {
+            versionMismatch.commit("feat: add first feature");
+            versionMismatch.commit("fix: resolve the bug");
+            const target = versionMismatch.git(["rev-parse", "HEAD"]);
+            versionMismatch.commit("chore(release): 4.2.0 [skip ci]", {
+                "gradle.properties": readFile(versionMismatch.work, "gradle.properties").replace(
+                    /^VERSION_NAME=.*$/m,
+                    "VERSION_NAME=4.2.0"
+                ),
+            });
+            versionMismatch.git(["push", "-q", "origin", "main"]);
+            const releaseCommit = versionMismatch.git(["rev-parse", "HEAD"]);
+            const changelogBefore = readFile(versionMismatch.work, "CHANGELOG.md");
+            const result = versionMismatch.release({
+                RELEASE_MODE: "recovery",
+                RELEASE_TARGET_SHA: target,
+                RELEASE_MAIN_TIP: releaseCommit,
+                RELEASE_CHECKOUT_SHA: releaseCommit,
+                RELEASE_VERSION: "4.2.0",
+            });
+            assert.notEqual(result.status, 0, "a release commit for the wrong calculated version must fail");
+            assert.match(`${result.stdout}\n${result.stderr}`, /4\.2\.0|4\.1\.0|version/i);
+            assert.equal(versionMismatch.git(["rev-parse", "HEAD"]), releaseCommit);
+            assert.equal(versionMismatch.git(["status", "--porcelain"]), "");
+            assert.equal(readFile(versionMismatch.work, "CHANGELOG.md"), changelogBefore);
+            assert.deepEqual(versionMismatch.git(["tag", "--sort=-v:refname"]).split("\n"), ["v4.0.0"]);
+        } finally {
+            versionMismatch.cleanup();
+        }
+
+        const incompleteFiles = createReleaseFixture();
+        try {
+            incompleteFiles.commit("feat: add first feature");
+            incompleteFiles.commit("fix: resolve the bug");
+            const target = incompleteFiles.git(["rev-parse", "HEAD"]);
+            incompleteFiles.commit("chore(release): 4.1.0 [skip ci]", {
+                "gradle.properties": readFile(incompleteFiles.work, "gradle.properties").replace(
+                    /^VERSION_NAME=.*$/m,
+                    "VERSION_NAME=4.1.0"
+                ),
+            });
+            incompleteFiles.git(["push", "-q", "origin", "main"]);
+            const releaseCommit = incompleteFiles.git(["rev-parse", "HEAD"]);
+            const changelogBefore = readFile(incompleteFiles.work, "CHANGELOG.md");
+            const result = incompleteFiles.release({
+                RELEASE_MODE: "recovery",
+                RELEASE_TARGET_SHA: target,
+                RELEASE_MAIN_TIP: releaseCommit,
+                RELEASE_CHECKOUT_SHA: releaseCommit,
+                RELEASE_VERSION: "4.1.0",
+            });
+            assert.notEqual(result.status, 0, "incomplete release files must fail recovery");
+            assert.equal(incompleteFiles.git(["rev-parse", "HEAD"]), releaseCommit);
+            assert.equal(incompleteFiles.git(["status", "--porcelain"]), "");
+            assert.equal(readFile(incompleteFiles.work, "CHANGELOG.md"), changelogBefore);
+            assert.deepEqual(incompleteFiles.git(["tag", "--sort=-v:refname"]).split("\n"), ["v4.0.0"]);
+        } finally {
+            incompleteFiles.cleanup();
+        }
+
+        const existingTag = createReleaseFixture();
+        try {
+            existingTag.commit("feat: add first feature");
+            existingTag.commit("fix: resolve the bug");
+            const target = existingTag.git(["rev-parse", "HEAD"]);
+            existingTag.commit("chore(release): 4.1.0 [skip ci]", {
+                "gradle.properties": readFile(existingTag.work, "gradle.properties").replace(
+                    /^VERSION_NAME=.*$/m,
+                    "VERSION_NAME=4.1.0"
+                ),
+            });
+            existingTag.git(["push", "-q", "origin", "main"]);
+            const releaseCommit = existingTag.git(["rev-parse", "HEAD"]);
+            // An existing tag for the version named by the release commit must never be moved
+            // or overwritten. Put the tag on an earlier commit so semantic-release still
+            // calculates a release and reaches the recovery guard.
+            const tagTarget = existingTag.git(["rev-parse", "HEAD^^"]);
+            existingTag.git(["tag", "v4.1.0", tagTarget]);
+            existingTag.git(["push", "-q", "origin", "refs/tags/v4.1.0"]);
+            const changelogBefore = readFile(existingTag.work, "CHANGELOG.md");
+            const result = existingTag.release({
+                RELEASE_MODE: "recovery",
+                RELEASE_TARGET_SHA: target,
+                RELEASE_MAIN_TIP: releaseCommit,
+                RELEASE_CHECKOUT_SHA: releaseCommit,
+                RELEASE_VERSION: "4.1.0",
+            });
+            assert.notEqual(result.status, 0, "recovery must reject an existing tag");
+            assert.match(`${result.stdout}\n${result.stderr}`, /tag|exists|release/i);
+            assert.equal(existingTag.git(["rev-parse", "HEAD"]), releaseCommit);
+            assert.equal(existingTag.git(["status", "--porcelain"]), "");
+            assert.equal(readFile(existingTag.work, "CHANGELOG.md"), changelogBefore);
+            assert.equal(existingTag.git(["rev-parse", "v4.1.0"]), tagTarget);
+        } finally {
+            existingTag.cleanup();
         }
     });
 

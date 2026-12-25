@@ -65,6 +65,22 @@ That left two competing release paths, a manual version input, and a distributio
    commitlint's stdin input. The title step runs only for pull requests, requires no extra
    GitHub API permission, and uses the existing `commitlint` configuration in `package.json`
    without changing `.releaserc.json` release rules.
+8. **A partially completed release is recoverable without weakening the publication guards.**
+   The publication job resolves the state in one shared script
+   (`scripts/release/semantic-release-release-state.cjs`): either `origin/main` is the verified
+   `github.sha` (normal run), or it is exactly one release commit whose only parent is
+   `github.sha`, whose message is `chore(release): X.Y.Z [skip ci]`, whose `gradle.properties`
+   `VERSION_NAME` matches `X.Y.Z`, and whose tag `vX.Y.Z` is absent (recovery). For recovery the
+   workflow checks out that release commit, repeats the same state check immediately before
+   `npx semantic-release`, and rejects arbitrary commits, multiple commits, bad messages,
+   version mismatches, existing tags and any `main` movement between checks. The local
+   `semantic-release-recovery-guard.cjs` plugin verifies the calculated version and file
+   synchronization, and makes the changelog prepare idempotent because the installed
+   `@semantic-release/changelog` prepends unconditionally and `@semantic-release/git` commits
+   any modification. It removes the exact existing generated section before the changelog plugin
+   writes it back identically, so `@semantic-release/git` produces no second release commit and
+   semantic-release tags the existing release commit; a failure restores the changelog. Manual
+   `workflow_dispatch` remains dry-run only and is never a publish fallback.
 
 ## Reused from `gazon1/sing` and deliberate deviations
 
@@ -82,6 +98,7 @@ That left two competing release paths, a manual version input, and a distributio
 | GitHub App installation token for tag/release creation | `GITHUB_TOKEN` with `contents: write` only on the publication job; read-only for dry run | This repository needs no tag-triggered Actions for JitPack (JitPack builds tags on demand). The optional Firebase Test Lab tag workflow has no configured secret and is not part of the release; if a future tag-triggered workflow becomes required, the credential model must be revisited because a tag pushed with `GITHUB_TOKEN` does not trigger workflows. No silent fallback is introduced. |
 | Draft GitHub release (`draftRelease: true`) | `draftRelease: false` | Sing drafts a release because its `release.yml` attaches packages and publishes the draft. This repository has no artifact-attaching release workflow; a draft would remain unpublished. Publishing the release directly through semantic-release keeps the required Release and its notes visible to consumers. |
 | No changelog writer (GitHub release notes only) | Committed `CHANGELOG.md` via `@semantic-release/changelog` | The repository already maintains `CHANGELOG.md`; the issue requires an explicit tested decision. The changelog writer is tested, and git-cliff is retired. |
+| Recovery state and changelog idempotency | Local `semantic-release-release-state.cjs` + `semantic-release-recovery-guard.cjs` | `@semantic-release/changelog` is not idempotent on rerun and `@semantic-release/git` commits the duplicate changelog; a shared state resolver plus guard preserves the single version/tag/commit guarantee and refuses invalid or already-tagged states. |
 
 ## Baseline migration
 
@@ -105,6 +122,9 @@ command is documented in `docs/releasing.md`.
   requests cannot see it.
 - JitPack builds are on demand from the tag; inspecting the build log, retrying a failed build
   and the recovery procedure are documented in `docs/releasing.md`.
+- A failure between the release commit push and tag creation is recoverable by re-running the
+  same publication job without duplicating the changelog, release commit or tag; invalid states
+  fail closed and a completed release tag is never overwritten.
 - The existing local Maven staging checks (including the JVM backend consumer check) remain
   independent local verification and are not presented as proof of JitPack publication.
 
@@ -113,6 +133,7 @@ command is documented in `docs/releasing.md`.
 - `docs/releasing.md` — runbook and coordinates.
 - `.releaserc.json`, `package.json`, `package-lock.json`, `mise.toml`.
 - `scripts/release/semantic-release-version-sync.cjs`, `scripts/release/semantic-release-notes-limit.cjs`.
+- `scripts/release/semantic-release-release-state.cjs`, `scripts/release/semantic-release-recovery-guard.cjs`.
 - `.github/workflows/semantic-release.yml`, `.github/workflows/build.yml`.
 - `samples/jitpack-consumer`, `samples/ksp-consumer`, `scripts/test-jitpack-consumer.sh`.
 - `scripts/tests/test-release-policy.cjs`.

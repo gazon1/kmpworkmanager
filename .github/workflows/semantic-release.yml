@@ -111,41 +111,57 @@ jobs:
           install: true
       - name: Install the release toolchain
         run: npm ci
-      # The commit has to be on main and it has to be main's tip - the commit
-      # CI verified is the one this workflow was called for. Membership and
-      # freshness are both checked: a stale run ends without a tag or release,
-      # and the next push to main computes the version from the commits since
-      # the last tag, this commit included.
-      - name: The commit must be the tip of main
+      # Resolve whether this run is the normal publication of github.sha or the recovery of
+      # exactly one release commit that @semantic-release/git already pushed before the tag
+      # was created. Anything else (an arbitrary commit, several commits, a bad release
+      # message, version mismatch, or an existing tag) fails closed in the shared resolver.
+      - name: Resolve release state
+        id: release-state
         env:
-          SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          git fetch --prune --force origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "$SHA" origin/main \
-            || { echo "::error::$SHA is not contained in main"; exit 1; }
-          tip=$(git rev-parse origin/main)
-          [ "$tip" = "$SHA" ] \
-            || { echo "::error::main is at $tip, not at $SHA — releasing $SHA would publish a stale version; no release is created"; exit 1; }
-      # The commit was main's tip when the gate above ran; main may have moved
-      # while CI was running. The check is repeated right before semantic-release,
-      # which narrows the window between the last check and the tag push.
-      - name: main must still be at this commit
+          node scripts/release/semantic-release-release-state.cjs resolve \
+            --target-sha "$TARGET_SHA" >> "$GITHUB_OUTPUT"
+      # A recovery must continue from the existing release commit; running semantic-release
+      # from the old github.sha would try to create the release commit a second time.
+      - name: Check out the verified or recovery commit
         env:
-          SHA: ${{ github.sha }}
+          CHECKOUT_SHA: ${{ steps.release-state.outputs.checkout_sha }}
         run: |
           set -euo pipefail
-          git fetch --prune --force origin +refs/heads/main:refs/remotes/origin/main
-          tip=$(git rev-parse origin/main)
-          [ "$tip" = "$SHA" ] \
-            || { echo "::error::main moved to $tip while the release was waiting — no tag, no release"; exit 1; }
+          git checkout --detach "$CHECKOUT_SHA"
+      # Repeat the same state check immediately before semantic-release. If main moved after
+      # the first resolution (or the checkout is not the resolved commit), the run ends
+      # without a tag or release.
+      - name: Verify release state immediately before release
+        env:
+          TARGET_SHA: ${{ github.sha }}
+          EXPECTED_MODE: ${{ steps.release-state.outputs.mode }}
+          EXPECTED_MAIN_TIP: ${{ steps.release-state.outputs.main_tip }}
+          EXPECTED_CHECKOUT_SHA: ${{ steps.release-state.outputs.checkout_sha }}
+          EXPECTED_VERSION: ${{ steps.release-state.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/release/semantic-release-release-state.cjs verify \
+            --target-sha "$TARGET_SHA" \
+            --expected-mode "$EXPECTED_MODE" \
+            --expected-main-tip "$EXPECTED_MAIN_TIP" \
+            --expected-checkout-sha "$EXPECTED_CHECKOUT_SHA" \
+            --expected-version "$EXPECTED_VERSION"
       # semantic-release decides the version, updates VERSION_NAME/README/CHANGELOG,
-      # commits and pushes the release commit, creates and pushes the immutable
-      # vX.Y.Z tag, and creates the GitHub Release with the generated notes.
+      # commits and pushes the release commit (normal run) or reuses the existing release
+      # commit and changelog entry (recovery), creates and pushes the immutable vX.Y.Z tag,
+      # and creates the GitHub Release with the generated notes.
       # JitPack builds the tag on demand; no follow-up Actions workflow is needed.
       - name: Create the release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ steps.release-state.outputs.mode }}
+          RELEASE_TARGET_SHA: ${{ github.sha }}
+          RELEASE_MAIN_TIP: ${{ steps.release-state.outputs.main_tip }}
+          RELEASE_CHECKOUT_SHA: ${{ steps.release-state.outputs.checkout_sha }}
+          RELEASE_VERSION: ${{ steps.release-state.outputs.version }}
         run: npx semantic-release
       # The tag is the consumer contract, so verify it from clean external Gradle consumers
       # right after semantic-release publishes it. The verification covers all nine documented
