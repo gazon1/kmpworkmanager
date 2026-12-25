@@ -222,9 +222,11 @@ no manual bump input and no `scripts/release-version.sh`.
 
 semantic-release starts from an existing Git tag. The repository was at `VERSION_NAME=4.0.0`
 before semantic-release was introduced, so the migration baseline is the `v4.0.0` tag on
-commit `6b26176` (the `feat!: publish an Android + JVM only matrix and remove the iOS target`
+commit `6b26176b9d59cdea4d89e0ca1beb54563b7ad314` (the `feat!: publish an Android + JVM only matrix and remove the iOS target`
 commit that set 4.0.0). Create it once before the first automated release if it does not
-exist:
+exist. Both the manual dry-run and the real publication verify that the tag peels to this
+exact commit; a tag with the right name but a different target is rejected. Lightweight and
+annotated tags are both accepted:
 
 ```sh
 git tag v4.0.0 6b26176
@@ -232,9 +234,18 @@ git push origin v4.0.0
 ```
 
 After that, semantic-release is the only mechanism that creates release tags; never create a
-release tag by hand. Both the dry-run and publication jobs fail closed with a clear error if
-`v4.0.0` is missing, because without any tag semantic-release would otherwise calculate the
-first release as `1.0.0`.
+release tag by hand. Both the dry-run and publication jobs run
+`scripts/release/verify-baseline-tag.sh` against the full expected SHA and fail closed if the
+tag is missing or points elsewhere. Without the baseline tag semantic-release would otherwise
+calculate the first release as `1.0.0`.
+
+The first publication requires a real `push` event on `main`. Merge the bootstrap PR through
+GitHub's normal UI or push the resulting commit with a user/PAT credential. Do not merge/push
+from another Actions workflow using its default `GITHUB_TOKEN`: GitHub suppresses most
+downstream workflow runs for events caused by that token, so the release job may never start.
+The `workflow_dispatch` run is intentionally read-only and cannot be used as a publish
+fallback. After merging, verify that the CI workflow has a `push` run for the resulting
+`main` commit and that its `Semantic release` job ran.
 
 ### Recovery
 
