@@ -311,17 +311,39 @@ class BugFixes_v240_AndroidTest {
     @Test
     fun MED4_cleanupZombieInputFiles_ignores_files_not_matching_kmp_input_pattern() {
         val cacheDir = context.cacheDir
+        val oldEnough = System.currentTimeMillis() - 48 * 60 * 60 * 1000L
+
+        // The positive control: an old file that matches the pattern of the cleanup. The
+        // sweep has to delete it - without it the negative control below would prove
+        // nothing, because a sweep that never ran would keep that file as well.
+        val matchingOldFile = java.io.File(cacheDir, "kmp_input_med4-old.json")
+        matchingOldFile.createNewFile()
+        matchingOldFile.setLastModified(oldEnough)
+
+        // The negative control: an old file that does not match the pattern. The sweep has
+        // to keep it.
         val unrelatedOldFile = java.io.File(cacheDir, "app_cache_old.json")
         unrelatedOldFile.createNewFile()
-        unrelatedOldFile.setLastModified(System.currentTimeMillis() - 48 * 60 * 60 * 1000L)
+        unrelatedOldFile.setLastModified(oldEnough)
 
         try {
-            NativeTaskScheduler.resetCleanupStartedForTesting()
-            NativeTaskScheduler.cleanupZombieInputFiles(context)
-            Thread.sleep(500L)
+            // The sweep is synchronous: the state of the cache directory is settled when
+            // the call returns, so the test does not race a background coroutine and does
+            // not need a sleep to wait for it.
+            val matchingBefore = cacheDir.listFiles { file ->
+                file.name.startsWith("kmp_input_") &&
+                    file.name.endsWith(".json") &&
+                    file.lastModified() < System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+            }?.size ?: 0
+            val deleted = NativeTaskScheduler.sweepZombieInputFiles(context)
+
+            assertFalse("File matching the kmp_input pattern and older than 24h must be deleted",
+                matchingOldFile.exists())
             assertTrue("Unrelated files must not be deleted by zombie cleanup",
                 unrelatedOldFile.exists())
+            assertEquals("The sweep must report every file it deleted", matchingBefore, deleted)
         } finally {
+            matchingOldFile.delete()
             unrelatedOldFile.delete()
         }
     }
