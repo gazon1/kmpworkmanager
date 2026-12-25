@@ -811,8 +811,9 @@ above for the shipped replacement (manifest-mismatch diagnostics inside
 **Theme:** the in-process JVM backend schedules only for as long as the process lives. The
 durable backend (`kmpworker-jvm-durable`, issues #38 and #40-#46) makes the registration
 survive the process. The decision is recorded in
-[ADR-003](decisions/2026-12-24-durable-jvm-backend.md); the operational documentation is
-[docs/jvm-durable-backend.md](jvm-durable-backend.md).
+[ADR-003](decisions/2026-12-24-durable-jvm-backend.md); the consistency model of the two stores
+is [ADR-004](decisions/2026-12-25-durable-storage-consistency.md); the operational documentation
+is [docs/jvm-durable-backend.md](jvm-durable-backend.md).
 
 - ✅ **The durable backend** — persists the registrations in a caller-owned JDBC `DataSource`,
   owns the schema and its ordered migrations, reconciles the interrupted work at startup and
@@ -838,6 +839,12 @@ survive the process. The decision is recorded in
   covered" apart, so a skipped group is never counted as a pass. The same suite runs from the
   independent external consumer against the published artifact
   (`samples/jvm-durable-backend`, `scripts/test-jvm-durable-backend-consumer.sh`).
+- ✅ **The consistency model of the two stores** (issue #73, [ADR-004](decisions/2026-12-25-durable-storage-consistency.md))
+  - the library's store owns every decision, the engine's table owns the due time, the claim and
+  the lease; the writes the library performs itself become one transaction, the engine-driven
+  writes are reconciled from the library's store; the crash-boundary matrix of every
+  cross-store operation is documented, and the two gaps it found (the cancellation intent and
+  the retry deadline) are closed by issue #77.
 - ⏳ **Multi-process** (issue #48) — deferred on purpose: one backend owner per database is the
   supported model, and the multi-instance semantics would have to be proven together with the
   metadata, the cancellation, the chain and the claim semantics.

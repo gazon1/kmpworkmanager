@@ -100,4 +100,5 @@ for the process-crash cases. Run it with:
 
 The full documentation is [docs/jvm-durable-backend.md](../docs/jvm-durable-backend.md), and
 the decisions are recorded in
-[ADR-003](../docs/decisions/2026-12-24-durable-jvm-backend.md).
+[ADR-003](../docs/decisions/2026-12-24-durable-jvm-backend.md); the consistency model of the
+two stores is [ADR-004](../docs/decisions/2026-12-25-durable-storage-consistency.md).
