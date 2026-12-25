@@ -396,8 +396,8 @@ Starts the task registered under `id` right now, without touching its schedule.
 | Situation | Outcome |
 | --- | --- |
 | No execution of the task is active | `Started(executionId)` - the request starts one execution |
-| An immediate execution has been requested and is waiting to start | `Coalesced(executionId)` shares that execution's ID |
-| An execution is running | `Queued(executionId)` reserves or joins its one pending follow-up. That execution starts after its predecessor physically exits |
+| An immediate execution is booked or already running | `Coalesced(executionId)` shares that execution's ID - the running execution satisfies the request and no second execution starts |
+| A *scheduled* execution is running | `Queued(executionId)` reserves or joins its one pending follow-up. That execution starts after its predecessor physically exits |
 | An earlier generation is still running after replacement | `Rejected(INVALID_REQUEST)` while it holds the execution slot |
 | The id names no registered task | `UnknownTask` |
 | The request itself is invalid | `Rejected(reason)` - for example a blank id or a deadline that has passed |

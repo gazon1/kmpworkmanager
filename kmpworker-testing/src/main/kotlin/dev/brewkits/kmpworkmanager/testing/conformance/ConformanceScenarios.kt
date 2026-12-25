@@ -17,9 +17,10 @@ internal object ConformanceScenarios {
     private val counts: Map<String, Int> = mapOf(
         ConformanceCatalog.groupIdOf(BackendCapability.TASK_CANCELLATION)!! to 2,
         // The run-now contract of the SPI: the request starts an execution, a request during
-        // a running scheduled execution reserves the one follow-up of the task, and the
-        // follow-up starts only after the running worker exited.
-        ConformanceCatalog.groupIdOf(BackendCapability.IMMEDIATE_EXECUTION)!! to 3
+        // a running immediate execution is coalesced into it, a request during a running
+        // scheduled execution reserves the one follow-up of the task, and the follow-up
+        // starts only after the running worker exited.
+        ConformanceCatalog.groupIdOf(BackendCapability.IMMEDIATE_EXECUTION)!! to 4
     )
 
     /** The number of scenarios the group consists of. */

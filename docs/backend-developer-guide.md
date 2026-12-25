@@ -757,8 +757,9 @@ failure instead of a skip.
 
 A group can consist of more than one scenario - the cancellation group has two: a task that is
 cancelled before it runs, and a task that is cancelled while it runs. The immediate-execution
-group has three: a task that asks for an immediate run, a run-now during a running scheduled
-execution, and the follow-up that starts only after the running worker exited. Every scenario
+group has four: a task that asks for an immediate run, a run-now during a running immediate
+execution, a run-now during a running scheduled execution, and the follow-up that starts only
+after the running worker exited. Every scenario
 counts, and
 the group is only as good as its worst scenario: a group with one failed and one passed scenario
 is **failed**, and a group with one skipped scenario is **skipped** - a skip is never turned into a

@@ -12,6 +12,7 @@ public abstract class dev/brewkits/kmpworkmanager/testing/conformance/BackendCon
 	public final fun a one time task runs its worker ()V
 	public final fun a periodic task is accepted ()V
 	public final fun a periodic task with a flex window is accepted ()V
+	public final fun a run-now during a running immediate execution is coalesced into it ()V
 	public final fun a run-now during a running scheduled execution reserves one follow-up ()V
 	public final fun a task that asks for immediate execution runs ()V
 	public final fun a task that is cancelled before it runs never runs ()V

@@ -53,10 +53,11 @@ interface BackgroundTaskScheduler {
      * The contract is identical on every backend that supports it:
      *
      * - no execution of the task is active: the request **starts** one;
-     * - an immediate execution is booked and has yet to begin: the request is **coalesced**
-     *   into it and shares its identity;
-     * - an execution is running: the request reserves the one **queued** follow-up of the
-     *   task. It starts only after the running execution has physically exited. Every
+     * - an immediate execution of the task is booked or already running: the request is
+     *   **coalesced** into it and shares its identity - the running execution satisfies the
+     *   request, and no second execution starts next to it;
+     * - a *scheduled* execution is running: the request reserves the one **queued** follow-up
+     *   of the task. It starts only after the running execution has physically exited. Every
      *   further request while the follow-up is pending receives the same follow-up ID.
      *   Once the follow-up runs, another request can reserve its one successor.
      *

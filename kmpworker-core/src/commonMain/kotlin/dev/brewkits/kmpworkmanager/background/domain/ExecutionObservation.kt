@@ -107,8 +107,9 @@ sealed interface RunNowOutcome {
     /**
      * The request was coalesced into an execution that already exists.
      *
-     * An immediate run of the task had already been requested and was waiting to start.
-     * The execution named here satisfies both requests.
+     * An immediate run of the task had already been requested: it is either waiting to start
+     * or already running. The execution named here satisfies both requests - a request that
+     * arrives while an immediate execution runs does not start a second one.
      *
      * @property executionId The identity of the execution that satisfies the request, when
      *   the backend knows it. It is `null` when the backend coalesced the request but cannot
@@ -119,9 +120,9 @@ sealed interface RunNowOutcome {
     /**
      * The request reserved or joined the one pending follow-up of the task.
      *
-     * An execution of the task was in flight, so the request could not start a second one.
-     * The follow-up starts as soon as the running execution has physically exited, and it
-     * never runs next to it.
+     * A *scheduled* execution of the task was in flight, so the request could not start a
+     * second one. The follow-up starts as soon as the running execution has physically
+     * exited, and it never runs next to it.
      *
      * @property executionId The identity that the follow-up will carry, when the backend
      *   already knows it.

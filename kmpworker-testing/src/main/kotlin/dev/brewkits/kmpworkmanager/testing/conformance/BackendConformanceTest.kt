@@ -625,6 +625,57 @@ abstract class BackendConformanceTest {
         }
 
     @Test
+    fun `a run-now during a running immediate execution is coalesced into it`() =
+        runTest(timeout = TEST_TIMEOUT) {
+            val group = ConformanceCatalog.groupIdOf(BackendCapability.IMMEDIATE_EXECUTION)!!
+            runGroup(group, "immediate-coalescing") {
+                val fixture = newFixture(backgroundScope)
+                try {
+                    requireCapability(fixture, BackendCapability.IMMEDIATE_EXECUTION)
+                    requireCapability(fixture, BackendCapability.ONE_TIME)
+                    // The task waits for its period: the execution that runs is the one the
+                    // run-now starts, and it is an *immediate* execution.
+                    fixture.runtime.operations.enqueue(
+                        request(
+                            "immediate-run",
+                            workerKey = GATED_WORKER,
+                            trigger = TaskTrigger.OneTime(options().futureDelayMs)
+                        )
+                    )
+                    val first = assertIs<BackendResult.Success<RunNowReceipt>>(
+                        fixture.runtime.operations.runNow(BackendRunNowRequest("immediate-run"))
+                    ).value
+                    assertEquals(RunNowDisposition.STARTED, first.disposition)
+                    fixture.gate.awaitFirstStart()
+
+                    // The immediate execution runs: the request is coalesced into it. No
+                    // second execution starts next to it, and the receipt names the
+                    // execution that satisfies the request.
+                    val second = assertIs<BackendResult.Success<RunNowReceipt>>(
+                        fixture.runtime.operations.runNow(BackendRunNowRequest("immediate-run"))
+                    ).value
+                    assertEquals(
+                        RunNowDisposition.COALESCED,
+                        second.disposition,
+                        "a run-now during a running immediate execution must be coalesced into it"
+                    )
+                    assertEquals(
+                        first.executionId,
+                        second.executionId,
+                        "the coalesced request must name the execution that satisfies it"
+                    )
+                    assertEquals(
+                        1,
+                        fixture.gate.startCount(),
+                        "a second worker of the task started next to the running one"
+                    )
+                } finally {
+                    fixture.close()
+                }
+            }
+        }
+
+    @Test
     fun `the follow-up of a task starts only after the running worker exited`() =
         runTest(timeout = TEST_TIMEOUT) {
             val group = ConformanceCatalog.groupIdOf(BackendCapability.IMMEDIATE_EXECUTION)!!
