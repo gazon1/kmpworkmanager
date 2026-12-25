@@ -348,19 +348,13 @@ jobs:
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
-      - name: testDebugUnitTest
-        run: >-
-          ./gradlew :kmpworker:testDebugUnitTest :kmpworker-http:testDebugUnitTest
-          :kmpworker-testing-android:testDebugUnitTest
-      # The release variant has its own Robolectric test config and was never exercised by CI.
-      - name: testReleaseUnitTest
-        run: ./gradlew :kmpworker:testReleaseUnitTest :kmpworker-http:testReleaseUnitTest
       # Robolectric does not come through Gradle: it resolves the
       # `android-all-instrumented` jars from Maven Central into ~/.m2 on the first
       # test run, and that download is the most common reason this job goes red
       # for a reason that has nothing to do with the code (it cost PR #53 a run).
       # The jar is content-addressed by version, so the key is the version
-      # catalog rather than the commit.
+      # catalog rather than the commit. Restore it BEFORE the tests so a warm
+      # cache actually removes the network dependency.
       - name: Restore the Robolectric android-all jars
         uses: actions/cache/restore@v4
         with:
@@ -368,6 +362,13 @@ jobs:
           key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: |
             robolectric-android-all-
+      - name: testDebugUnitTest
+        run: >-
+          ./gradlew :kmpworker:testDebugUnitTest :kmpworker-http:testDebugUnitTest
+          :kmpworker-testing-android:testDebugUnitTest
+      # The release variant has its own Robolectric test config and was never exercised by CI.
+      - name: testReleaseUnitTest
+        run: ./gradlew :kmpworker:testReleaseUnitTest :kmpworker-http:testReleaseUnitTest
       - name: Save the Robolectric android-all jars
         if: success() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
