@@ -101,9 +101,11 @@ The levels are **not** interchangeable: *same file* and *same pool* are facts ab
 The engine's API offers no way to run its writes on a connection of the caller: the `DataSource`
 is the only injection point, the engine closes every connection it borrows after every statement,
 and it neither commits nor rolls back a transaction it borrowed into. A wrapper that hands the
-ambient transaction to the engine therefore exists - it is proven in the spike module - but it is
-not used, because it would cover only the calls the library makes and would depend on a behaviour
-of the engine version instead of on an API. The evidence is in
+ambient transaction to the engine therefore exists - it is proven in the spike module - but it is a
+**technical workaround, not a supported contract** of the engine: it has to re-implement the
+connection ownership (it neutralises the engine's `close()`) and it depends on the behaviour of the
+pinned engine version instead of on an API. It is not used, because it would cover only the calls
+the library makes. The evidence is in
 [ADR-004](decisions/2026-12-25-durable-storage-consistency.md).
 
 ### The order of the writes and the commit point
@@ -135,10 +137,12 @@ and the outcome of every one of them. Two of them are gaps that
 
 SQLite serialises the writers. The engine's claim and heartbeat are writes, and the library's
 metadata transaction is a write: while the library writes, the engine's claim loses the race and
-the work item is **delayed**, not lost - it runs as soon as the transaction is committed. A
-heartbeat that loses four times in a row ends the lease, so the window in which the library holds
-the write lock is kept short on purpose. The backend is not a concurrent multi-writer system, and
-it does not pretend to be one.
+the work item is **delayed**, not lost - it runs as soon as the transaction is committed. The
+claim waits for the busy timeout of the consumer's `DataSource` and fails with `SQLITE_BUSY` if
+the lock is held longer than that; the engine retries the claim on a later poll, so the delay is
+bounded by the next poll. A heartbeat that loses four times in a row ends the lease, so the window
+in which the library holds the write lock is kept short on purpose. The backend is not a
+concurrent multi-writer system, and it does not pretend to be one.
 
 ## Capability table
 

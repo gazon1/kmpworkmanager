@@ -58,8 +58,9 @@ of that exact version (`db-scheduler-17.3.0-sources.jar`):
 | Fact | Where | What it means for the backend |
 | --- | --- | --- |
 | The **only** injection point is the `DataSource`. | `SchedulerBuilder` takes a `DataSource` and a list of tasks; it builds the `JdbcTaskRepository` itself and offers **no** hook for a `TaskRepository`, a `JdbcRunner`, a `Connection` or a `ConnectionSupplier`. | The engine's writes cannot be asked to run on a connection the library owns. |
+| The jdbc helper library has a public `ExternallyManagedConnection` - a `ConnectionSupplier` that never closes the connection and never manages a transaction - but the scheduler does **not** use it. | `SchedulerBuilder#build` constructs both repositories itself (`new JdbcTaskRepository(dataSource, ...)`), and the only `JdbcTaskRepository` constructor that takes a `JdbcRunner` is `protected`. | There is **no public API** that points the engine's writes at a connection of the caller - not a `Connection`, not a `ConnectionSupplier`, not a `JdbcRunner`, not a `TaskRepository`. |
 | The client writes go through `StandardSchedulerClient` → `TaskRepository.createIfNotExists` / `rescheduleIfNotPicked` / `removeIfNotPicked`. | `SchedulerClient$StandardSchedulerClient` | The library's registration operations are ordinary repository calls - nothing more. |
-| Every statement borrows **and closes** a connection. | `com.github.kagkarlsson.jdbc.JdbcRunner#withConnection`: the connection comes from the `ConnectionSupplier` for the statement and is closed in the `finally`. | A connection handed to the engine is gone after the first statement. The engine closes what it borrows - **after every statement**, not only at the end of an operation. |
+| Every statement borrows **and closes** a connection. | `com.github.kagkarlsson.jdbc.JdbcRunner#withConnection`: the connection comes from the `ConnectionSupplier` for the statement and is closed in the `finally` - **unless** the supplier reports `isExternallyManagedConnection()`. The supplier of the builder is a `DataSourceConnectionSupplier`, which reports `false`. | A connection handed to the engine is gone after the first statement. The engine closes what it borrows - **after every statement**, not only at the end of an operation. |
 | With `autoCommit = true` the engine does not commit: the statement is auto-committed. | `JdbcRunner#shouldManageTransaction` | This is why the backend demands an auto-commit `DataSource` ([ADR-003](./2026-12-24-durable-jvm-backend.md)). |
 | With `autoCommit = false` and `commitWhenAutocommitDisabled = false` the engine **neither commits nor rolls back**. | `JdbcRunner#shouldManageTransaction`: "when auto-commit is disabled, we assume the transaction is externally managed" | This is the engine's **documented** behaviour for an externally managed transaction - and it is the only door into a shared transaction. |
 | The `ThreadLocalTransactionContextProvider` is a **nested-transaction guard**, not a transaction context. | `com.github.kagkarlsson.jdbc.TransactionManager#inTransaction` throws when a transaction is already open; the repository's statements never consult the provider. | A transaction opened through the engine's own `JdbcRunner` cannot be joined by another `JdbcRunner`. |
@@ -67,8 +68,9 @@ of that exact version (`db-scheduler-17.3.0-sources.jar`):
 
 ### The experiment
 
-The API facts were verified by a runnable experiment in the spike module - isolated, disposable and
-not published (`spikes/db-scheduler-spike/.../SharedTransactionExperimentTest.kt`):
+The behaviour behind these API facts was verified by a runnable experiment in the spike module -
+isolated, disposable and not published
+(`spikes/db-scheduler-spike/.../SharedTransactionExperimentTest.kt`):
 
 | Scenario | Result |
 | --- | --- |
@@ -76,24 +78,39 @@ not published (`spikes/db-scheduler-spike/.../SharedTransactionExperimentTest.kt
 | The same, with a transaction-aware `DataSource` (a wrapper that hands the ambient transaction of the calling thread to the engine) | The engine's write **joins** the caller's transaction: an independent connection sees neither row until the caller commits, and a rollback discards both. |
 | The same, with a wrapper that does **not** neutralise `close()` | The engine's **own write fails** ("database connection closed") and the caller's transaction is destroyed: the engine closes the connection it borrows after every statement. A shared transaction therefore needs a wrapper that neutralises the `close()`. |
 | A failure inside the caller's transaction after the engine's write | The transaction is still alive and still holds the engine's write: the engine **neither commits nor rolls back** - the caller alone decides. |
-| The engine's **claim** of a due row while the caller holds the write lock | The claim is a **separate transaction**: it waits for the lock, the work item is delayed, not lost, and it runs as soon as the lock is released. |
+| The engine's **claim** of a due row while the caller holds the write lock | The claim is a **separate transaction**: an optimistic, version-guarded `UPDATE` on the engine's own auto-commit connection. While the caller holds the write lock, the claim does not commit and the work item does not run. The statement **waits** for the busy timeout of the consumer's `DataSource`: if the lock is released within the timeout, the claim succeeds; if the lock is held longer, the statement fails with `SQLITE_BUSY` and the engine retries the claim on a later poll. The work item is **delayed, not lost** - it runs as soon as the lock is released. |
 
-The experiment also reproduces the finding of [ADR-002](./2026-12-23-db-scheduler-spike.md): on
-SQLite, a writer that holds the lock makes the engine's optimistic claim fail with `SQLITE_BUSY`
-(the deferred read transaction cannot be upgraded to a write transaction).
+The claim is a standalone `UPDATE`; the `SELECT` of the due rows runs on another connection, in
+its own read transaction, and WAL does not block a reader on a writer. The `SQLITE_BUSY` of the
+second case is therefore **not** the "a deferred read transaction cannot be upgraded to a write" of
+[ADR-002](./2026-12-23-db-scheduler-spike.md): it is SQLite's busy handler giving up after the busy
+timeout of the consumer's `DataSource` while another connection holds the write lock. Waiting for
+the lock and retrying after a `SQLITE_BUSY` are two different outcomes, and the experiment measures
+both.
+
+The claim scenarios observe the moment of the attempt instead of guessing it: a `DataSource`
+wrapper records the statements the engine executes, so a scenario waits for the **observed** claim
+attempt rather than for a fixed interval.
 
 ### What the evidence means
 
-1. **A shared transaction with the engine's client API is possible - but only through a wrapper
-   the library has to write.** The engine offers no API for it; the wrapper would have to hand the
-   ambient transaction to the engine **and** neutralise the `close()` the engine performs after every
-   statement. Both are behaviours of the pinned version, not contracts of an API, and both have to
-   be re-verified on every engine upgrade.
-2. **A shared transaction would cover only the calls the library makes.** The claim, the heartbeat,
+1. **The engine's client API offers no way to join a caller's transaction.** The `DataSource` is
+   the only injection point, and the builder constructs the repositories itself - there is no hook
+   for a `Connection`, a `ConnectionSupplier`, a `JdbcRunner` or a `TaskRepository`.
+2. **A shared transaction is nevertheless technically possible - through a wrapper the library
+   would have to write.** The experiment shows how: the wrapper hands the ambient transaction to
+   the engine **and** has to re-implement the connection ownership - it must neutralise the
+   `close()` the engine performs after every statement, and it must keep the ambient connection
+   bound to a single thread, because the engine's polling threads borrow their own connections.
+   This is a **technical possibility, not a supported contract of the library**: it rests on two
+   behaviours of the pinned version (the `close()` after every statement and the "externally
+   managed transaction" reading of `autoCommit = false`), and both have to be re-verified on every
+   engine upgrade.
+3. **A shared transaction would cover only the calls the library makes.** The claim, the heartbeat,
    the removal on completion and the release of a dead execution happen on the engine's threads with
    the engine's own connections and its own commits. They can never join a caller's transaction -
    not with a wrapper, not with any other trick.
-3. **The writes the library performs itself are already under the library's control.** The adapter
+4. **The writes the library performs itself are already under the library's control.** The adapter
    writes the engine's table with its own SQL in three places today: the insert of a fresh
    registration, the version-guarded payload-only update, and the removal of a row in the
    compensation of a failed registration and in the quarantine path. The schema of that table
@@ -159,7 +176,7 @@ downgraded" - makes it a **requirement on #70**, and the implementation breakdow
 
 | Design | What it buys | What it costs | Verdict |
 | --- | --- | --- | --- |
-| **A. Shared transaction through the engine's client API** (a transaction-aware `DataSource`) | the engine's client writes and the library's writes commit together | no API for it; the wrapper depends on the engine closing the connection it borrows (proved by the experiment); it covers only the calls the library makes - the claim, the heartbeat and the completion stay outside; two ways of writing the same table | **rejected** (see below) |
+| **A. Shared transaction through the engine's client API** (a transaction-aware `DataSource`) | the engine's client writes and the library's writes commit together | no public API for it: the wrapper has to re-implement the connection ownership, and it depends on the engine closing the connection it borrows (proved by the experiment) - a behaviour of the pinned version, not a contract; it covers only the calls the library makes - the claim, the heartbeat and the completion stay outside; two ways of writing the same table | **rejected** (see below) |
 | **B. Durable operation journal** (a new table with the intent and the phase of every cross-store operation) | an explicit, replayable record of every cross-store operation | the library's metadata table **already is** that journal for the engine-driven operations: its state column records the decision before the effect; a second table would duplicate the state machine, the schema version and the migration | **rejected as a separate table**; its *intent* is adopted inside the existing table (the cancellation intent) |
 | **C. KMP-owned persistent source of truth** (work identity, schedule, execution state and checkpoints in one store; db-scheduler only wakes up and claims) | one store decides everything | the engine's lease and its dead-execution detection are load-bearing for the at-least-once contract; the wake-up row is a second store anyway; it is a rewrite of the backend | **rejected as a rewrite**; its *ownership* - the library decides, the engine executes - is adopted |
 | **D. Reduced metadata** (drop the fields that can be reconstructed from the row or the payload) | a smaller table | the metadata is nearly all unique facts: the state, the attempt counter, the retry deadline, the replay counter, the chain checkpoint, the chain output and the timestamps exist nowhere else. Only the worker key, the payload version, the idempotency assertion, the tags and the creation time are derived - and the tag index is needed while the process runs | **rejected**; the derived columns are documented as derived instead |
@@ -202,6 +219,9 @@ including the two windows it leaves open.
 
 ### Why the shared transaction with the engine's API is rejected
 
+- It is a **technical possibility, not a supported contract**: the engine's API exposes no way to
+  join a caller's transaction, and the wrapper that does it depends on the connection lifecycle of
+  the pinned version.
 - It requires a wrapper that is not part of any API, and the experiment shows that it has to
   neutralise the `close()` the engine performs **after every statement** - a behaviour of the pinned
   version, not a contract.
@@ -245,7 +265,9 @@ including the two windows it leaves open.
   the database - a picked row with an `ENQUEUED` metadata - and that is the price of not pretending
   that the lease can be transactional.
 - On SQLite the engine's claim and heartbeat lose the race against a write transaction of the
-  library: the work item is **delayed**, not lost, and a heartbeat that loses four times in a row
+  library: the statement waits for the busy timeout of the consumer's `DataSource`, and it fails
+  with `SQLITE_BUSY` if the lock is held longer than that. The work item is **delayed**, not lost -
+  the engine retries the claim on a later poll - and a heartbeat that loses four times in a row
   ends the lease. The transactions of the library are short, but the interaction is real and is
   documented (see [docs/jvm-durable-backend.md](../jvm-durable-backend.md)).
 - The at-least-once guarantee is unchanged: an external side effect may happen twice.
