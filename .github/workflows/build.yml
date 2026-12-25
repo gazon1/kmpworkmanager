@@ -326,11 +326,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fetch main for the commitlint range
+        run: git fetch --no-tags --force origin main:refs/remotes/origin/main
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           install: true
       - name: Install the release toolchain from the lockfile
         run: npm ci
+      - name: Lint PR commit messages
+        run: npm run lint:commits
+      - name: Lint PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$PR_TITLE" | npx commitlint
       - name: Run the semantic-release policy tests
         run: scripts/test-release-policy.sh
 

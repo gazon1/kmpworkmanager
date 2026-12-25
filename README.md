@@ -421,6 +421,11 @@ scripts/test-ksp-consumer.sh
 JITPACK_VERSION=<tag> scripts/test-jitpack-consumer.sh
 ```
 
+The JitPack consumer verification resolves all nine published coordinates, main/test classpaths
+and KMP variants, plus real KSP processing on JVM and Android. `scripts/test-release-policy.sh`
+also covers commitlint behavior; CI enforces PR commit messages and PR titles through the
+existing `@commitlint/cli`/`@commitlint/config-conventional` configuration from `package.json`.
+
 The test inventory below describes the current 4.0.0 layout. Every source set listed
 runs on Linux CI - there is no simulator-only or Apple-only test set any more.
 

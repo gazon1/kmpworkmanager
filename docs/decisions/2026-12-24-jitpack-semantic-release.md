@@ -49,6 +49,22 @@ That left two competing release paths, a manual version input, and a distributio
    (the Android SDK platform and the Java 17 toolchain are provisioned by the build). A
    `jitpack.yml` is added only if a real JitPack build proves the environment needs an
    override.
+6. **The external JitPack verification covers every documented coordinate.** The standalone
+   `samples/jitpack-consumer` compiles JVM and Android main/test sources, resolves every
+   main/test compile and runtime classpath (the Android unit-test configurations through an
+   artifact view that excludes the consumer project component), verifies the selected KMP
+   variants, transitive dependencies and the single requested version, and rejects Android
+   AARs on JVM classpaths. The existing `samples/ksp-consumer` is parameterized by
+   `backendGroup` / `backendRepository` and reused by `scripts/test-jitpack-consumer.sh` with
+   the JitPack group and repository, so `kmpworker-annotations` and `kmpworker-ksp` are
+   exercised through real KSP processing on JVM and Android. The existing
+   `scripts/test-ksp-consumer.sh` local-staging check remains unchanged and separate.
+7. **Commit conventions are a CI quality gate.** The existing `release-policy` job checks
+   out full history, refreshes `origin/main`, runs the installed commitlint on the PR commit
+   range (`npm run lint:commits`), and lints the PR title from an environment variable via
+   commitlint's stdin input. The title step runs only for pull requests, requires no extra
+   GitHub API permission, and uses the existing `commitlint` configuration in `package.json`
+   without changing `.releaserc.json` release rules.
 
 ## Reused from `gazon1/sing` and deliberate deviations
 
@@ -59,6 +75,8 @@ That left two competing release paths, a manual version input, and a distributio
 | `.releaserc.json` | `main` branch, `v${version}` tags, angular analysis and explicit rules copied; added `parserOpts` (`breakingHeaderPattern`) to commit-analyzer and release-notes-generator | Same release policy. The angular preset does not parse the Conventional Commits `feat!:` shorthand as breaking by default, so an explicit breaking type/scope syntax would be silently ignored without `parserOpts`; the acceptance requires `!` and `BREAKING CHANGE:` both to map to major. Added changelog, version-sync and git prepare plugins. |
 | `scripts/release/semantic-release-notes-limit.cjs` | Copied, with the `prepare` hook signature corrected to `(pluginConfig, context)` and local policy tests | Applies to large note bodies as in Sing. semantic-release passes plugin options as the first hook argument; the single-argument port would have received options instead of the release context and never cut a body. |
 | `.github/workflows/semantic-release.yml` | Adapted reusable workflow (`workflow_call` publish input + `workflow_dispatch` dry run), called from `build.yml` after `pr-gate` | This repository's `build.yml` owns CI and `pr-gate` is the required aggregate. The gate's exhaustive job poll ignores the `Semantic release` job because that job consumes the gate. |
+| Commitlint in `release-policy` | Runs the existing installed commitlint on `origin/main..HEAD` and on the PR title passed through `PR_TITLE`; full-history checkout, title step skipped on push | Sing lints commit/PR titles in CI, but this repository has no separate commitlint workflow: the existing `release-policy` job is the mandatory gate, and the PR title comes from the event context without extra API permissions. |
+| JitPack verification consumer | Expanded `samples/jitpack-consumer` to all nine coordinates and main/test classpaths; reused/parameterized `samples/ksp-consumer` for JitPack KSP | The original consumer only declared a subset of coordinates and ignored Android test classpaths; the existing KSP consumer is reused instead of creating a second implementation. |
 | `.github/pkl/workflows/semantic-release.pkl` | Not ported; YAML is the source of truth | This repository does not use Pkl; adding Pkl just for this workflow would introduce a second build-tool requirement without a justified migration. |
 | `mise.toml` Node `26.15.0` | Added minimal `mise.toml` with only Node pinned | No other external release tools exist here. |
 | GitHub App installation token for tag/release creation | `GITHUB_TOKEN` with `contents: write` only on the publication job; read-only for dry run | This repository needs no tag-triggered Actions for JitPack (JitPack builds tags on demand). The optional Firebase Test Lab tag workflow has no configured secret and is not part of the release; if a future tag-triggered workflow becomes required, the credential model must be revisited because a tag pushed with `GITHUB_TOKEN` does not trigger workflows. No silent fallback is introduced. |
@@ -79,7 +97,10 @@ command is documented in `docs/releasing.md`.
   version input or a second calculator cannot conflict with it.
 - `VERSION_NAME`, the README/docs coordinates and `CHANGELOG.md` at a tag match that tag.
 - A consumer resolves `com.github.gazon1.kmpworkmanager:<module>:vX.Y.Z` from JitPack with
-  Gradle Module Metadata selecting the Android/JVM variants and transitive dependencies.
+  Gradle Module Metadata selecting the Android/JVM variants and transitive dependencies; the
+  post-release job verifies all nine documented coordinates, test classpaths and KSP processing.
+- An invalid conventional commit or PR title is rejected by the mandatory `release-policy` job
+  before semantic-release can miscompute a release.
 - Release automation has a write token only in the publication job on `main`; fork pull
   requests cannot see it.
 - JitPack builds are on demand from the tag; inspecting the build log, retrying a failed build
@@ -93,4 +114,5 @@ command is documented in `docs/releasing.md`.
 - `.releaserc.json`, `package.json`, `package-lock.json`, `mise.toml`.
 - `scripts/release/semantic-release-version-sync.cjs`, `scripts/release/semantic-release-notes-limit.cjs`.
 - `.github/workflows/semantic-release.yml`, `.github/workflows/build.yml`.
-- `scripts/test-release-policy.sh`.
+- `samples/jitpack-consumer`, `samples/ksp-consumer`, `scripts/test-jitpack-consumer.sh`.
+- `scripts/tests/test-release-policy.cjs`.

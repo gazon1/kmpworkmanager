@@ -140,9 +140,16 @@ The release job is the only job with `contents: write`. Pull requests never run 
 release credential is exposed to a fork pull request. After semantic-release publishes the
 tag and GitHub Release, the same job runs `scripts/test-jitpack-consumer.sh` against that exact
 tag: the JitPack build is triggered on demand and the clean JVM and Android consumer sample
-must compile and resolve the selected variants before the release job succeeds. If the tag is
-not at `HEAD` (no relevant commits since the previous release), the verification step is a
-no-op.
+must compile, resolve every main/test classpath and the selected variants, and exercise KSP
+processing on both targets before the release job succeeds. If the tag is not at `HEAD` (no
+relevant commits since the previous release), the verification step is a no-op.
+
+The `Release automation policy` CI job also enforces the conventional commit contract before a
+pull request can merge: it checks out the full history (plus `origin/main`), lints the PR
+commit range `origin/main..HEAD` with the installed `commitlint` via `npm run lint:commits`,
+and lints the PR title by piping the event title through `commitlint` from an environment
+variable. The title step is skipped on ordinary push events, where no PR title exists. No
+extra GitHub API permission is needed.
 
 ### Commit conventions and version rules
 
@@ -273,25 +280,40 @@ tag has time to finish; a transient failure is handled with **Rebuild** on the b
 
 The verification must not use Maven Local, the local staging repository, a composite build or
 a checkout of this repository. It is a separate Gradle build that declares only the JitPack
-repository for `com.github.gazon1.kmpworkmanager`.
+repository for `com.github.gazon1.kmpworkmanager` and covers all nine documented coordinates:
 
 ```sh
-# JVM consumer: resolves Core, the in-process JVM backend, the durable backend and HTTP workers.
-# Android consumer: resolves the Android facade and HTTP AARs, with Gradle Module Metadata
-# selecting the variants and transitive dependencies.
+# JVM consumer: main + test sources compile; compile/runtime and test compile/runtime
+# classpaths are resolved; the conformance-suite probe runs.
+# Android consumer: main + unit-test sources compile; debug compile/runtime and unit-test
+# compile/runtime classpaths are resolved; the test probe runs.
+# KSP consumer: samples/ksp-consumer runs real KSP processing on JVM and Android with the
+# published kmpworker-annotations and kmpworker-ksp artifacts.
 JITPACK_VERSION=<tag> scripts/test-jitpack-consumer.sh
 ```
 
-The sample lives in [`samples/jitpack-consumer`](../samples/jitpack-consumer). It compiles a
-representative JVM source set and a representative Android source set and prints the resolved
-artifact list so the variant selection and transitive dependencies are visible in the output.
+`samples/jitpack-consumer` is the standalone Gradle build for the facade, Core, JVM backend,
+durable backend, HTTP workers, annotations and both test artifacts. It verifies the requested
+version is used by every resolved `com.github.gazon1.kmpworkmanager` module, checks the
+expected JVM jars / Android AARs, rejects Android artifacts on JVM classpaths and checks
+transitive dependencies. The Android unit-test configurations are resolved through an
+artifact view that excludes the consumer's own project component, so the published test
+dependencies are actually resolved on both compile and runtime classpaths.
+
+The KSP part reuses the existing [`samples/ksp-consumer`](../samples/ksp-consumer) unchanged
+except for parameterized `backendGroup` / `backendRepository` properties. The existing
+`scripts/test-ksp-consumer.sh` still uses it with the default `dev.brewkits` group and local
+staging repository, so the local-staging check remains independent.
 
 The verified module matrix and variant selection for the pre-tag commit were recorded from
 the JitPack build of `3d14579`
-(<https://jitpack.io/com/github/gazon1/kmpworkmanager/3d14579/build.log>): every documented root
-coordinate returned a POM, the JVM consumer resolved `kmpworkmanager-jvm-jvm`,
-`kmpworkmanager-core-jvm` and `kmpworkmanager-http-jvm` (plus the transitive Ktor, coroutines,
-serialization, Okio, datetime and Kermit dependencies), and the Android consumer resolved
-`kmpworkmanager-android` and `kmpworkmanager-http-android` AARs with `kmpworkmanager-core-jvm`
-and compiled both source sets. Re-run the same verification against the first semantic-release
+(<https://jitpack.io/com/github/gazon1/kmpworkmanager/3d14579/build.log>): all nine documented
+root coordinates were downloaded, the JVM consumer resolved `kmpworkmanager-core-jvm`,
+`kmpworkmanager-jvm-jvm`, `kmpworkmanager-jvm-durable`, `kmpworkmanager-http-jvm`,
+`kmpworker-annotations-jvm`, `kmpworkmanager-testing` and `kmpworker-testing-jvm`, the
+Android consumer resolved `kmpworkmanager-android`, `kmpworkmanager-http-android`,
+`kmpworkmanager-core-jvm`, `kmpworker-annotations-android`, `kmpworkmanager-testing` and
+`kmpworker-testing-android` (including the Android unit-test compile/runtime classpaths), and
+the KSP consumer generated and ran the JVM and Android factories from `kmpworker-ksp` +
+`kmpworker-annotations`. Re-run the same verification against the first semantic-release
 `vX.Y.Z` tag after it is published; the tag is the immutable consumer contract.

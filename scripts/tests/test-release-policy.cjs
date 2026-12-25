@@ -24,6 +24,18 @@ const readme = (relative) => {
 const versionSync = require(path.join(ROOT, "scripts/release/semantic-release-version-sync.cjs"));
 const notesLimit = require(path.join(ROOT, "scripts/release/semantic-release-notes-limit.cjs"));
 
+const PUBLISHED_JITPACK_COORDINATES = [
+    "kmpworkmanager-core",
+    "kmpworkmanager",
+    "kmpworkmanager-jvm",
+    "kmpworkmanager-jvm-durable",
+    "kmpworkmanager-http",
+    "kmpworker-annotations",
+    "kmpworker-ksp",
+    "kmpworkmanager-testing",
+    "kmpworker-testing",
+];
+
 let passed = 0;
 function pass(name) {
     console.log(`ok   - ${name}`);
@@ -66,6 +78,63 @@ function runProcess(command, args, options = {}) {
         throw result.error;
     }
     return result;
+}
+
+function workflowJob(workflow, jobId) {
+    const marker = `\n  ${jobId}:\n`;
+    const start = workflow.indexOf(marker);
+    assert.ok(start >= 0, `missing workflow job ${jobId}`);
+    const rest = workflow.slice(start + marker.length);
+    const next = rest.search(/\n  [A-Za-z0-9_-]+:\n/);
+    return next === -1 ? rest : rest.slice(0, next);
+}
+
+function commitlintEnvironment() {
+    const env = { ...process.env, NODE_ENV: "development", NO_COLOR: "1" };
+    for (const variable of ["CI", "GITHUB_ACTIONS", "GITHUB_TOKEN", "GH_TOKEN"]) {
+        delete env[variable];
+    }
+    return env;
+}
+
+function createCommitlintRepo() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kmpwm-commitlint-"));
+    fs.symlinkSync(path.join(ROOT, "node_modules"), path.join(dir, "node_modules"), "dir");
+    fs.copyFileSync(path.join(ROOT, "package.json"), path.join(dir, "package.json"));
+    const env = commitlintEnvironment();
+    const git = (args, allowFailure = false) => {
+        const result = runProcess("git", args, { cwd: dir, env });
+        if (result.status !== 0 && !allowFailure) {
+            throw new Error(`git ${args.join(" ")} failed:\n${result.stdout}\n${result.stderr}`);
+        }
+        return result.stdout.trim();
+    };
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "commitlint-test@example.invalid"]);
+    git(["config", "user.name", "commitlint test"]);
+    fs.writeFileSync(path.join(dir, "baseline.txt"), "baseline\n");
+    git(["add", "baseline.txt"]);
+    git(["commit", "-q", "-m", "chore: baseline"]);
+    git(["update-ref", "refs/remotes/origin/main", git(["rev-parse", "HEAD"])]);
+
+    let fileIndex = 0;
+    const commit = (message) => {
+        fileIndex += 1;
+        fs.writeFileSync(path.join(dir, `change-${fileIndex}.txt`), `${fileIndex}\n`);
+        git(["add", `change-${fileIndex}.txt`]);
+        git(["commit", "-q", "-m", message]);
+    };
+    const lintRange = () =>
+        runProcess("npm", ["run", "lint:commits"], { cwd: dir, env, timeout: 120000 });
+    const lintTitle = (title) =>
+        runProcess(path.join(ROOT, "node_modules/.bin/commitlint"), [], {
+            cwd: dir,
+            env,
+            input: `${title}\n`,
+            timeout: 120000,
+        });
+    const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+    return { dir, env, git, commit, lintRange, lintTitle, cleanup };
 }
 
 async function main() {
@@ -421,6 +490,200 @@ async function main() {
             assert.equal(git(["status", "--porcelain"]), "");
         } finally {
             fs.rmSync(temp, { recursive: true, force: true });
+        }
+    });
+
+    await test("JitPack consumer covers all nine published coordinates and real test/KSP paths", () => {
+        const docs = read("docs/releasing.md");
+        const documented = new Set(
+            [...docs.matchAll(/com\.github\.gazon1\.kmpworkmanager:([A-Za-z0-9._-]+):<tag>/g)].map((match) => match[1])
+        );
+        assert.deepEqual([...documented].sort(), [...PUBLISHED_JITPACK_COORDINATES].sort());
+
+        const settings = read("samples/jitpack-consumer/settings.gradle.kts");
+        const jvmBuild = read("samples/jitpack-consumer/consumer-jvm/build.gradle.kts");
+        const androidBuild = read("samples/jitpack-consumer/consumer-android/build.gradle.kts");
+        const kspJvmBuild = read("samples/ksp-consumer/consumer-jvm/build.gradle.kts");
+        const kspAndroidBuild = read("samples/ksp-consumer/consumer-android/build.gradle.kts");
+        const kspSettings = read("samples/ksp-consumer/settings.gradle.kts");
+        const script = read("scripts/test-jitpack-consumer.sh");
+
+        assert.match(settings, /https:\/\/jitpack\.io/);
+        assert.match(settings, /includeGroup\("com\.github\.gazon1\.kmpworkmanager"\)/);
+        for (const file of [settings, jvmBuild, androidBuild]) {
+            assert.doesNotMatch(file, /mavenLocal\(\)|maven-central-staging|maven-central|project\("/);
+        }
+
+        const jitpackArtifacts = new Set();
+        for (const build of [jvmBuild, androidBuild]) {
+            for (const match of build.matchAll(
+                /com\.github\.gazon1\.kmpworkmanager:([A-Za-z0-9._-]+):(?:\$\{jitpackVersion\}|\$jitpackVersion)/g
+            )) {
+                jitpackArtifacts.add(match[1]);
+            }
+            assert.doesNotMatch(
+                build,
+                /com\.github\.gazon1\.kmpworkmanager:[A-Za-z0-9._-]+:\d/,
+                "JitPack coordinates must use the single jitpackVersion property"
+            );
+        }
+        const kspArtifacts = new Set();
+        for (const build of [kspJvmBuild, kspAndroidBuild]) {
+            assert.match(build, /\$\{backendGroup\}/, "KSP consumer must parameterize its group");
+            for (const match of build.matchAll(/\$\{backendGroup\}:([A-Za-z0-9._-]+):/g)) {
+                kspArtifacts.add(match[1]);
+            }
+        }
+        assert.match(kspSettings, /providers\.gradleProperty\("backendGroup"\)/);
+        assert.deepEqual(
+            [...new Set([...jitpackArtifacts, ...kspArtifacts])].sort(),
+            [...PUBLISHED_JITPACK_COORDINATES].sort()
+        );
+
+        // The JVM consumer has real main/test sources, resolves main and test classpaths,
+        // and asserts the selected KMP JVM variants and transitive dependencies.
+        for (const task of [
+            ":consumer-jvm:compileKotlin",
+            ":consumer-jvm:compileTestKotlin",
+            ":consumer-jvm:test",
+            ":consumer-jvm:verifyJitpackClasspaths",
+            ":consumer-android:compileDebugKotlin",
+            ":consumer-android:compileDebugUnitTestKotlin",
+            ":consumer-android:testDebugUnitTest",
+            ":consumer-android:verifyJitpackClasspaths",
+        ]) {
+            assert.ok(script.includes(task), `test-jitpack-consumer.sh must run ${task}`);
+        }
+        assert.match(script, /samples\/ksp-consumer/);
+        assert.match(script, /:consumer-jvm:test/);
+        assert.match(script, /:consumer-android:testDebugUnitTest/);
+        assert.match(script, /-PbackendGroup=com\.github\.gazon1\.kmpworkmanager/);
+        assert.match(script, /-PbackendRepository=https:\/\/jitpack\.io/);
+        assert.match(script, /-PbackendVersion="\$version"/);
+        assert.match(script, /-PjitpackVersion="\$version"/);
+
+        assert.match(jvmBuild, /testCompileClasspath/);
+        assert.match(jvmBuild, /testRuntimeClasspath/);
+        assert.match(androidBuild, /debugUnitTestCompileClasspath/);
+        assert.match(androidBuild, /debugUnitTestRuntimeClasspath/);
+        assert.match(androidBuild, /componentFilter/);
+        assert.match(script, /compileDebugUnitTestKotlin/);
+
+        for (const expected of [
+            "kmpworkmanager-core-jvm",
+            "kmpworkmanager-jvm-jvm",
+            "kmpworkmanager-jvm-durable",
+            "kmpworkmanager-http-jvm",
+            "kmpworker-annotations-jvm",
+            "kmpworkmanager-testing",
+            "kmpworker-testing-jvm",
+        ]) {
+            assert.ok(jvmBuild.includes(expected), `JVM consumer must verify ${expected}`);
+        }
+        for (const expected of [
+            "kmpworkmanager-android",
+            "kmpworkmanager-http-android",
+            "kmpworkmanager-core-jvm",
+            "kmpworker-annotations-android",
+            "kmpworker-testing-android",
+            "kmpworkmanager-testing",
+        ]) {
+            assert.ok(androidBuild.includes(expected), `Android consumer must verify ${expected}`);
+        }
+
+        const jvmTestProbe = read("samples/jitpack-consumer/consumer-jvm/src/test/kotlin/JvmTestProbe.kt");
+        const jvmTestDoubleProbe = read("samples/jitpack-consumer/consumer-jvm/src/test/kotlin/JvmTestDoubleCompileProbe.kt");
+        const androidTestProbe = read("samples/jitpack-consumer/consumer-android/src/test/kotlin/AndroidTestProbe.kt");
+        assert.match(jvmTestProbe, /BackendConformanceTest/);
+        assert.match(jvmTestDoubleProbe, /FakeBackgroundTaskScheduler/);
+        assert.match(androidTestProbe, /FakeBackgroundTaskScheduler/);
+        assert.match(androidTestProbe, /BackendConformanceTest/);
+    });
+
+    await test("release-policy job gates commit messages and PR titles with commitlint", () => {
+        const build = read(".github/workflows/build.yml");
+        const policy = workflowJob(build, "release-policy");
+        assert.match(policy, /uses: actions\/checkout@v7\s*\n\s+with:\s*\n\s+fetch-depth: 0/);
+        assert.match(policy, /npm ci/);
+        assert.match(policy, /scripts\/test-release-policy\.sh/);
+        assert.match(policy, /npm run lint:commits/);
+        assert.match(policy, /git fetch[^\n]*origin main:refs\/remotes\/origin\/main/);
+        assert.equal((policy.match(/jdx\/mise-action/g) || []).length, 1, "one Node toolchain install");
+
+        const steps = policy.split(/\n      - /).slice(1);
+        const commitStep = steps.find((step) => step.includes("npm run lint:commits"));
+        assert.ok(commitStep, "release-policy must lint commit messages");
+        assert.doesNotMatch(commitStep, /^.*if: github\.event_name == 'push'/m);
+
+        const titleStep = steps.find((step) => step.includes("PR_TITLE"));
+        assert.ok(titleStep, "release-policy must lint the PR title");
+        assert.match(titleStep, /if: github\.event_name == 'pull_request'/);
+        assert.match(titleStep, /PR_TITLE:\s*\$\{\{\s*github\.event\.pull_request\.title\s*\}\}/);
+        const titleRun = titleStep.slice(titleStep.indexOf("run:"));
+        assert.match(titleRun, /"\$PR_TITLE"/);
+        assert.match(titleRun, /commitlint/);
+        assert.doesNotMatch(titleRun, /\$\{\{\s*github\.event\.pull_request\.title\s*\}\}/);
+    });
+
+    await test("commitlint accepts valid PR titles and rejects invalid ones", () => {
+        const repo = createCommitlintRepo();
+        try {
+            for (const title of [
+                "ci(release): adopt semantic-release and verify JitPack releases",
+                "fix: repair the release workflow",
+                "feat(core)!: change the portable contract",
+            ]) {
+                const result = repo.lintTitle(title);
+                assert.equal(result.status, 0, `valid title rejected: ${title}\n${result.stdout}\n${result.stderr}`);
+            }
+            for (const title of [
+                "Adopt semantic-release",
+                "fix missing colon",
+                "feat(core):",
+            ]) {
+                const result = repo.lintTitle(title);
+                assert.notEqual(result.status, 0, `invalid title accepted: ${title}`);
+            }
+        } finally {
+            repo.cleanup();
+        }
+    });
+
+    await test("commitlint accepts valid multi-commit PRs and rejects invalid commits", () => {
+        const repo = createCommitlintRepo();
+        try {
+            repo.commit("feat: add the first feature");
+            const featureCommit = repo.git(["rev-parse", "HEAD"]);
+            repo.commit("fix: resolve the bug");
+            repo.commit("perf: speed up the scheduler");
+            repo.commit("feat!: change the contract");
+            repo.commit("feat: add another feature\n\nBREAKING CHANGE: old contract removed");
+            repo.commit(`Revert "feat: add the first feature"\n\nThis reverts commit ${featureCommit}.`);
+
+            const valid = repo.lintRange();
+            assert.equal(valid.status, 0, `valid commits rejected:\n${valid.stdout}\n${valid.stderr}`);
+
+            repo.commit("this is not a conventional commit");
+            const invalid = repo.lintRange();
+            assert.notEqual(invalid.status, 0, "an invalid commit message in a multi-commit PR must fail");
+            assert.match(`${invalid.stdout}\n${invalid.stderr}`, /not a conventional commit/);
+        } finally {
+            repo.cleanup();
+        }
+    });
+
+    await test("commitlint ignores a merge commit in the PR range", () => {
+        const repo = createCommitlintRepo();
+        try {
+            repo.git(["checkout", "-q", "-b", "feature"]);
+            repo.commit("feat: add the feature");
+            repo.commit("fix: polish the feature");
+            repo.git(["checkout", "-q", "main"]);
+            repo.git(["merge", "--no-ff", "-q", "-m", "Merge branch 'feature' into main", "feature"]);
+            const result = repo.lintRange();
+            assert.equal(result.status, 0, `merge commit in range broke commitlint:\n${result.stdout}\n${result.stderr}`);
+        } finally {
+            repo.cleanup();
         }
     });
 

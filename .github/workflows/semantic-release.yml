@@ -147,11 +147,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: npx semantic-release
-      # The tag is the consumer contract, so verify it from a clean external Gradle consumer
-      # right after semantic-release publishes it. The sample resolves only JitPack (no
-      # staging, Maven Local, project dependency or checkout), compiles a representative JVM
-      # source set and a representative Android source set, and prints the selected variants.
-      # JitPack builds the tag on demand; the HTTP timeouts allow for the first build.
+      # The tag is the consumer contract, so verify it from clean external Gradle consumers
+      # right after semantic-release publishes it. The verification covers all nine documented
+      # JitPack coordinates, compiles JVM/Android main and test sources, resolves every
+      # main/test classpath and the selected variants, and runs the existing KSP consumer on
+      # both targets. JitPack builds the tag on demand; the HTTP timeouts allow for that build.
       - name: Set up JDK 17 for the JitPack consumer verification
         uses: actions/setup-java@v6
         with:
