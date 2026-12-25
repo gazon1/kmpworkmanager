@@ -36,7 +36,17 @@ internal object AlarmStore {
         val id: String,
         val atEpochMillis: Long,
         val workerClassName: String,
-        val inputJson: String?
+        val inputJson: String?,
+        /**
+         * The class of the receiver the alarm was scheduled for.
+         *
+         * The reconciliation needs it to rebuild the [PendingIntent] of a persisted alarm:
+         * a host app may have its own [AlarmReceiver] subclass, and the alarm has to reach
+         * the same receiver it was scheduled for. `null` for the records written before
+         * this field existed — the reconciliation falls back to the receiver class of the
+         * path that triggers it.
+         */
+        val receiverClassName: String? = null
     )
 
     fun save(context: Context, metadata: AlarmMetadata) {
@@ -47,6 +57,7 @@ internal object AlarmStore {
                 put("atMs", metadata.atEpochMillis)
                 put("worker", metadata.workerClassName)
                 if (metadata.inputJson != null) put("json", metadata.inputJson)
+                if (metadata.receiverClassName != null) put("receiver", metadata.receiverClassName)
             }
             prefs.edit().putString(KEY_PREFIX + metadata.id, json.toString()).apply()
             Logger.d(LogTags.ALARM, "Saved alarm metadata for '${metadata.id}' (fire at ${metadata.atEpochMillis}ms)")
@@ -63,6 +74,83 @@ internal object AlarmStore {
         } catch (e: Exception) {
             Logger.e(LogTags.ALARM, "Failed to remove alarm metadata for '$id'", e)
         }
+    }
+
+    /**
+     * Every persisted alarm record — including the ones whose time has passed.
+     *
+     * **Why this exists next to [getFutureAlarms].** [getFutureAlarms] prunes the records
+     * whose time has passed while it reads them, so it cannot answer "what did we persist"
+     * — it answers "what is still to come". The recovery of the alarms needs the first
+     * question: a record that is overdue has to be handled by an explicit policy (see
+     * [ExactAlarms.reconcile]), not be silently dropped by the read that is supposed to
+     * restore it.
+     *
+     * A malformed record is removed with a diagnostic: it cannot be restored, and it
+     * cannot be interpreted either. Every other record is returned untouched, no matter
+     * how old it is.
+     */
+    fun all(context: Context): List<AlarmMetadata> {
+        return try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val malformed = mutableListOf<String>()
+            val result = prefs.all
+                .filterKeys { it.startsWith(KEY_PREFIX) }
+                .mapNotNull { (key, value) ->
+                    try {
+                        parse(value as String)
+                    } catch (e: Exception) {
+                        Logger.w(LogTags.ALARM, "Removing malformed alarm entry '$key': ${e.message}")
+                        malformed.add(key)
+                        null
+                    }
+                }
+            if (malformed.isNotEmpty()) {
+                val editor = prefs.edit()
+                malformed.forEach { editor.remove(it) }
+                editor.apply()
+                Logger.w(LogTags.ALARM, "Removed ${malformed.size} malformed alarm entries")
+            }
+            result
+        } catch (e: Exception) {
+            Logger.e(LogTags.ALARM, "Failed to read alarm metadata", e)
+            emptyList()
+        }
+    }
+
+    /**
+     * The persisted record of one alarm, or `null` when there is none (or it is malformed).
+     *
+     * The reconciliation reads the record again right before it arms an alarm: a record
+     * that has been cancelled or replaced in the meantime must not be restored from an
+     * older snapshot.
+     */
+    fun find(context: Context, id: String): AlarmMetadata? {
+        return try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val value = prefs.getString(KEY_PREFIX + id, null) ?: return null
+            try {
+                parse(value)
+            } catch (e: Exception) {
+                Logger.w(LogTags.ALARM, "Malformed alarm entry '$id': ${e.message}")
+                null
+            }
+        } catch (e: Exception) {
+            Logger.e(LogTags.ALARM, "Failed to read alarm metadata for '$id'", e)
+            null
+        }
+    }
+
+    /** Parses one persisted record. Throws when the record is malformed. */
+    private fun parse(raw: String): AlarmMetadata {
+        val json = JSONObject(raw)
+        return AlarmMetadata(
+            id = json.getString("id"),
+            atEpochMillis = json.getLong("atMs"),
+            workerClassName = json.getString("worker"),
+            inputJson = if (json.has("json")) json.getString("json") else null,
+            receiverClassName = if (json.has("receiver")) json.getString("receiver") else null
+        )
     }
 
     /**

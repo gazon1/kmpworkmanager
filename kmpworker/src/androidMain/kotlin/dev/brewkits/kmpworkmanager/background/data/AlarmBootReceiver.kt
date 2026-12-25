@@ -5,7 +5,6 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import dev.brewkits.kmpworkmanager.background.data.NativeTaskScheduler
 import dev.brewkits.kmpworkmanager.utils.Logger
 import dev.brewkits.kmpworkmanager.utils.LogTags
@@ -39,9 +38,17 @@ import dev.brewkits.kmpworkmanager.utils.LogTags
  *         <action android:name="android.intent.action.BOOT_COMPLETED" />
  *         <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
  *         <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+ *         <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
  *     </intent-filter>
  * </receiver>
  * ```
+ *
+ * The last action is the one the system sends when the user grants or revokes the
+ * `SCHEDULE_EXACT_ALARM` permission (API 31+). Without it the alarms that could not be
+ * armed while the permission was missing stay unarmed until the next start of the app.
+ * The library itself registers an internal receiver for that action, so the restoration
+ * after a permission grant works without any host-app code — this action only matters for
+ * a host app that wants the restoration to happen while its own receiver is there anyway.
  *
  * **Note on `MY_PACKAGE_REPLACED`:** [onReceive] already handles this action (an app update
  * can reset AlarmManager state on some OEMs the same way a reboot does) — it was previously
@@ -71,10 +78,15 @@ import dev.brewkits.kmpworkmanager.utils.LogTags
  * an issue describing the use case.
  *
  * **Note on SCHEDULE_EXACT_ALARM permission:**
- * This receiver silently skips rescheduling if [AlarmManager.canScheduleExactAlarms] returns
+ * This receiver skips the rescheduling if [AlarmManager.canScheduleExactAlarms] returns
  * false (permission revoked after reboot). The alarm metadata is NOT removed — it remains
- * in [AlarmStore] so the host app can prompt the user to re-grant the permission and then
- * call [NativeTaskScheduler.enqueue] again to reschedule.
+ * in [AlarmStore], so the alarms are restored as soon as the permission is available again
+ * (the permission-changed broadcast, or the next start of the app).
+ *
+ * **The restoration itself** is [ExactAlarms.reconcile] — the same operation the app runs
+ * at its start. It is shared on purpose: a second implementation of "read the store and
+ * arm the alarms" is a second implementation of "when is an alarm overdue" and of "which
+ * PendingIntent belongs to which alarm", and the two would drift apart.
  */
 abstract class AlarmBootReceiver : BroadcastReceiver() {
 
@@ -86,105 +98,38 @@ abstract class AlarmBootReceiver : BroadcastReceiver() {
 
     final override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
-        val isBoot = action == Intent.ACTION_BOOT_COMPLETED || action == "android.intent.action.LOCKED_BOOT_COMPLETED"
-        val isUpdate = action == Intent.ACTION_MY_PACKAGE_REPLACED
-
-        if (!isBoot && !isUpdate) {
+        if (action !in RESTORING_ACTIONS) {
             return
         }
 
-        val logReason = if (isUpdate) "App updated" else "Device booted"
-        Logger.i(LogTags.ALARM, "$logReason — checking for alarms to reschedule")
+        Logger.i(LogTags.ALARM, "$action: checking for alarms to restore")
 
         // Clean up any zombie overflow files from previous crashed sessions
         NativeTaskScheduler.cleanupZombieInputFiles(context)
 
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        // The restoration is the same operation the app runs at its start and after the
+        // user grants the exact-alarm permission: one reconciliation of the persisted
+        // metadata with AlarmManager. It is idempotent, so a boot that follows a start
+        // that followed a permission grant does not arm anything twice.
+        ExactAlarms.reconcile(context, getAlarmReceiverClass())
+    }
 
-        // Skip if permission was revoked while the device was off
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
-            Logger.w(
-                LogTags.ALARM,
-                "SCHEDULE_EXACT_ALARM permission not granted — skipping alarm restore. " +
-                "Alarm metadata preserved in AlarmStore; reschedule after the user re-grants permission."
-            )
-            return
-        }
-
-        val receiverClass = getAlarmReceiverClass()
-        val futureAlarms = AlarmStore.getFutureAlarms(context)
-
-        if (futureAlarms.isEmpty()) {
-            Logger.d(LogTags.ALARM, "No future alarms to restore after reboot")
-            return
-        }
-
-        Logger.i(LogTags.ALARM, "Restoring ${futureAlarms.size} alarm(s) after reboot")
-
-        for (metadata in futureAlarms) {
-            try {
-                val alarmIntent = Intent(context, receiverClass).apply {
-                    putExtra(AlarmReceiver.EXTRA_TASK_ID, metadata.id)
-                    putExtra(AlarmReceiver.EXTRA_WORKER_CLASS, metadata.workerClassName)
-                    // Android Binder has a ~1 MB total transaction limit. Embedding large JSON in an Intent
-                    // extra causes TransactionTooLargeException which kills the system server during
-                    // boot and crashes the app. Use the overflow-file mechanism for large inputs.
-                    if (metadata.inputJson != null) {
-                        val bytes = metadata.inputJson.encodeToByteArray()
-                        if (bytes.size <= NativeTaskScheduler.OVERFLOW_THRESHOLD_BYTES) {
-                            putExtra(AlarmReceiver.EXTRA_INPUT_JSON, metadata.inputJson)
-                        } else {
-                            val tempFile = java.io.File(
-                                context.cacheDir,
-                                "kmp_input_${java.util.UUID.randomUUID()}_boot.json"
-                            )
-                            try {
-                                tempFile.bufferedWriter().use { it.write(metadata.inputJson) }
-                                putExtra(AlarmReceiver.EXTRA_INPUT_JSON_FILE, tempFile.absolutePath)
-                                Logger.d(LogTags.ALARM, "Alarm input JSON overflow during reboot — spilled to file: ${tempFile.name}")
-                            } catch (e: Exception) {
-                                Logger.e(LogTags.ALARM, "Failed to spill reboot alarm JSON to file — using inline (danger of crash)", e)
-                                putExtra(AlarmReceiver.EXTRA_INPUT_JSON, metadata.inputJson)
-                            }
-                        }
-                    }
-                }
-
-                // CRC32-derived request code (matches NativeTaskScheduler) so that
-                // FLAG_UPDATE_CURRENT resolves to the same PendingIntent slot the original
-                // schedule used. Using String.hashCode() here would collide and either fail
-                // to update or silently double-arm alarms after reboot.
-                val pendingIntent = PendingIntent.getBroadcast(
-                    context,
-                    PendingIntentCodes.forTaskId(metadata.id),
-                    alarmIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP,
-                        metadata.atEpochMillis,
-                        pendingIntent
-                    )
-                } else {
-                    alarmManager.setExact(
-                        AlarmManager.RTC_WAKEUP,
-                        metadata.atEpochMillis,
-                        pendingIntent
-                    )
-                }
-
-                Logger.i(
-                    LogTags.ALARM,
-                    "Restored alarm '${metadata.id}' → ${metadata.atEpochMillis}ms " +
-                        "(worker: ${metadata.workerClassName})"
-                )
-            } catch (e: SecurityException) {
-                Logger.e(LogTags.ALARM, "SecurityException restoring alarm '${metadata.id}'", e)
-            } catch (e: Exception) {
-                Logger.e(LogTags.ALARM, "Failed to restore alarm '${metadata.id}'", e)
-            }
-        }
+    private companion object {
+        /**
+         * The broadcasts that mean "the alarms of AlarmManager may be gone — restore them".
+         *
+         * - `BOOT_COMPLETED` / `LOCKED_BOOT_COMPLETED`: the device rebooted, AlarmManager
+         *   forgot every alarm.
+         * - `MY_PACKAGE_REPLACED`: the app was updated, which some OEMs treat like a reboot.
+         * - `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` (API 31+): the user
+         *   granted or revoked the exact-alarm permission. When it was granted, the alarms
+         *   that could not be armed before are armed now.
+         */
+        val RESTORING_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            "android.intent.action.LOCKED_BOOT_COMPLETED",
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
+        )
     }
 }

@@ -273,6 +273,43 @@ scheduler.enqueue(
 )
 ```
 
+#### Exact Alarms: Persistence and Recovery
+
+`TaskTrigger.Exact` is backed by `AlarmManager`, and `AlarmManager` forgets its alarms:
+at a reboot, at a force stop of the app, and whenever the OS reclaims them. The library
+persists the metadata of every exact alarm, and one **reconciliation** brings the persisted
+records and the alarms of `AlarmManager` back in line. The same operation runs from three
+triggers:
+
+| Trigger | What happened | What the reconciliation does |
+|---|---|---|
+| The app process starts (e.g. after a force stop) | AlarmManager dropped the registrations, the metadata survived | The alarms that are still to come are armed again |
+| `BOOT_COMPLETED` / `LOCKED_BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` | The device rebooted or the app was updated | Same as above |
+| `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` | The user granted (or revoked) the `SCHEDULE_EXACT_ALARM` permission | Same as above |
+
+The reconciliation is **idempotent** — calling it twice arms the same alarms, not twice as
+many — and it is **race-safe**: the record of an alarm is read again right before it is
+armed, so a cancellation or a replacement that happens during the reconciliation wins over
+the older snapshot.
+
+**The policy of an overdue alarm.** An alarm whose time has passed while the app was not
+running is **dropped, not fired**. Its metadata is removed and a warning is logged, so the
+loss is visible instead of turning into a burst of catch-up runs. If your app needs a
+different behaviour, schedule the task again when it detects that the window has passed.
+
+**A missing permission never deletes a record.** While `SCHEDULE_EXACT_ALARM` is not
+granted, the reconciliation does nothing and the metadata stays where it is — it is restored
+as soon as the permission is available (the permission-changed broadcast) or at the next
+start of the app.
+
+**Consumer requirement.** The library declares the receiver that reacts to the
+permission-changed broadcast in its own manifest, which is merged into the manifest of the
+consumer app — no code and no manifest entry is needed in the app. If your app declares a
+receiver with the same name (`dev.brewkits.kmpworkmanager.background.data.ExactAlarmPermissionReceiver`),
+the app's own declaration wins the merge, and it has to listen to
+`android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` itself. The merge is
+verified by the Gradle task `verifyExactAlarmRecoveryManifest`.
+
 ---
 
 ## JVM Desktop Setup
@@ -482,6 +519,14 @@ scripts/test-jvm-backend-consumer.sh
    ```
 
 3. Verify `AlarmReceiver` is registered in `AndroidManifest.xml`
+
+4. Check that the alarm was not dropped as overdue: the library drops an exact alarm whose
+   time has passed while the app was not running instead of firing it late. The drop is
+   logged with the tag `ExactAlarm` (`Alarm '<id>' was due at ... and is overdue`).
+
+5. If the app was force-stopped or the device rebooted, the alarm is restored at the next
+   start of the app (or at the boot broadcast). See
+   [Exact Alarms: Persistence and Recovery](#exact-alarms-persistence-and-recovery).
 
 > **On the JVM backend, exact alarms do not exist.** The JVM backend advertises no
 > `EXACT_TIME` capability - an exact trigger is rejected with an explicit unsupported
