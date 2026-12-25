@@ -2,7 +2,9 @@ package dev.brewkits.kmpworkmanager.background.data
 
 import android.app.AlarmManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import dev.brewkits.kmpworkmanager.KmpWorkManager
 import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
@@ -18,11 +20,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlarmManager
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 /**
  * The regression net of issue #82: the persisted exact alarms and the alarms of AlarmManager
@@ -105,6 +112,92 @@ class ExactAlarmReconciliationTest {
             Thread.sleep(10)
         }
         return condition()
+    }
+
+    /**
+     * The shared preferences of the alarm store, with a pause between the read of a record
+     * and the action on it.
+     *
+     * The reconciliation reads a record twice: once for the snapshot and once right before
+     * it acts on it. The pause sits between those two reads — the window in which a
+     * concurrent scheduling of the same id could be overtaken by the cleanup of an overdue
+     * record. It is the only place where the test can take hold of the reconciliation, and
+     * it does not change a single line of production code.
+     *
+     * The pause only happens for the thread that is being observed ([pausedThread]), so the
+     * test itself is never blocked by it.
+     */
+    private inner class PausingPreferences(
+        private val delegate: SharedPreferences,
+        private val pausedKey: String,
+        private val pausedThread: () -> Thread?
+    ) : SharedPreferences by delegate {
+
+        private val reached = CountDownLatch(1)
+        private val resume = CountDownLatch(1)
+
+        override fun getString(key: String, defValue: String?): String? {
+            // The value is read first: the reconciliation has to see the *old* record and
+            // only then is it paused — that is the window the race needs.
+            val value = delegate.getString(key, defValue)
+            if (key == pausedKey && Thread.currentThread() === pausedThread()) {
+                reached.countDown()
+                resume.await(30, TimeUnit.SECONDS)
+            }
+            return value
+        }
+
+        /** Waits until the observed thread has read the record and is paused. */
+        fun awaitPaused(timeoutMs: Long = 10_000): Boolean =
+            reached.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+        /** Lets the observed thread continue. */
+        fun resume() = resume.countDown()
+    }
+
+    /** A context whose alarm preferences are the [PausingPreferences] above. */
+    private inner class PausingContext(
+        base: Context,
+        private val preferences: SharedPreferences
+    ) : ContextWrapper(base) {
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+            if (name == alarmPrefsName) preferences else super.getSharedPreferences(name, mode)
+    }
+
+    /**
+     * Waits until the observed thread has either finished or is waiting for the lock of the
+     * reconciliation.
+     *
+     * @return whether the thread has finished.
+     */
+    private fun awaitFinishedOrBlocked(thread: Thread, finished: CountDownLatch): Boolean {
+        val deadline = System.currentTimeMillis() + 30_000
+        while (System.currentTimeMillis() < deadline) {
+            if (finished.count == 0L) return true
+            if (thread.state == Thread.State.BLOCKED) return false
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5))
+        }
+        fail(
+            "the concurrent thread neither finished nor waited for the lock of the reconciliation — " +
+                "it was ${thread.state}"
+        )
+    }
+
+    /**
+     * Waits until the observed thread is waiting for the lock of the reconciliation.
+     *
+     * The lock is the synchronization primitive of the race: the thread that holds it
+     * decides when the other one gets its turn. The state of the thread is only read to
+     * prove that the other one really is waiting — the wait itself is bounded, and a
+     * thread that never blocks fails the test instead of passing it.
+     */
+    private fun awaitBlocked(thread: Thread, timeoutMs: Long = 30_000) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (thread.state == Thread.State.BLOCKED) return
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5))
+        }
+        fail("the reconciling thread must wait for the lock — it was ${thread.state}")
     }
 
     // ---- startup / force-stop recovery ----------------------------------------------
@@ -352,28 +445,31 @@ class ExactAlarmReconciliationTest {
     fun aCancellationDuringTheReconciliationIsNotResurrected() {
         persist(metadata(id = "task-race-cancel", atEpochMillis = futureIn()))
 
-        val reconciler = Thread {
+        val started = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val reconciler = Thread({
+            started.countDown()
             ExactAlarms.reconcile(context, DefaultAlarmReceiver::class.java)
-        }
+            finished.countDown()
+        }, "reconciliation")
 
         synchronized(ExactAlarms.lock) {
             reconciler.start()
-            // Wait until the reconciling thread is blocked on the lock — that is, it has
-            // listed the records and is about to arm them.
-            val deadline = System.currentTimeMillis() + 10_000
-            while (reconciler.state != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) {
-                Thread.sleep(5)
-            }
-            assertEquals(
-                Thread.State.BLOCKED,
-                reconciler.state,
-                "the reconciling thread must be blocked on the lock of the arming"
-            )
+            assertTrue(started.await(30, TimeUnit.SECONDS), "the reconciling thread must start")
+            // The reconciliation cannot get past the lock while it is held here: it is at
+            // the beginning of its critical cycle — it lists the records, cleans up the
+            // overdue ones and arms them.
+            awaitBlocked(reconciler)
 
             // The cancellation happens while the reconciliation is in flight.
             ExactAlarms.cancel(context, "task-race-cancel", DefaultAlarmReceiver::class.java)
         }
-        reconciler.join(10_000)
+        assertTrue(
+            finished.await(30, TimeUnit.SECONDS),
+            "the reconciliation must finish — a test that passes because the reconciliation hung is worthless"
+        )
+        reconciler.join(30_000)
+        assertFalse(reconciler.isAlive, "the reconciling thread must have finished")
 
         assertTrue(scheduledAlarms().isEmpty(), "the cancelled alarm must not be armed")
         assertNull(AlarmStore.find(context, "task-race-cancel"))
@@ -402,28 +498,124 @@ class ExactAlarmReconciliationTest {
         val new = futureIn(hours = 5)
         persist(metadata(id = "task-race-replace", atEpochMillis = old))
 
-        val reconciler = Thread {
+        val started = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val reconciler = Thread({
+            started.countDown()
             ExactAlarms.reconcile(context, DefaultAlarmReceiver::class.java)
-        }
+            finished.countDown()
+        }, "reconciliation")
 
         synchronized(ExactAlarms.lock) {
             reconciler.start()
-            val deadline = System.currentTimeMillis() + 10_000
-            while (reconciler.state != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) {
-                Thread.sleep(5)
-            }
-            assertEquals(Thread.State.BLOCKED, reconciler.state)
+            assertTrue(started.await(30, TimeUnit.SECONDS), "the reconciling thread must start")
+            awaitBlocked(reconciler)
 
             persist(metadata(id = "task-race-replace", atEpochMillis = new))
         }
-        reconciler.join(10_000)
+        assertTrue(
+            finished.await(30, TimeUnit.SECONDS),
+            "the reconciliation must finish — a test that passes because the reconciliation hung is worthless"
+        )
+        reconciler.join(30_000)
+        assertFalse(reconciler.isAlive, "the reconciling thread must have finished")
 
         // The record changed while the reconciliation was in flight: the old snapshot must
         // not overwrite the replacement.
-        assertEquals(new, AlarmStore.find(context, "task-race-replace")?.atEpochMillis)
+        val stored = AlarmStore.find(context, "task-race-replace")
+        assertNotNull(stored, "the replacement must survive the reconciliation")
+        assertEquals(new, stored?.atEpochMillis, "the replacement must keep its trigger time")
         assertTrue(
             scheduledAlarms().none { it.triggerAtMs == old },
             "the replaced trigger time must not be armed"
+        )
+        assertTrue(
+            scheduledAlarms().all { it.triggerAtMs == new },
+            "only the replacement may be registered in AlarmManager"
+        )
+    }
+
+    /**
+     * The race the cleanup of an overdue record has to lose.
+     *
+     * The reconciliation lists an overdue record and is about to delete it, and a
+     * concurrent scheduling replaces the very same id with a future alarm. The deletion
+     * must not take the replacement with it: AlarmManager would hold a registration whose
+     * metadata is gone, and the task could no longer find its data when the alarm fires.
+     *
+     * The window is deterministic: the shared preferences of the store pause the
+     * reconciliation right after it has read the record and before it acts on it, so the
+     * concurrent scheduling happens exactly in the window — and the test does not depend on
+     * the scheduling of the threads.
+     */
+    @Test
+    fun anOverdueSnapshotMustNotDeleteAConcurrentReplacement() {
+        val id = "task-race-overdue"
+        val overdue = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1)
+        val replacementAt = futureIn(hours = 2)
+        persist(metadata(id = id, atEpochMillis = overdue))
+
+        val reconcilerThread = AtomicReference<Thread>()
+        val preferences = PausingPreferences(
+            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE),
+            alarmKeyPrefix + id
+        ) { reconcilerThread.get() }
+        val pausingContext = PausingContext(context, preferences)
+
+        val reconciler = Thread({
+            ExactAlarms.reconcile(pausingContext, DefaultAlarmReceiver::class.java)
+        }, "reconciliation")
+        reconcilerThread.set(reconciler)
+
+        val replacementDone = CountDownLatch(1)
+        val scheduler = Thread({
+            // The critical section of the scheduler: the metadata is saved before the
+            // alarm is armed.
+            synchronized(ExactAlarms.lock) {
+                val replacement = metadata(id = id, atEpochMillis = replacementAt, input = "{\"v\":2}")
+                AlarmStore.save(pausingContext, replacement)
+                ExactAlarms.arm(pausingContext, replacement, DefaultAlarmReceiver::class.java)
+            }
+            replacementDone.countDown()
+        }, "scheduler")
+
+        reconciler.start()
+        assertTrue(
+            preferences.awaitPaused(),
+            "the reconciliation must read the overdue record before the concurrent scheduling"
+        )
+
+        scheduler.start()
+        // The concurrent scheduling either finishes (the reconciliation does not hold the
+        // lock) or it waits for the lock of the reconciliation. It must never be lost and
+        // it must never do anything else.
+        awaitFinishedOrBlocked(scheduler, replacementDone)
+
+        // The reconciliation continues with the record it has read.
+        preferences.resume()
+
+        reconciler.join(30_000)
+        scheduler.join(30_000)
+        assertFalse(reconciler.isAlive, "the reconciling thread must have finished")
+        assertFalse(scheduler.isAlive, "the scheduling thread must have finished")
+
+        // The replacement survives the cleanup of the overdue record ...
+        val stored = AlarmStore.find(context, id)
+        assertNotNull(stored, "the concurrent replacement must not be deleted by the overdue cleanup")
+        assertEquals(
+            replacementAt,
+            stored?.atEpochMillis,
+            "the replacement must keep its trigger time"
+        )
+
+        // ... and AlarmManager holds the registration of the replacement, not of the
+        // overdue record.
+        val alarm = scheduledAlarms().singleOrNull()
+        assertNotNull(alarm, "the replacement must be registered in AlarmManager")
+        assertEquals(replacementAt, alarm?.triggerAtMs, "the registration must carry the new trigger time")
+        assertTrue(
+            scheduledAlarms().none { it.triggerAtMs == overdue },
+            "the overdue alarm must not be restored"
         )
     }
 

@@ -540,6 +540,12 @@ jobs:
       - run: chmod +x gradlew
       - name: Android demo APK
         run: ./gradlew :composeApp:assembleDebug
+      # The exact-alarm recovery path depends on a receiver that the library declares in
+      # its own manifest and that has to survive the merge into the consumer. The guard
+      # inspects the merged manifest of this very app — and it carries its own negative
+      # self-check, so a guard that stopped checking anything fails the build.
+      - name: Verify the exact-alarm recovery receivers in the merged manifest
+        run: ./gradlew verifyExactAlarmRecoveryManifest
       - name: Upload demo artifacts
         if: always()
         uses: actions/upload-artifact@v4

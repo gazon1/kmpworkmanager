@@ -84,56 +84,135 @@ tasks.register("verifySupportedPlatforms") {
 // This task builds the merged manifest of the sample app (a real consumer of the library)
 // and asserts that the recovery receivers survived the merge, with the attributes the
 // recovery depends on.
+//
+// The receivers are compared by their FULL component name: a receiver that merely has the
+// same simple name in another package is a different component and does not restore the
+// persisted alarms. A name that the manifest writes relative to the package of the app
+// (`.Receiver` or `Receiver`) is resolved against that package before the comparison.
+val exactAlarmPermissionReceiverName =
+    "dev.brewkits.kmpworkmanager.background.data.ExactAlarmPermissionReceiver"
+val defaultAlarmReceiverName =
+    "dev.brewkits.kmpworkmanager.background.data.DefaultAlarmReceiver"
+val exactAlarmPermissionChangedAction =
+    "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED"
+
+/**
+ * Resolves the name of a component of a manifest against the package of the app.
+ *
+ * A manifest may name a component relative to the package of the app (`.Receiver` or
+ * `Receiver`); the merger writes the resolved name. The comparison has to use the resolved
+ * name — the simple name alone would accept a receiver of another package.
+ */
+fun resolveAndroidComponentName(appPackage: String, name: String): String = when {
+    name.startsWith(".") -> appPackage + name
+    !name.contains(".") -> "$appPackage.$name"
+    else -> name
+}
+
+/**
+ * Checks a merged manifest for the receivers of the exact-alarm recovery path.
+ *
+ * @return the problems of the manifest — an empty list means the recovery path is intact.
+ */
+fun exactAlarmRecoveryProblems(manifestFile: java.io.File): List<String> {
+    val document = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        .parse(manifestFile)
+    val appPackage = document.documentElement.getAttribute("package")
+    val receivers = document.getElementsByTagName("receiver")
+
+    fun receiver(fullName: String): org.w3c.dom.Element? {
+        for (i in 0 until receivers.length) {
+            val element = receivers.item(i) as org.w3c.dom.Element
+            val attribute = element.getAttribute("android:name")
+            if (resolveAndroidComponentName(appPackage, attribute) == fullName) {
+                return element
+            }
+        }
+        return null
+    }
+
+    fun actionsOf(element: org.w3c.dom.Element): List<String> {
+        val actions = element.getElementsByTagName("action")
+        return (0 until actions.length).map {
+            (actions.item(it) as org.w3c.dom.Element).getAttribute("android:name")
+        }
+    }
+
+    val problems = mutableListOf<String>()
+
+    val permissionReceiver = receiver(exactAlarmPermissionReceiverName)
+    if (permissionReceiver == null) {
+        problems.add(
+            "The merged manifest of the consumer app does not contain the ExactAlarmPermissionReceiver " +
+                "($exactAlarmPermissionReceiverName) — the exact alarms would not be restored after the " +
+                "user grants SCHEDULE_EXACT_ALARM. A consumer that declares a receiver with the same name " +
+                "overrides the library's one."
+        )
+    } else {
+        if (permissionReceiver.getAttribute("android:exported") != "false") {
+            problems.add(
+                "The ExactAlarmPermissionReceiver must not be exported: the broadcast comes from the system."
+            )
+        }
+        if (!actionsOf(permissionReceiver).contains(exactAlarmPermissionChangedAction)) {
+            problems.add("The ExactAlarmPermissionReceiver does not listen to the permission-changed broadcast.")
+        }
+    }
+
+    if (receiver(defaultAlarmReceiverName) == null) {
+        problems.add("The merged manifest of the consumer app does not contain the DefaultAlarmReceiver.")
+    }
+
+    return problems
+}
+
 tasks.register("verifyExactAlarmRecoveryManifest") {
     group = "verification"
     description = "Verify that the merged manifest of a consumer app carries the exact-alarm recovery receivers."
     dependsOn(":composeApp:processDebugMainManifest")
     doLast {
+        // The merged manifest of the DEBUG variant of the sample app. The variant is
+        // pinned: a fileTree over the whole directory would pick an arbitrary file, and the
+        // check would then verify a manifest that nobody ships.
         val merged = fileTree("composeApp/build/intermediates/merged_manifest") {
-            include("**/AndroidManifest.xml")
+            include("debug/**/AndroidManifest.xml")
         }.files
-        check(merged.isNotEmpty()) {
-            "No merged manifest was produced for the sample app — the manifest merge did not run."
+        check(merged.size == 1) {
+            "Expected exactly one merged debug manifest of the sample app, found ${merged.size}: $merged"
         }
 
-        val document = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
-            .parse(merged.first())
-        val receivers = document.getElementsByTagName("receiver")
+        val problems = exactAlarmRecoveryProblems(merged.single())
+        check(problems.isEmpty()) { problems.joinToString("\n") }
 
-        fun receiver(name: String): org.w3c.dom.Element? {
-            for (i in 0 until receivers.length) {
-                val element = receivers.item(i) as org.w3c.dom.Element
-                val attribute = element.getAttribute("android:name")
-                if (attribute == name || attribute.endsWith("." + name.substringAfterLast('.'))) {
-                    return element
-                }
-            }
-            return null
-        }
-
-        fun actionsOf(element: org.w3c.dom.Element): List<String> {
-            val actions = element.getElementsByTagName("action")
-            return (0 until actions.length).map { (actions.item(it) as org.w3c.dom.Element).getAttribute("android:name") }
-        }
-
-        val permissionReceiver = receiver("dev.brewkits.kmpworkmanager.background.data.ExactAlarmPermissionReceiver")
-        check(permissionReceiver != null) {
-            "The merged manifest of the consumer app does not contain the ExactAlarmPermissionReceiver " +
-                "— the exact alarms would not be restored after the user grants SCHEDULE_EXACT_ALARM. " +
-                "A consumer that declares a receiver with the same name overrides the library's one."
-        }
-        check(permissionReceiver.getAttribute("android:exported") == "false") {
-            "The ExactAlarmPermissionReceiver must not be exported: the broadcast comes from the system."
-        }
-        check(
-            actionsOf(permissionReceiver).contains("android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED")
-        ) {
-            "The ExactAlarmPermissionReceiver does not listen to the permission-changed broadcast."
-        }
-
-        val defaultReceiver = receiver("dev.brewkits.kmpworkmanager.background.data.DefaultAlarmReceiver")
-        check(defaultReceiver != null) {
-            "The merged manifest of the consumer app does not contain the DefaultAlarmReceiver."
+        // The negative self-check: a receiver with the same SIMPLE name in another package
+        // is a different component. The check above must not accept it — otherwise it would
+        // pass for a consumer whose recovery receiver is missing.
+        val foreign = file("build/tmp/verifyExactAlarmRecoveryManifest/foreign-receiver.xml")
+        foreign.parentFile.mkdirs()
+        foreign.writeText(
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="dev.brewkits.kmpworkmanager.sample">
+                <application>
+                    <receiver
+                        android:name="com.example.ExactAlarmPermissionReceiver"
+                        android:exported="false">
+                        <intent-filter>
+                            <action android:name="$exactAlarmPermissionChangedAction" />
+                        </intent-filter>
+                    </receiver>
+                    <receiver
+                        android:name="com.example.DefaultAlarmReceiver"
+                        android:exported="false" />
+                </application>
+            </manifest>
+            """.trimIndent()
+        )
+        val foreignProblems = exactAlarmRecoveryProblems(foreign)
+        check(foreignProblems.isNotEmpty()) {
+            "The manifest guard accepted a receiver of another package as the receiver of the library — " +
+                "the check has to compare the full component name."
         }
 
         logger.lifecycle("Exact-alarm recovery receivers are present in the merged consumer manifest.")

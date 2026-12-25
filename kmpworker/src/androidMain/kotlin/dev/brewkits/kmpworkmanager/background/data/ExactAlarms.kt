@@ -41,12 +41,14 @@ import java.util.UUID
  *   moment: the permission can be granted again, and the alarm with it.
  *
  * **The races.** A cancellation or a replacement that happens while the reconciliation is
- * running must not be undone by it. Two things guard that: the record is read again from
- * the store right before the alarm is armed (a record that has been cancelled or replaced
- * in the meantime is not the record that was listed), and the arming happens under
- * [lock] — the same lock the scheduler takes when it schedules or cancels an alarm. The
- * lock is **process-local**: it protects against the races inside one process, it does not
- * make the reconciliation safe across processes.
+ * running must not be undone by it. The whole critical cycle of the reconciliation runs
+ * under [lock] — the same lock the scheduler takes when it schedules or cancels an alarm:
+ * the snapshot, the re-read of the record, the cleanup of an overdue record and the arming.
+ * A record that was cancelled or replaced while the reconciliation was running is either
+ * gone or changed, and the reconciliation acts on what it reads under the lock — never on
+ * a snapshot that was taken before the concurrent change. The lock is **process-local**: it
+ * protects against the races inside one process, it does not make the reconciliation safe
+ * across processes.
  */
 internal object ExactAlarms {
 
@@ -54,8 +56,12 @@ internal object ExactAlarms {
      * Held while the store and AlarmManager are brought in line.
      *
      * Without it, a reconciliation could re-arm an alarm that was cancelled (or replaced by
-     * a different trigger time) after the reconciliation had read the list of the records.
-     * The scheduler takes the same lock when it arms and when it cancels an alarm.
+     * a different trigger time) after the reconciliation had read the list of the records,
+     * and it could delete the record of a replacement that was scheduled while the
+     * reconciliation was busy with the record it had listed before.
+     *
+     * The scheduler takes the same lock when it arms and when it cancels an alarm, and the
+     * whole critical cycle of the reconciliation runs under it — not only the arming.
      */
     val lock = Any()
 
@@ -95,23 +101,35 @@ internal object ExactAlarms {
             return 0
         }
 
-        val candidates = AlarmStore.all(context)
-        if (candidates.isEmpty()) {
-            Logger.d(LogTags.ALARM, "No persisted alarms to reconcile")
-            return 0
-        }
-
-        var restored = 0
-        for (candidate in candidates) {
-            if (reconcileOne(context, candidate, fallbackReceiverClass)) {
-                restored++
+        // The whole critical cycle runs under [lock]: the snapshot, the re-read of every
+        // record, the cleanup of an overdue record and the arming. The scheduler saves and
+        // cancels under the same lock, so a record cannot be replaced or removed between
+        // the snapshot and the action on it — and the destructive cleanup of [AlarmStore.all]
+        // cannot delete a value that a concurrent scheduling has just written.
+        return synchronized(lock) {
+            val candidates = AlarmStore.all(context)
+            if (candidates.isEmpty()) {
+                Logger.d(LogTags.ALARM, "No persisted alarms to reconcile")
+                return@synchronized 0
             }
+
+            var restored = 0
+            for (candidate in candidates) {
+                if (reconcileOne(context, candidate, fallbackReceiverClass)) {
+                    restored++
+                }
+            }
+            restored
         }
-        return restored
     }
 
     /**
      * Reconciles one persisted record.
+     *
+     * The caller holds [lock]: the record is read again, the overdue cleanup and the
+     * arming all happen under the same lock, so a cancellation or a replacement that runs
+     * at the same time happens completely before (and the record is gone or changed) or
+     * completely after (and it removes or replaces the alarm that was just armed).
      *
      * @return whether the alarm was armed.
      */
@@ -168,20 +186,18 @@ internal object ExactAlarms {
     /**
      * Arms one persisted alarm — but only if it is still the record that was listed.
      *
-     * The re-read and the arming happen under [lock], so a cancellation or a replacement
-     * that runs at the same time either happens completely before (and the record is gone or
-     * changed — the alarm is not armed) or completely after (and it removes or replaces the
-     * alarm that was just armed).
+     * The lock is already held by [reconcile]: the re-read and the arming are one atomic
+     * step with respect to the scheduler.
      */
     private fun armIfStillWanted(
         context: Context,
         metadata: AlarmStore.AlarmMetadata,
         receiverClass: Class<out AlarmReceiver>
-    ): Boolean = synchronized(lock) {
+    ): Boolean {
         val current = AlarmStore.find(context, metadata.id)
-        if (current == null || current != metadata) return@synchronized false
-        if (metadata.atEpochMillis <= System.currentTimeMillis()) return@synchronized false
-        arm(context, metadata, receiverClass)
+        if (current == null || current != metadata) return false
+        if (metadata.atEpochMillis <= System.currentTimeMillis()) return false
+        return arm(context, metadata, receiverClass)
     }
 
     /**
