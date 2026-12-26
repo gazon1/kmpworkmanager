@@ -135,6 +135,7 @@ internal class RoomSchedulerEngine(
 
     suspend fun releaseOwner() {
         db.schedulerWrite { connection ->
+            hooks.beforeReleaseOwner?.invoke()
             connection.updateCount(
                 "DELETE FROM ${SchedulerSchema.OWNER_TABLE} WHERE id = 1 AND owner_id = ?",
                 ownerId

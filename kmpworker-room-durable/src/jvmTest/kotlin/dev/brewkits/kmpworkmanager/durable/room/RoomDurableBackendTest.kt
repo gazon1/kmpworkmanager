@@ -3,6 +3,11 @@ package dev.brewkits.kmpworkmanager.durable.room
 import androidx.room3.useReaderConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import dev.brewkits.kmpworkmanager.backend.BackendChainRequest
+import dev.brewkits.kmpworkmanager.backend.BackendConfiguration
+import dev.brewkits.kmpworkmanager.backend.BackendContext
+import dev.brewkits.kmpworkmanager.backend.BackendExecutionHost
+import dev.brewkits.kmpworkmanager.backend.BackendExecutionRequest
+import dev.brewkits.kmpworkmanager.backend.BackendLogger
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.backend.BackendTaskQuery
@@ -766,6 +771,97 @@ class RoomDurableBackendTest {
     }
 
     @Test
+    fun `graceful close reports an owner lease release failure and still stops local work`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val db = openTestDatabase("close-release-failure", BundledSQLiteDriver())
+        val host = RecordingHost()
+        val hooks = EngineHooks()
+        val backend = start(db, clock, host, fastConfig(clock, pollingIntervalMs = 20L), hooks)
+        var releaseAttempts = 0
+        val releaseFailure = IllegalStateException("could not release owner lease")
+        try {
+            backend.enqueue(oneTime("pending", delayMillis = 50_000)).receipt()
+            assertNotNull(ownerLeaseOf(db))
+
+            hooks.beforeReleaseOwner = {
+                releaseAttempts += 1
+                throw releaseFailure
+            }
+            val thrown = assertFailsWith<IllegalStateException> { backend.close() }
+            assertEquals(
+                "could not release owner lease",
+                thrown.message,
+                "close must report the owner release failure"
+            )
+            assertEquals(1, releaseAttempts)
+            assertNotNull(ownerLeaseOf(db), "a failed release must leave the owner row in place")
+
+            val rejected = assertIs<BackendResult.Rejected>(backend.enqueue(oneTime("after-close")))
+            assertEquals(RejectionReason.BACKEND_NOT_READY, rejected.reason)
+            assertFailsWith<IllegalStateException> { backend.start(backendContext(host)) }
+
+            clock.now += 100_000
+            assertTrue(
+                !awaitConditionOrFalse(250L) { host.countOf("pending") > 0 },
+                "polling must stop even when releasing the owner lease fails"
+            )
+
+            backend.close()
+            assertEquals(1, releaseAttempts, "close must not retry a failed owner release")
+            assertNotNull(ownerLeaseOf(db), "a repeated close must not retry the failed release")
+
+            db.noteDao().put(dev.brewkits.kmpworkmanager.durable.room.testing.TestNote("n1", "alive"))
+            assertEquals("alive", db.noteDao().find("n1")?.body)
+        } finally {
+            hooks.beforeReleaseOwner = null
+            runCatching { backend.close() }
+            db.close()
+        }
+    }
+
+    @Test
+    fun `startup failure keeps the primary error and suppresses a cleanup failure`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val path = newTestDatabasePath("startup-release-failure")
+        seedPeriodic(path, clock, "startup-work", 900_000L, DurableMissedRunPolicy())
+        val db = reopenTestDatabase(path, BundledSQLiteDriver())
+        val hooks = EngineHooks()
+        val startupFailure = IllegalStateException("startup failed")
+        val releaseFailure = IllegalStateException("could not release owner lease")
+        hooks.beforeReleaseOwner = { throw releaseFailure }
+        val failingHost = object : BackendExecutionHost {
+            override suspend fun execute(request: BackendExecutionRequest): WorkerResult =
+                error("execution is not expected during startup")
+
+            override fun supports(workerKey: String): Boolean = throw startupFailure
+        }
+        val backend = RoomDurableBackend(db, fastConfig(clock), hooks)
+        try {
+            val thrown = assertFailsWith<IllegalStateException> {
+                backend.start(
+                    BackendContext(
+                        executionHost = failingHost,
+                        logger = BackendLogger { _, _, _, _ -> },
+                        configuration = BackendConfiguration()
+                    )
+                )
+            }
+            assertTrue(thrown === startupFailure, "the startup failure must stay primary")
+            assertEquals(1, thrown.suppressedExceptions.size)
+            val suppressed = thrown.suppressedExceptions.single()
+            assertTrue(suppressed is IllegalStateException)
+            assertEquals("could not release owner lease", suppressed.message)
+            assertNotNull(ownerLeaseOf(db), "a failed cleanup must leave the owner row for expiry")
+            assertFailsWith<IllegalStateException> { backend.start(backendContext(RecordingHost())) }
+
+            db.noteDao().put(dev.brewkits.kmpworkmanager.durable.room.testing.TestNote("n1", "alive"))
+            assertEquals("alive", db.noteDao().find("n1")?.body)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun `close leaves the database open and committed work intact and a reopen runs it`() = runBlockingCompat {
         val clock = MutableClock(1_000_000L)
         val path = newTestDatabasePath("close-reopen")
@@ -1076,8 +1172,15 @@ class RoomDurableBackendTest {
             assertIs<BackendResult.Failure>(failure)
             assertIs<BackendResult.Failure>(backend.cancel("after-close"))
             assertIs<BackendResult.Failure>(backend.queryTasks(BackendTaskQuery()))
-        } finally {
+
+            val closeFailure = assertFailsWith<IllegalStateException> { backend.close() }
+            assertTrue(
+                closeFailure.message.orEmpty().contains("closed", ignoreCase = true),
+                "close must report the owner release failure: ${closeFailure.message}"
+            )
             backend.close()
+        } finally {
+            runCatching { backend.close() }
         }
 
         // A corrupt database fails startup loudly.

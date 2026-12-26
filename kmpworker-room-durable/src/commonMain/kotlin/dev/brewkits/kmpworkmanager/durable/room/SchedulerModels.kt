@@ -165,6 +165,7 @@ internal class EngineHooks {
     var beforeRescheduleTask: (suspend () -> Unit)? = null
     var beforeDeleteTask: (suspend () -> Unit)? = null
     var beforeMetaUpdate: (suspend () -> Unit)? = null
+    var beforeReleaseOwner: (suspend () -> Unit)? = null
 }
 
 internal class ClaimTransaction(

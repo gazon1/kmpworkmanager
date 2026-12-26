@@ -278,10 +278,17 @@ class RoomDurableBackend internal constructor(
                 engine.pruneExecutions()
             }
         } catch (failure: Throwable) {
-            runCatching { runBlockingCompat { engine.releaseOwner() } }
-            engine.close()
-            closed = true
-            executionHost = null
+            try {
+                val releaseFailure = runCatching { runBlockingCompat { engine.releaseOwner() } }
+                    .exceptionOrNull()
+                if (releaseFailure != null && releaseFailure !== failure) {
+                    failure.addSuppressed(releaseFailure)
+                }
+            } finally {
+                engine.close()
+                closed = true
+                executionHost = null
+            }
             throw failure
         }
         ready = true
@@ -293,34 +300,44 @@ class RoomDurableBackend internal constructor(
             if (closed) return
             closed = true
             ready = false
-            val finishingPoll = pollJob
-            finishingPoll?.cancel()
-            finishingPoll?.join()
-            val running = backendJob.children.filter { it !== finishingPoll }.toList()
-            val graceful = if (running.isEmpty()) {
-                true
-            } else {
-                withTimeoutOrNull(config.shutdownMaxWaitMs) {
-                    running.joinAll()
+            var releaseFailure: Throwable? = null
+            try {
+                val finishingPoll = pollJob
+                finishingPoll?.cancel()
+                finishingPoll?.join()
+                val running = backendJob.children.filter { it !== finishingPoll }.toList()
+                val graceful = if (running.isEmpty()) {
                     true
-                } ?: false
-            }
-            if (graceful) {
+                } else {
+                    withTimeoutOrNull(config.shutdownMaxWaitMs) {
+                        running.joinAll()
+                        true
+                    } ?: false
+                }
+                if (graceful) {
+                    backendJob.cancel()
+                    releaseFailure = runCatching { engine.releaseOwner() }
+                        .onFailure {
+                            log(Logger.Level.WARN, "Could not release the scheduler owner lease", it)
+                        }
+                        .exceptionOrNull()
+                } else {
+                    engine.close()
+                    running.forEach { it.cancel() }
+                    backendJob.cancel()
+                    log(
+                        Logger.Level.WARN,
+                        "The scheduler shutdown timed out with running workers; " +
+                            "the owner lease is left to expire instead of being released"
+                    )
+                }
+            } finally {
                 backendJob.cancel()
-                runCatching { engine.releaseOwner() }
-                    .onFailure { log(Logger.Level.WARN, "Could not release the scheduler owner lease", it) }
-            } else {
                 engine.close()
-                running.forEach { it.cancel() }
-                backendJob.cancel()
-                log(
-                    Logger.Level.WARN,
-                    "The scheduler shutdown timed out with running workers; " +
-                        "the owner lease is left to expire instead of being released"
-                )
+                executionHost = null
             }
-            engine.close()
-            executionHost = null
+            val failure = releaseFailure
+            if (failure != null) throw failure
         }
     }
 

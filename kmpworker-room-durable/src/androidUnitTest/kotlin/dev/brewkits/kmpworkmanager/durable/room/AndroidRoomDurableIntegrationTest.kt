@@ -370,8 +370,15 @@ class AndroidRoomDurableIntegrationTest {
         try {
             dbf2.close()
             assertIs<BackendResult.Failure>(backend2.enqueue(oneTime("after-close")))
-        } finally {
+            val closeFailure = assertFailsWith<IllegalStateException> { backend2.close() }
+            assertTrue(
+                closeFailure.message.orEmpty().contains("closed", ignoreCase = true),
+                "close must report the owner release failure: ${closeFailure.message}"
+            )
+            // The failed close is still at-most-once; a repeated close is a no-op.
             backend2.close()
+        } finally {
+            runCatching { backend2.close() }
         }
     }
 
