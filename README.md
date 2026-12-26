@@ -33,8 +33,8 @@ repositories {
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.2.0") // JVM Desktop backend (includes Core)
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.2.0") // Core only, for a custom backend
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.2.1") // JVM Desktop backend (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.2.1") // Core only, for a custom backend
 }
 ```
 
@@ -52,7 +52,7 @@ database the caller owns and reconciles them when the application starts again.
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.2.0") // Durable JVM backend (Room)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.2.1") // Durable JVM backend (Room)
     // The consumer owns the RoomDatabase and supplies the Room driver:
     implementation("androidx.room3:room3-runtime:3.0.3")
     implementation("androidx.sqlite:sqlite-bundled:2.7.1")
@@ -73,9 +73,9 @@ dependencies {
 ```kotlin
 // build.gradle.kts
 androidMain.dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.2.0")          // Android engine (includes Core)
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager:v4.2.1")          // Android engine (includes Core)
     // Optional — only if you use the built-in HTTP workers (Http*/ParallelHttp*).
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.2.0")     // Ktor 3 HTTP workers
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:v4.2.1")     // Ktor 3 HTTP workers
 }
 ```
 
@@ -494,7 +494,7 @@ depending on `kmpworker-testing` and using `FakeBackgroundTaskScheduler`:
 
 ```kotlin
 commonTest.dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworker-testing:v4.2.0")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworker-testing:v4.2.1")
 }
 ```
 
