@@ -5,6 +5,12 @@ All notable changes to KMP WorkManager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+# [4.2.0](https://github.com/gazon1/kmpworkmanager/compare/v4.1.0...v4.2.0) (2026-12-26)
+
+### Features
+
+* **room:** adopt the Room Scheduler Engine as the durable backend ([#93](https://github.com/gazon1/kmpworkmanager/issues/93)) ([78f5ad8](https://github.com/gazon1/kmpworkmanager/commit/78f5ad85474ae50d6bb7ec65bd7b5342377c38a6)), references [87-#91](https://github.com/87-/issues/91)
+
 # [4.1.0](https://github.com/gazon1/kmpworkmanager/compare/v4.0.0...v4.1.0) (2026-12-25)
 
 ### Bug Fixes
