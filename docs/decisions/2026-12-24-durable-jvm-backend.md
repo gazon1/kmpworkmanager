@@ -1,6 +1,8 @@
 # ADR-003 — the durable JVM backend: db-scheduler substrate, one owner per database, at-least-once
 
-- Status: Accepted
+- Status: Accepted; the db-scheduler substrate was superseded by the Room Scheduler Engine
+  ([ADR-005](./2026-12-25-room-scheduler-engine.md)) when the durable backend default switched
+  (#90) and db-scheduler was removed (#91). The durable work contract recorded here remains.
 - Date: 2026-12-24
 - Issues: [#40](https://github.com/gazon1/kmpworkmanager/issues/40), [#41](https://github.com/gazon1/kmpworkmanager/issues/41), [#42](https://github.com/gazon1/kmpworkmanager/issues/42), [#43](https://github.com/gazon1/kmpworkmanager/issues/43), [#44](https://github.com/gazon1/kmpworkmanager/issues/44), [#45](https://github.com/gazon1/kmpworkmanager/issues/45), [#46](https://github.com/gazon1/kmpworkmanager/issues/46)
 - Related: [ADR-002 — db-scheduler as the persistent JVM scheduler substrate](./2026-12-23-db-scheduler-spike.md), [ADR-001 — the platform backend SPI](./2026-12-23-platform-backend-spi.md)

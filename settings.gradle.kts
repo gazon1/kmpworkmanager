@@ -42,10 +42,15 @@ dependencyResolutionManagement {
 
 include(":kmpworker-core")
 include(":kmpworker-jvm")
-// The opt-in durable JVM backend (issues #42-#46). It is a separate artifact on purpose:
-// the default in-process JVM backend must keep its "Core and the Kotlin standard library
-// only" dependency promise, and db-scheduler belongs to the durable backend alone.
+// The opt-in durable JVM backend (issues #42-#46, #87-#91). It is a separate artifact on
+// purpose: the default in-process JVM backend must keep its "Core and the Kotlin standard
+// library only" dependency promise. It is a JVM facade over the Room Scheduler Engine.
 include(":kmpworker-jvm-durable")
+// The cross-platform Room-backed durable backend (issues #87-#91). Android and JVM Desktop
+// share one engine and one schema; the platform difference is the Room database driver.
+include(":kmpworker-room-durable")
+// Unpublished Room test fixture shared by the JVM and Android test suites.
+include(":kmpworker-room-durable-testing")
 include(":kmpworker")
 include(":kmpworker-http")
 include(":kmpworker-annotations")

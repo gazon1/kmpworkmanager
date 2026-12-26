@@ -5,6 +5,20 @@ All notable changes to KMP WorkManager will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.1](https://github.com/gazon1/kmpworkmanager/compare/v4.2.0...v4.2.1) (2026-12-26)
+
+### Bug Fixes
+
+* **build:** drop the pinned daemon JVM download URL ([d1654f1](https://github.com/gazon1/kmpworkmanager/commit/d1654f12ecdcdc20683e1eb5953b5de564f1087e))
+* **build:** let the daemon JVM use any vendor ([7423851](https://github.com/gazon1/kmpworkmanager/commit/7423851a4d9419c215384f39004e5bf99e8388af))
+* **build:** let the daemon run on the JDK the build starts with ([9913c7d](https://github.com/gazon1/kmpworkmanager/commit/9913c7da8ec1b095dc7ca43e6106c56cc3704511))
+
+# [4.2.0](https://github.com/gazon1/kmpworkmanager/compare/v4.1.0...v4.2.0) (2026-12-26)
+
+### Features
+
+* **room:** adopt the Room Scheduler Engine as the durable backend ([#93](https://github.com/gazon1/kmpworkmanager/issues/93)) ([78f5ad8](https://github.com/gazon1/kmpworkmanager/commit/78f5ad85474ae50d6bb7ec65bd7b5342377c38a6)), references [87-#91](https://github.com/87-/issues/91)
+
 # [4.1.0](https://github.com/gazon1/kmpworkmanager/compare/v4.0.0...v4.1.0) (2026-12-25)
 
 ### Bug Fixes

@@ -26,6 +26,7 @@ const VERSIONED_DOCS = [
   "kmpworker-core/README.md",
   "kmpworker-jvm/README.md",
   "kmpworker-jvm-durable/README.md",
+  "kmpworker-room-durable/README.md",
   "kmpworker-ksp/README.md",
   "kmpworker-testing/README.md",
   "docs/jvm-backend.md",

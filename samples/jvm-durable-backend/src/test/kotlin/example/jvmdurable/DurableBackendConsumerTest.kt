@@ -1,5 +1,6 @@
 package example.jvmdurable
 
+import dev.brewkits.kmpworkmanager.backend.BackendCapability
 import dev.brewkits.kmpworkmanager.backend.BackendResult
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
@@ -15,24 +16,25 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /**
- * Consumes the published `dev.brewkits:kmpworkmanager-jvm-durable` artifact.
+ * Consumes the published `dev.brewkits:kmpworkmanager-jvm-durable` artifact in its default
+ * Room-backed route.
  *
- * The point of this sample is the boundary: a plain JVM project that owns its database, and
- * a backend that comes from Maven with the Core SPI transitively. The registration is written
- * to the database of the consumer, the consumer closes the backend, and a second backend over
- * the same database runs the work that was still pending.
+ * The point of this sample is the boundary: a plain JVM project that owns its RoomDatabase,
+ * and a backend that comes from Maven with the Core SPI transitively. The registration is
+ * committed to the consumer's database, the consumer closes the backend and the database, and
+ * a second backend over the reopened database runs the work that was still pending.
  */
 class DurableBackendConsumerTest {
 
     @Test
     fun `a pending registration survives the restart of the consumer`() = runBlocking {
         val file = newDatabaseFile("restart")
-        val dataSource = SqliteDataSource(file)
         val ran = CompletableFuture<String?>()
 
         // The first backend arms the work in the future and is closed before it is due.
+        val firstDb = openSampleDatabase(file.absolutePath)
         val first = BackendRuntime.create(
-            backend = DurableJvmBackend(dataSource),
+            backend = DurableJvmBackend(firstDb),
             workerFactory = SampleWorkerFactory { ran.complete(it) }
         )
         val receipt = first.operations.enqueue(
@@ -45,10 +47,12 @@ class DurableBackendConsumerTest {
         )
         assertIs<BackendResult.Success<*>>(receipt)
         first.close()
+        firstDb.close()
 
-        // The second backend opens the same database and runs the pending work.
+        // The second backend opens the same database file and runs the pending work.
+        val secondDb = openSampleDatabase(file.absolutePath)
         val second = BackendRuntime.create(
-            backend = DurableJvmBackend(dataSource),
+            backend = DurableJvmBackend(secondDb),
             workerFactory = SampleWorkerFactory { ran.complete(it) }
         )
         try {
@@ -56,23 +60,28 @@ class DurableBackendConsumerTest {
             assertEquals("{\"page\":1}", input)
         } finally {
             second.close()
+            secondDb.close()
         }
     }
 
     @Test
     fun `the published backend declares the capabilities it implements`() = runBlocking {
         val file = newDatabaseFile("capabilities")
-        val backend = DurableJvmBackend(SqliteDataSource(file))
+        val db = openSampleDatabase(file.absolutePath)
+        val backend = DurableJvmBackend(db)
         val runtime = BackendRuntime.create(backend = backend, workerFactory = SampleWorkerFactory())
         try {
             assertTrue(
-                runtime.backendCapabilities.supports(
-                    dev.brewkits.kmpworkmanager.backend.BackendCapability.PERSISTENT_SCHEDULE
-                ),
+                runtime.backendCapabilities.supports(BackendCapability.PERSISTENT_SCHEDULE),
                 "the published backend does not declare the persistence it implements"
+            )
+            assertTrue(
+                runtime.backendCapabilities.supports(BackendCapability.FOLLOW_UP_SCHEDULING),
+                "the Room backend implements the one-follow-up contract"
             )
         } finally {
             runtime.close()
+            db.close()
         }
     }
 

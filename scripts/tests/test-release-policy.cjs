@@ -29,6 +29,7 @@ const PUBLISHED_JITPACK_COORDINATES = [
     "kmpworkmanager",
     "kmpworkmanager-jvm",
     "kmpworkmanager-jvm-durable",
+    "kmpworkmanager-room-durable",
     "kmpworkmanager-http",
     "kmpworker-annotations",
     "kmpworker-ksp",
@@ -124,6 +125,26 @@ function pluginConfig(config, pluginName) {
     const entry = pluginEntry(config, pluginName);
     assert.ok(entry, `missing plugin ${pluginName}`);
     return Array.isArray(entry) ? entry[1] || {} : {};
+}
+
+// The release fixture starts from the immutable v4.0.0 baseline tag. The checked-in
+// version and JitPack coordinates have moved on with real releases, so the fixture resets
+// them to the baseline before the test commits new features.
+function normalizeReleaseFixtureBaseline(work) {
+    const propertiesPath = path.join(work, "gradle.properties");
+    fs.writeFileSync(
+        propertiesPath,
+        versionSync.syncGradleProperties(fs.readFileSync(propertiesPath, "utf8"), "4.0.0")
+    );
+    for (const file of versionSync.VERSIONED_DOCS) {
+        const target = path.join(work, file);
+        if (!fs.existsSync(target)) continue;
+        const content = fs.readFileSync(target, "utf8");
+        const baseline = versionSync.syncCoordinates(content, "4.0.0");
+        if (baseline !== content) {
+            fs.writeFileSync(target, baseline);
+        }
+    }
 }
 
 function runProcess(command, args, options = {}) {
@@ -227,6 +248,7 @@ function createReleaseFixture() {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(path.join(ROOT, file), target);
     }
+    normalizeReleaseFixtureBaseline(work);
     fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
     fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
     // The fixture starts at the frozen baseline, not at the version of this repository.
@@ -648,6 +670,7 @@ async function main() {
                 fs.mkdirSync(path.dirname(target), { recursive: true });
                 fs.copyFileSync(path.join(ROOT, file), target);
             }
+            normalizeReleaseFixtureBaseline(work);
             fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
             fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
             // The simulation starts at the frozen baseline, not at the version of this
@@ -740,7 +763,7 @@ async function main() {
         }
     });
 
-    await test("JitPack consumer covers all nine published coordinates and real test/KSP paths", () => {
+    await test("JitPack consumer covers all ten published coordinates and real test/KSP paths", () => {
         const docs = read("docs/releasing.md");
         const documented = new Set(
             [...docs.matchAll(/com\.github\.gazon1\.kmpworkmanager:([A-Za-z0-9._-]+):<tag>/g)].map((match) => match[1])
@@ -820,6 +843,7 @@ async function main() {
             "kmpworkmanager-core-jvm",
             "kmpworkmanager-jvm-jvm",
             "kmpworkmanager-jvm-durable",
+            "kmpworkmanager-room-durable-jvm",
             "kmpworkmanager-http-jvm",
             "kmpworker-annotations-jvm",
             "kmpworkmanager-testing",
