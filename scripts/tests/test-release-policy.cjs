@@ -525,7 +525,7 @@ async function main() {
             const synced = versionSync.syncCoordinates(content, "9.9.9");
             assert.doesNotMatch(
                 synced,
-                /com\.github\.gazon1\.kmpworkmanager:[A-Za-z0-9._-]+:v?4\.0\.0\b/,
+                /com\.github\.gazon1\.kmpworkmanager:[A-Za-z0-9._-]+:v?1\.0\.0\b/,
                 `${file} still has a 1.0.0 JitPack coordinate after version-sync`
             );
         }
