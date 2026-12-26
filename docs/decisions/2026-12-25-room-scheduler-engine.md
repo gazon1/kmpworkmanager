@@ -1,7 +1,11 @@
 # ADR-005 — Room-based Scheduler Engine as the target durable backend
 
-- Status: Accepted (target architecture). Decision only — no production implementation or backend
-  switch is included.
+- Status: Accepted (target architecture). Implemented by
+  [#88](https://github.com/gazon1/kmpworkmanager/issues/88) (production engine on Android and
+  JVM Desktop), [#89](https://github.com/gazon1/kmpworkmanager/issues/89) (differential
+  conformance), [#90](https://github.com/gazon1/kmpworkmanager/issues/90) (default switch) and
+  [#91](https://github.com/gazon1/kmpworkmanager/issues/91) (db-scheduler removal). The
+  decision text below records the target architecture as accepted.
 - Date: 2026-12-25
 - Issue: [#86](https://github.com/gazon1/kmpworkmanager/issues/86)
 - Builds on: [ADR-003 — the durable JVM backend](./2026-12-24-durable-jvm-backend.md),

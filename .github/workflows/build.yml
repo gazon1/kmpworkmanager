@@ -43,29 +43,28 @@ jobs:
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
-      # Robolectric does not come through Gradle: it resolves the
-      # `android-all-instrumented` jars from Maven Central into ~/.m2 on the first
-      # test run, and that download is the most common reason this job goes red
-      # for a reason that has nothing to do with the code (it cost PR #53 a run).
-      # The jar is content-addressed by version, so the key is the version
-      # catalog rather than the commit. The restore has to happen *before* the
-      # tests, otherwise the download is still paid on every run.
-      - name: Restore the Robolectric android-all jars
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.m2/repository/org/robolectric
-          key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
-          restore-keys: |
-            robolectric-android-all-
+      # The Robolectric runtime jars no longer come from Maven Central at test
+      # time. Robolectric downloads the ~100 MB `android-all-instrumented` jar of
+      # every API level a test selects, without a retry, and Central answers
+      # HTTP 429 when the jobs of a run pull the same jar at the same time: every
+      # Robolectric test of the job then fails with "Failed to fetch maven
+      # artifact" (it cost PR #53 a run and PR #93 another one). The jars are
+      # resolved through Gradle instead - `gradle/actions/setup-gradle` restores
+      # them from its dependency cache, the download is retried and it comes from
+      # the Google mirror of Maven Central - and the `fetchRobolectricSdks` task
+      # publishes them into the local Maven repository before the first Robo
+      # test starts. Nothing is downloaded while the tests run any more.
       - name: kmpworker checks (excludes platform-specific tests)
         run: >-
           ./gradlew :kmpworker-core:check :kmpworker:check :kmpworker-http:check
           :kmpworker-testing-android:check :kmpworker-testing:check :kmpworker-jvm:check
-          :kmpworker-jvm-durable:check :kmpworker-koin:check
+          :kmpworker-jvm-durable:check :kmpworker-room-durable:check :kmpworker-koin:check
           -x :kmpworker:connectedAndroidTest
           -x :kmpworker-http:connectedAndroidTest
       - name: KSP processor tests
         run: ./gradlew :kmpworker-ksp:test
+      - name: Published Android Room durable consumer
+        run: scripts/test-room-durable-android-consumer.sh
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -82,6 +81,8 @@ jobs:
             kmpworker-testing/build/test-results/
             kmpworker-jvm-durable/build/reports/tests/
             kmpworker-jvm-durable/build/test-results/
+            kmpworker-room-durable/build/reports/tests/
+            kmpworker-room-durable/build/test-results/
           retention-days: 7
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -283,7 +284,7 @@ jobs:
           ./gradlew :kmpworker-core:detekt :kmpworker:detekt :kmpworker-http:detekt
           :kmpworker-ksp:detekt :kmpworker-annotations:detekt
           :kmpworker-testing-android:detekt :kmpworker-testing:detekt :kmpworker-jvm:detekt
-          :kmpworker-jvm-durable:detekt :kmpworker-koin:detekt
+          :kmpworker-jvm-durable:detekt :kmpworker-room-durable:detekt :kmpworker-koin:detekt
       - name: Upload detekt reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -299,7 +300,7 @@ jobs:
           ./gradlew :kmpworker-core:apiCheck :kmpworker:apiCheck :kmpworker-http:apiCheck
           :kmpworker-annotations:apiCheck :kmpworker-testing-android:apiCheck
           :kmpworker-testing:apiCheck :kmpworker-jvm:apiCheck :kmpworker-jvm-durable:apiCheck
-          :kmpworker-koin:apiCheck
+          :kmpworker-room-durable:apiCheck :kmpworker-koin:apiCheck
 
       - name: Verify published Android facade and Core boundary
         run: ./gradlew testAndroidFacadePublicationVerification
@@ -374,20 +375,10 @@ jobs:
           distribution: 'temurin'
       - uses: gradle/actions/setup-gradle@v6
       - run: chmod +x gradlew
-      # Robolectric does not come through Gradle: it resolves the
-      # `android-all-instrumented` jars from Maven Central into ~/.m2 on the first
-      # test run, and that download is the most common reason this job goes red
-      # for a reason that has nothing to do with the code (it cost PR #53 a run).
-      # The jar is content-addressed by version, so the key is the version
-      # catalog rather than the commit. Restore it BEFORE the tests so a warm
-      # cache actually removes the network dependency.
-      - name: Restore the Robolectric android-all jars
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.m2/repository/org/robolectric
-          key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
-          restore-keys: |
-            robolectric-android-all-
+      # The Robolectric runtime jars are resolved through Gradle and published
+      # into the local Maven repository before the first Robolectric test starts,
+      # so no test downloads a hundred megabyte artifact from Maven Central while
+      # the job runs - see the comment of the "Common + KSP unit tests" job.
       - name: testDebugUnitTest
         run: >-
           ./gradlew :kmpworker:testDebugUnitTest :kmpworker-http:testDebugUnitTest
@@ -397,12 +388,6 @@ jobs:
         run: >-
           ./gradlew :kmpworker:testReleaseUnitTest :kmpworker-http:testReleaseUnitTest
           :kmpworker-koin:testReleaseUnitTest
-      - name: Save the Robolectric android-all jars
-        if: success() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.m2/repository/org/robolectric
-          key: robolectric-android-all-${{ hashFiles('gradle/libs.versions.toml') }}
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

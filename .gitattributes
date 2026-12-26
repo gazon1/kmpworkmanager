@@ -1,0 +1,3 @@
+# Binary compatibility validator API dumps end with a blank line; that format is
+# verified by apiCheck, so exclude generated dumps from the diff whitespace check.
+*.api whitespace=-blank-at-eof
