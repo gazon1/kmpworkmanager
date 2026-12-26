@@ -85,15 +85,34 @@ staging step:
 [InlineBackend](src/main/kotlin/example/backend/InlineBackend.kt) implements the public
 `PlatformBackend` contract and nothing else:
 
-- **Declared capabilities:** `ONE_TIME` (guaranteed) and `TASK_CANCELLATION` (best effort).
-- **Supported operations:** `enqueue` (one-time trigger, with or without an initial delay) and
-  `cancel(id)` for a task that has not run yet.
+- **Declared capabilities:** `ONE_TIME` (guaranteed), `IMMEDIATE_EXECUTION` and
+  `TASK_CANCELLATION` (best effort). The declaration is truthful - the conformance suite proves it.
+- **Supported operations:** `enqueue` (one-time trigger, with or without an initial delay),
+  `runNow(id)` for a task that was already registered and `cancel(id)` for a task that has not run
+  yet.
+- **The run-now contract:** the sample keeps the whole contract of `BackendOperations.runNow`, not a
+  weaker half of it. An unknown task is refused with `Rejected(UNKNOWN_TASK)`; a task whose scheduled run
+  is still waiting for its trigger drops that run and starts the work at once (`STARTED`); a request
+  that arrives while an **immediate** execution is running is coalesced into that execution
+  (`COALESCED`, with the identity of the running execution); a request that arrives while a **scheduled**
+  execution is running reserves the one pending follow-up of the task (`QUEUED`), and every further
+  request joins that follow-up and gets the same identity. The follow-up starts only after the worker of the
+  running execution has physically exited, so two executions of one task never run at the same time.
 - **Intentionally unsupported:** every other trigger (periodic, exact, windowed, content URI),
   chains, tags, deadlines, query, state observation, execution history, cancellation by tag or by
   worker key. Each of them returns an explicit `BackendResult.Unsupported` naming the missing
   capability - never a silent success.
 - **Ownership:** the backend owns a `SupervisorJob` that is a child of the caller's scope when one
   is handed in. Closing the backend cancels only its own job; a caller-owned scope stays alive.
+- **Lifecycle and scheduling:** the readiness check of an operation and the acceptance of that
+  operation are one atomic step, so a close either refuses the operation
+  (`Rejected(BACKEND_NOT_READY)`) or the operation is really accepted - a `STARTED` receipt always
+  names an execution the backend accepted. Every registration carries a generation: a scheduled run
+  of a replaced registration finds the newer registration and returns without running anything,
+  and the completion of an older execution never touches the state of a newer one. A cancellation
+  request is not the proof that the worker exited - the slot of a task stays busy until the worker
+  has physically exited, so two executions of one task never run at the same time and a follow-up
+  starts only after the previous worker exited.
 - **Durability:** none. The sample is in-process only: a task does not survive the process. The
   durable JVM profile does not exist yet and is deliberately not simulated here.
 
@@ -103,6 +122,8 @@ staging step:
 | --- | --- | --- |
 | [InlineBackendTest.kt](src/test/kotlin/example/backend/InlineBackendTest.kt) | the consumer | Enqueue and worker execution, result visibility, cancellation before and while running, explicit unsupported results, startup failure, close idempotency and caller-scope ownership, worker progress. |
 | [InlineBackendConformanceTest.kt](src/test/kotlin/example/backend/InlineBackendConformanceTest.kt) | the consumer | Runs the **published** conformance suite against `InlineBackend`. The consumer writes a subclass and nothing else; the test classes come from `dev.brewkits:kmpworkmanager-testing`. |
+| [InlineBackendRunNowTest.kt](src/test/kotlin/example/backend/InlineBackendRunNowTest.kt) | the consumer | The run-now contract of the SPI, driven through the public operations of the runtime: an unknown task, a pending schedule that is replaced by an immediate start, the coalescing into a running immediate execution, the one reserved follow-up of a running scheduled execution, the follow-up that starts only after the running worker exited, the follow-up of a cancelled task, and the concurrent run-nows that share one execution. Every wait is a signal of the worker, never a delay. |
+| [InlineBackendLifecycleTest.kt](src/test/kotlin/example/backend/InlineBackendLifecycleTest.kt) | the consumer | The lifecycle and the scheduling races of the backend: the operations that arrive after a close and the operations that race it, the consistency of a backend whose close won the race, a replaced registration that must never run its request, and a registration that replaces a running task whose worker ignores the cancellation. Every wait is a signal of the worker or of the run itself, never a delay. |
 
 The conformance report prints the backend identity, the declared capability set and one line per
 test group: passed, failed, skipped (with the capability that is missing) or not covered. A

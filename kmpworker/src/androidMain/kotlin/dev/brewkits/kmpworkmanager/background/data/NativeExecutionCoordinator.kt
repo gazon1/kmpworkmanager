@@ -407,8 +407,10 @@ internal class NativeExecutionCoordinator(
      *
      * The contract is the portable one:
      * - an idle task starts an execution;
-     * - an accepted immediate execution that has yet to start satisfies the request;
-     * - a running execution gets the one pending follow-up of the task.
+     * - an accepted immediate execution satisfies the request - whether it has yet to start
+     *   or is already running: the request is coalesced into it and names its identity;
+     * - a running *scheduled* execution gets the one pending follow-up of the task, which
+     *   starts only after the running execution has physically exited.
      */
     suspend fun runNow(taskId: String): RunNowOutcome {
         if (taskId.isBlank()) {
@@ -495,6 +497,14 @@ internal class NativeExecutionCoordinator(
                     return RunNowDecision.Finished(RunNowOutcome.Queued(ExecutionId(reserved.executionId)))
                 }
                 if (runningId != null) {
+                    // An *immediate* execution that is already running satisfies the
+                    // request: it is coalesced into it and no second execution starts.
+                    // A *scheduled* execution is the other case - the request reserves the
+                    // one pending follow-up of the task, which starts only after the
+                    // running execution has physically exited.
+                    if (isImmediateExecutionRunning(slot, pending, runningId)) {
+                        return RunNowDecision.Finished(RunNowOutcome.Coalesced(ExecutionId(runningId)))
+                    }
                     val followUp = PersistedFollowUp(
                         executionId = UUID.randomUUID().toString(),
                         waitsFor = runningId,
@@ -506,7 +516,7 @@ internal class NativeExecutionCoordinator(
                     return@synchronized RunNowRequest(task, followUp.executionId, followUp)
                 }
 
-                val unstartedId = slot?.executionId ?: pending?.id?.toString()
+                val unstartedId = unstartedExecutionId(slot, pending)
                 if (unstartedId != null) {
                     return coalesceImmediateWork(unstartedId)
                 }
@@ -528,6 +538,33 @@ internal class NativeExecutionCoordinator(
         slot != null -> slot.executionId.takeIf { slot.started }
         immediate?.state == WorkInfo.State.RUNNING -> immediate.id.toString()
         else -> scheduled?.id?.toString()
+    }
+
+    /**
+     * The identity of an execution that is booked but has yet to run.
+     *
+     * The slot of the task holds the execution it started, and the pending work of the
+     * execution slot holds the one that WorkManager has not begun yet.
+     */
+    private fun unstartedExecutionId(slot: ActiveExecution?, pending: WorkInfo?): String? =
+        slot?.executionId ?: pending?.id?.toString()
+
+    /**
+     * Whether the execution that runs right now is an *immediate* one.
+     *
+     * An immediate execution is the work of the execution slot (`executionWork`), and it is
+     * the work that carries the identity of the execution the slot holds. A scheduled
+     * execution runs the ordinary work of the task and does not occupy the execution slot
+     * with that flag.
+     */
+    private fun isImmediateExecutionRunning(
+        slot: ActiveExecution?,
+        pending: WorkInfo?,
+        runningId: String
+    ): Boolean {
+        if (slot != null && slot.executionId == runningId && slot.executionWork) return true
+        val pendingId = pending?.id?.toString()
+        return pendingId == runningId && pending?.state == WorkInfo.State.RUNNING
     }
 
     /**

@@ -179,33 +179,51 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
          */
         fun cleanupZombieInputFiles(context: Context) {
             if (cleanupStarted.getAndSet(true)) return
-            
-            val cacheDir = context.cacheDir
-            val cutoffMs = System.currentTimeMillis() - ZOMBIE_FILE_MAX_AGE_MS
-            
+
             // Re-use I/O thread pool via Coroutines
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    val zombies = cacheDir.listFiles { file ->
-                        file.name.startsWith("kmp_input_") &&
-                            file.name.endsWith(".json") &&
-                            file.lastModified() < cutoffMs
-                    } ?: return@launch
-
-                    var deleted = 0
-                    var freed = 0L
-                    for (file in zombies) {
-                        freed += file.length()
-                        if (file.delete()) deleted++
-                    }
-
-                    if (deleted > 0) {
-                        Logger.i(LogTags.SCHEDULER, "Cleaned up $deleted zombie overflow file(s), freed ${freed / 1024}KB")
-                    }
+                    sweepZombieInputFiles(context)
                 } catch (e: Exception) {
                     Logger.w(LogTags.SCHEDULER, "Zombie file cleanup failed: ${e.message}")
                 }
             }
+        }
+
+        /**
+         * The sweep itself - the same work [cleanupZombieInputFiles] does, but without the
+         * "once per process" guard and without the background dispatch.
+         *
+         * The production entry point runs the sweep on [Dispatchers.IO] in the background, so
+         * no caller can observe when it is over. A caller that has to *assert* the state of
+         * the cache directory afterwards - a test - would otherwise race that background
+         * coroutine and fail for a reason that has nothing to do with the cleanup. This
+         * function is the seam for that: the caller runs the sweep and the state is settled
+         * when the call returns.
+         *
+         * @return the number of deleted files.
+         */
+        internal fun sweepZombieInputFiles(context: Context): Int {
+            val cacheDir = context.cacheDir
+            val cutoffMs = System.currentTimeMillis() - ZOMBIE_FILE_MAX_AGE_MS
+
+            val zombies = cacheDir.listFiles { file ->
+                file.name.startsWith("kmp_input_") &&
+                    file.name.endsWith(".json") &&
+                    file.lastModified() < cutoffMs
+            } ?: return 0
+
+            var deleted = 0
+            var freed = 0L
+            for (file in zombies) {
+                freed += file.length()
+                if (file.delete()) deleted++
+            }
+
+            if (deleted > 0) {
+                Logger.i(LogTags.SCHEDULER, "Cleaned up $deleted zombie overflow file(s), freed ${freed / 1024}KB")
+            }
+            return deleted
         }
     }
 

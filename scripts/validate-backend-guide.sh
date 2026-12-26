@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Validates docs/backend-developer-guide.md:
+# Validates docs/backend-developer-guide.md and docs/future-backends/ios-backend-guide.md:
 #
 #   1. the nine required sections are present, in the required order;
 #   2. every Kotlin code block is either an excerpt of a file in this repository (the lines
@@ -9,8 +9,15 @@
 #   4. every relative link of the guide resolves;
 #   5. the claims the guide must not overstate are either absent or explicitly qualified.
 #
-# The guide is documentation of shipped behaviour; this script is what keeps it from drifting
-# away from the code it describes.
+# And docs/future-backends/ios-backend-guide.md:
+#
+#   6. every Kotlin block is either an excerpt of a file in this repository or explicitly
+#      marked as pseudocode - the iOS backend does not exist yet, so a sketch must say so;
+#   7. the capability mapping table covers exactly the capabilities the Core declares;
+#   8. every file the guide points at exists, and the guide never claims iOS support.
+#
+# The guides are documentation of shipped behaviour; this script is what keeps them from drifting
+# away from the code they describe.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -139,6 +146,103 @@ if errors:
     sys.exit(1)
 
 print("The backend developer guide is consistent with the repository.")
+PY
+
+# ── the future iOS backend guide ─────────────────────────────────────────────
+# The iOS guide describes a backend that does not exist yet, so its Kotlin blocks are
+# sketches: they must either be marked as pseudocode or be excerpts of a real file. Its
+# capability table has to cover exactly the capabilities the Core declares, and every file
+# it points at has to exist - otherwise the guide drifts away from the SPI it documents.
+ios_guide="docs/future-backends/ios-backend-guide.md"
+core_models="kmpworker-core/src/commonMain/kotlin/dev/brewkits/kmpworkmanager/backend/BackendModels.kt"
+
+if [ ! -f "$ios_guide" ]; then
+    echo "Missing $ios_guide" >&2
+    exit 1
+fi
+
+python3 - "$ios_guide" "$core_models" <<'PY'
+import os
+import re
+import sys
+
+guide, core_models = sys.argv[1], sys.argv[2]
+text = open(guide, encoding="utf-8").read()
+errors = []
+
+# ── 1. the Kotlin blocks ──────────────────────────────────────────────────────
+for match in re.finditer(r"```kotlin\n(.*?)```", text, re.S):
+    block = match.group(1)
+    before = text[:match.start()].rstrip("\n")
+    caption = before.split("\n")[-1].strip()
+    if "Gradle snippet" in caption or "Pseudocode" in caption or "pseudocode" in caption:
+        continue
+    source = None
+    for path in re.findall(r"`([^`]+)`", caption):
+        if os.path.isfile(path):
+            source = path
+            break
+    if source is None:
+        errors.append(
+            "a Kotlin block is neither marked as pseudocode nor linked to a source file: "
+            + caption
+        )
+        continue
+    original = open(source, encoding="utf-8").read()
+    missing = []
+    for line in block.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if stripped not in original:
+            missing.append(stripped)
+    if missing:
+        errors.append("the excerpt in the guide drifted from " + source + ": " + missing[0])
+
+# ── 2. the capability table covers exactly the capabilities of the Core ───────
+core = open(core_models, encoding="utf-8").read()
+enum = re.search(r"enum class BackendCapability \{(.*?)\n\}", core, re.S)
+section = re.search(r"^## 5\. .*?(?=^## )", text, re.S | re.M)
+if enum is None:
+    errors.append("the Core does not declare BackendCapability")
+elif section is None:
+    errors.append("the guide has no capability mapping section")
+else:
+    body = re.sub(r"/\*.*?\*/", "", enum.group(1), flags=re.S)
+    body = re.sub(r"//.*", "", body)
+    declared = set(re.findall(r"\b([A-Z][A-Z0-9_]*)\b", body))
+    mapped = set(re.findall(r"^\| `([A-Z][A-Z0-9_]*)` \|", section.group(0), re.M))
+    for capability in sorted(declared - mapped):
+        errors.append("the capability table does not cover " + capability)
+    for capability in sorted(mapped - declared):
+        errors.append("the capability table names the unknown capability " + capability)
+
+# ── 3. the referenced files exist ─────────────────────────────────────────────
+for token in re.findall(r"`([^`\n]+)`", text):
+    if "/" not in token or token.startswith(("http", "mailto:", "./")):
+        continue
+    if not token.startswith(("docs/", "scripts/", "samples/", "gradle/", ".github/", "kmpworker")):
+        continue
+    if not os.path.exists(token):
+        errors.append("the guide references a missing file: " + token)
+
+# ── 4. the guide must not claim iOS support ───────────────────────────────────
+for pattern, message in [
+    (r"(?i)iOS is supported", "the guide must not claim iOS support"),
+    (r"(?i)iOS is a supported platform", "the guide must not claim iOS support"),
+]:
+    for match in re.finditer(pattern, text):
+        line = text[text.rfind("\n", 0, match.start()) + 1: text.find("\n", match.end())]
+        if not re.search(r"(?i)\b(not|no|never|cannot|only|planned|not yet|without)\b", line):
+            errors.append(message + ": " + line.strip())
+
+if errors:
+    print("The future iOS backend guide is out of date:")
+    for error in errors:
+        print(" - " + error)
+    sys.exit(1)
+
+print("The future iOS backend guide is consistent with the repository.")
 PY
 
 if [ "${1:-}" = "--check-only" ]; then

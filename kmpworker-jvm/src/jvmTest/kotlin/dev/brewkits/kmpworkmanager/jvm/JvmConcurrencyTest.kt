@@ -493,26 +493,30 @@ class JvmConcurrencyTest {
     }
 
     @Test
-    fun `repeated run-nows during one execution share one follow-up`() = runTest {
+    fun `repeated run-nows during a running immediate execution are coalesced into it`() = runTest {
         val runner = ParkingRunner()
         val engine = engineFor(this, runner)
         engine.schedule(plan(schedule = hourly))
 
-        assertEquals(JvmImmediateResult.STARTED, engine.runNow("job").disposition, "the first run-now did not start")
+        val first = engine.runNow("job")
+        assertEquals(JvmImmediateResult.STARTED, first.disposition, "the first run-now did not start")
         runner.started.await()
 
-        val queued = engine.runNow("job")
-        assertEquals(JvmImmediateResult.QUEUED, queued.disposition)
+        // The immediate execution is running: it satisfies every request that arrives
+        // while it runs, and no second execution starts next to it.
+        val second = engine.runNow("job")
+        assertEquals(JvmImmediateResult.ALREADY_RUNNING, second.disposition)
+        assertEquals(first.executionId, second.executionId, "the request named another execution")
         repeat(5) {
-            assertEquals(queued, engine.runNow("job"))
+            assertEquals(second, engine.runNow("job"))
         }
-        assertEquals(1, runner.runs.get(), "the follow-up started while its predecessor was still running")
+        assertEquals(1, runner.runs.get(), "a second worker started next to the running one")
 
         runner.release.complete(Unit)
         advanceTimeBy(1.minutes)
         runCurrent()
 
-        assertEquals(2, runner.runs.get(), "the coalesced run-nows must add exactly one execution")
+        assertEquals(1, runner.runs.get(), "the coalesced run-nows must not add an execution")
     }
 
     @Test

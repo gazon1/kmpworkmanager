@@ -30,7 +30,7 @@ What the backend does guarantee, for as long as the process lives:
 | One loop per task identity | Recurring loops are keyed by task id; registering the same id again replaces the loop instead of adding a second one. |
 | `KEEP` keeps the schedule | `ExistingPolicy.KEEP` on an *active* task id does not reset its schedule. A task that succeeded, failed or was cancelled is not an active schedule any more - `KEEP` arms it again. |
 | `UPDATE` changes the payload | `ExistingPolicy.UPDATE` on an active task id changes the payload without resetting its timer. It applies to the runs that come next - never to the execution that is already running, and never to its retries. |
-| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. Requests during a running execution share one follow-up. |
+| Immediate runs are independent | `JvmBackend.runNow(id)` runs a registered task without touching its recurring schedule. A request during a running *immediate* execution is coalesced into it; a request during a running *scheduled* execution shares its one follow-up. |
 | One execution per task | A task id is never executed twice at the same time - not by two run-nows, not by a run-now next to the recurring loop, and not across a replacement. |
 | Cooperative cancellation | Cancelling a task cancels its loop and asks the running worker to stop; the worker decides how fast it stops. |
 | Exception isolation | A failing worker is recorded as a failure and retried according to the retry policy; it never takes the backend's scope down. |
@@ -179,7 +179,8 @@ What a caller sees:
 | --- | --- |
 | The task is waiting for its next period | The worker runs at once. The recurring schedule is not touched. |
 | An immediate run is waiting to start | The request is **coalesced** into the same execution ID. |
-| An execution is running | The request is **queued**. Run-now requests during that execution share the ID of its one successor. |
+| An immediate run is running | The request is **coalesced** into that execution ID: the running execution satisfies it and no second execution starts. |
+| A scheduled (recurring) execution is running | The request is **queued**. Run-now requests during that execution share the ID of its one successor. |
 | The task was cancelled | The call is refused: a cancelled task stays cancelled. |
 | The deadline of the task has passed | The call is refused with `BackendResult.Rejected(DEADLINE_ALREADY_PASSED)`. |
 | The backend is closed | The call is refused with `BackendResult.Rejected(BACKEND_NOT_READY)`. |

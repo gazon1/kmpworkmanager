@@ -110,7 +110,7 @@ class AndroidBackendContractSuiteTest {
     }
 
     @Test
-    fun `repeated requests share one follow-up after each running execution`() = runTest {
+    fun `repeated requests during a running execution are coalesced into it`() = runTest {
         suite().checkRepeatedRequestIsCoalesced()
     }
 
