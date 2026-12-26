@@ -262,8 +262,14 @@ class RoomDurableBackendTest {
         val clock = MutableClock(1_000_000L)
         val db = openTestDatabase("run-now-coalesce", BundledSQLiteDriver())
         val host = RecordingHost()
-        // A long poll interval keeps the immediate execution pending while the second request arrives.
-        val backend = start(db, clock, host, fastConfig(clock, pollingIntervalMs = 60_000L))
+        // The engine claims a task as soon as it is due, and runNow makes the task due right
+        // away. A claim that lands between the two requests would start the work, and the second
+        // request would then start a new execution instead of coalescing into the pending one.
+        // The claim seam keeps the task pending for the whole window, so the test does not depend
+        // on when the poll loop runs.
+        val hooks = EngineHooks()
+        hooks.beforeClaimUpdate = { throw ClaimBlockedByTest() }
+        val backend = start(db, clock, host, fastConfig(clock, pollingIntervalMs = 60_000L), hooks)
         try {
             backend.enqueue(oneTime("c", delayMillis = 100_000)).receipt()
             val first = assertIs<BackendResult.Success<RunNowReceipt>>(
@@ -1453,3 +1459,11 @@ class RoomDurableBackendTest {
         """.trimIndent()
     }
 }
+
+/**
+ * Fails a claim attempt so a test can observe a task that stays pending.
+ *
+ * The engine claims a task as soon as it is due. A test that needs the task to stay pending
+ * blocks the claim instead of relying on the timing of the poll loop.
+ */
+private class ClaimBlockedByTest : RuntimeException("the claim is blocked by the test")
