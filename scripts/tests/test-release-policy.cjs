@@ -630,7 +630,7 @@ async function main() {
             assert.equal(git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), head);
             assert.equal(git(["show", "-s", "--format=%s", "HEAD"]), `chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`);
             assert.equal(readFile(work, "gradle.properties").split("\n")[0], `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`);
-            assert.match(readFile(work, "README.md"), /com\\.github\\.gazon1\\.kmpworkmanager:kmpworkmanager-jvm:v1\\.1\\.0/);
+            assert.match(readFile(work, "README.md"), /com\.github\.gazon1\.kmpworkmanager:kmpworkmanager-jvm:v1\.1\.0/);
             const changelog = readFile(work, "CHANGELOG.md");
             assert.ok(changelog.startsWith(`${pluginConfig(config, "@semantic-release/changelog").changelogTitle}\n\n`));
             const releasedVersion = readFile(work, "gradle.properties").match(/^VERSION_NAME=(.+)$/m)?.[1];
@@ -1018,7 +1018,7 @@ async function main() {
             },
             {
                 name: "a release commit whose tag already exists",
-                expected: /tag v1\\.1\\.0 already exists/i,
+                expected: /tag v1\.1\.0 already exists/i,
                 prepare: (repo, _target) => {
                     repo.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
                         "gradle.properties": updateVersion(repo, FIXTURE_FIRST_RELEASE_VERSION),
@@ -1196,7 +1196,7 @@ async function main() {
                 RELEASE_VERSION: "1.2.0",
             });
             assert.notEqual(result.status, 0, "a release commit for the wrong calculated version must fail");
-            assert.match(`${result.stdout}\\n${result.stderr}`, /1\\.2\\.0|1\\.1\\.0|version/i);
+            assert.match(`${result.stdout}\n${result.stderr}`, /1\.2\.0|1\.1\.0|version/i);
             assert.equal(versionMismatch.git(["rev-parse", "HEAD"]), releaseCommit);
             assert.equal(versionMismatch.git(["status", "--porcelain"]), "");
             assert.equal(readFile(versionMismatch.work, "CHANGELOG.md"), changelogBefore);
