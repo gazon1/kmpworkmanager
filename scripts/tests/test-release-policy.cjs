@@ -197,7 +197,7 @@ function createReleaseFixture() {
     git(["config", "user.name", "release test"]);
     git(["add", "-A"]);
     git(["commit", "-q", "-m", "chore: baseline"]);
-    git(["tag", "v4.0.0"]);
+    git(["tag", `v${FIXTURE_BASE_VERSION}`]);
     const bareInit = runProcess("git", ["init", "-q", "--bare", "--initial-branch=main", origin], { env });
     assert.equal(bareInit.status, 0, bareInit.stderr);
     git(["remote", "add", "origin", `file://${origin}`]);
@@ -632,10 +632,16 @@ async function main() {
             assert.equal(readFile(work, "gradle.properties").split("\n")[0], `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`);
             assert.match(readFile(work, "README.md"), /com\.github\.gazon1\.kmpworkmanager:kmpworkmanager-jvm:v4\.1\.0/);
             const changelog = readFile(work, "CHANGELOG.md");
-            assert.ok(changelog.startsWith(`${pluginConfig(config, "@semantic-release/changelog").changelogTitle}\n\n`));
-            assert.match(changelog, /\[4\.1\.0\]/);
+            assert.ok(changelog.startsWith(`${pluginConfig(config, "@semantic-release/changelog").changelogTitle}\\n\\n`));
+            const releasedVersion = readFile(work, "gradle.properties").match(/^VERSION_NAME=(.+)$/m)?.[1];
+            assert.match(releasedVersion, /^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$/);
+            assert.equal(releasedVersion, FIXTURE_FIRST_RELEASE_VERSION);
+            assert.equal(git(["describe", "--tags", "--exact-match", "HEAD"]), `v${releasedVersion}`);
+            const changelogVersions = [...changelog.matchAll(/^#{1,2} \\[([0-9]+\\.[0-9]+\\.[0-9]+)\\]/gm)].map((match) => match[1]);
+            assert.equal(changelogVersions[0], releasedVersion, "newest changelog entry must match VERSION_NAME");
+            assert.ok(changelogVersions.includes(FIXTURE_BASE_VERSION), "changelog must retain the synthetic baseline entry");
             assert.ok(changelog.indexOf(`[${FIXTURE_FIRST_RELEASE_VERSION}]`) < changelog.indexOf(`[${FIXTURE_BASE_VERSION}]`));
-            assert.match(changelog, /## \[4\.0\.0\] - 2026-12-23/);
+            assert.match(changelog, /#{1,2} \\[1\\.0\\.0\\] - 2026-01-01/);
             assert.match(changelog, /add first feature/);
             assert.match(changelog, /resolve the bug/);
             const committedFiles = git(["show", "--name-only", "--format=", "HEAD"]).split("\n");
@@ -1096,7 +1102,7 @@ async function main() {
             // Model the failure after @semantic-release/git pushed the release commit but before
             // semantic-release created/pushed the tag.
             repo.git(["tag", "-d", `v${FIXTURE_FIRST_RELEASE_VERSION}`]);
-            repo.git(["push", "-q", "origin", ":refs/tags/v1.1.0"]);
+            repo.git(["push", "-q", "origin", `:refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}`]);
             const state = parseKeyValueOutput(
                 repo.runState("resolve", ["--target-sha", target]).stdout
             );
@@ -1154,7 +1160,7 @@ async function main() {
             const releaseCommit = repo.git(["rev-parse", "HEAD"]);
             const changelogBefore = readFile(repo.work, "CHANGELOG.md");
             repo.git(["tag", "-d", `v${FIXTURE_FIRST_RELEASE_VERSION}`]);
-            repo.git(["push", "-q", "origin", ":refs/tags/v1.1.0"]);
+            repo.git(["push", "-q", "origin", `:refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}`]);
 
             const recovered = repo.release();
             assert.equal(recovered.status, 0, `${recovered.stdout}\n${recovered.stderr}`);
