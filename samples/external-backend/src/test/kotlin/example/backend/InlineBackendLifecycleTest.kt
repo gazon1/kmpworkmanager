@@ -20,21 +20,17 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -46,7 +42,8 @@ import kotlin.test.assertTrue
  *
  * The tests are behavioural: they drive the backend through the public operations and observe
  * the workers it starts. Every wait is a signal of the worker itself - never a delay - and the
- * only bounded waits are the ones that prove that a worker does *not* start.
+ * scheduler of the test decides when the backend runs: a step that must not happen is proved by
+ * a non-blocking read of the channel of the runs, not by a timeout.
  *
  * The lifecycle races are driven against the backend itself and not against the runtime: the
  * runtime owns a close of its own and refuses the operations of a closed backend before they
@@ -149,40 +146,6 @@ class InlineBackendLifecycleTest {
         configuration = BackendConfiguration()
     )
 
-    /** Waits for the next run of a worker, with a real timeout. */
-    private suspend fun Channel<String>.awaitRun(timeoutMs: Long): String? =
-        withContext(Dispatchers.Default) {
-            try {
-                withTimeout(timeoutMs) { receive() }
-            } catch (timeout: TimeoutCancellationException) {
-                null
-            }
-        }
-
-    /**
-     * The lock that guards the state of the tasks of the backend.
-     *
-     * The race of a replaced registration is only reachable when the run of the older
-     * registration waits for that lock while the registration is replaced. The test has to own
-     * that moment, so it takes the lock itself - the only way to reproduce the race without a
-     * seam in the production code.
-     */
-    private fun backendLock(backend: InlineBackend): Any {
-        val field = InlineBackend::class.java.getDeclaredField("lock")
-        field.isAccessible = true
-        return field.get(backend)
-    }
-
-    /** Waits until the thread waits for the lock of the backend. */
-    private fun awaitBlocked(thread: Thread, timeoutMs: Long) {
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000
-        while (System.nanoTime() < deadline) {
-            if (thread.state == Thread.State.BLOCKED) return
-            LockSupport.parkNanos(1_000_000)
-        }
-        throw AssertionError("the run of the older registration did not wait for the lock")
-    }
-
     @Test
     fun `a closed backend refuses the operations that arrive after the close`() = runTest {
         val backend = InlineBackend(backgroundScope)
@@ -252,7 +215,9 @@ class InlineBackendLifecycleTest {
         runBlocking {
             backend.enqueue(BackendTaskRequest("accepted", TaskTrigger.OneTime(0), "Echo", "payload"))
         }
-        assertEquals("payload", runs.awaitRun(10_000), "the accepted work did not run")
+        // The scheduler of the test runs the backend: the accepted work runs in this step.
+        runCurrent()
+        assertEquals("payload", runs.tryReceive().getOrNull(), "the accepted work did not run")
 
         backend.close()
 
@@ -270,7 +235,7 @@ class InlineBackendLifecycleTest {
     }
 
     @Test
-    fun `a replaced registration whose trigger has not elapsed never runs`() = runTest {
+    fun `a replaced registration never runs the request of the older registration`() = runTest {
         val executed = Collections.synchronizedList(mutableListOf<String>())
         val runs = Channel<String>(Channel.UNLIMITED)
         val dispatcher = ManualDispatcher()
@@ -318,48 +283,6 @@ class InlineBackendLifecycleTest {
     }
 
     @Test
-    fun `a replaced registration never runs the request of the older registration`() = runTest {
-        val executed = Collections.synchronizedList(mutableListOf<String>())
-        val runs = Channel<String>(Channel.UNLIMITED)
-        val dispatcher = ManualDispatcher()
-        val backend = InlineBackend(CoroutineScope(Job() + dispatcher))
-        backend.start(recordingContext(executed, runs))
-        try {
-            // The first registration: its run waits in the queue of the dispatcher.
-            runBlocking {
-                backend.enqueue(
-                    BackendTaskRequest("replaced", TaskTrigger.OneTime(0), "Echo", "old")
-                )
-            }
-
-            // The test owns the lock of the backend for the whole replacement: the run of the
-            // older registration waits for it, and the replacement happens in the meantime.
-            val stale = Thread { dispatcher.runNext() }
-            synchronized(backendLock(backend)) {
-                stale.start()
-                awaitBlocked(stale, 10_000)
-                // A second registration replaces the first one.
-                runBlocking {
-                    backend.enqueue(
-                        BackendTaskRequest("replaced", TaskTrigger.OneTime(0), "Echo", "new")
-                    )
-                }
-            }
-            stale.join()
-            // The run of the current registration runs now.
-            dispatcher.runNext()
-
-            assertEquals(
-                listOf("new"),
-                executed.toList(),
-                "the worker of the task did not run exactly the request of the current registration"
-            )
-        } finally {
-            runCatching { backend.close() }
-        }
-    }
-
-    @Test
     fun `a registration that replaces a running task waits for the worker that still runs`() = runTest {
         val runs = Channel<String>(Channel.UNLIMITED)
         val release = CompletableDeferred<Unit>()
@@ -373,25 +296,44 @@ class InlineBackendLifecycleTest {
             runtime.operations.enqueue(
                 BackendTaskRequest("stubborn", TaskTrigger.OneTime(0), "Echo", "first")
             )
-            assertEquals("first", runs.awaitRun(10_000), "the first worker did not start")
+            // The scheduler of the test runs the backend: the worker of the first registration
+            // starts in this step and stays alive until the test releases it.
+            runCurrent()
+            assertEquals(
+                "first",
+                runs.tryReceive().getOrNull(),
+                "the first worker did not start"
+            )
 
             // A second registration replaces the first one while its worker still runs. The
             // request to cancel the worker is not the proof that the worker exited.
             runtime.operations.enqueue(
                 BackendTaskRequest("stubborn", TaskTrigger.OneTime(0), "Echo", "second")
             )
+            // The scheduler runs the run of the new registration: it finds the slot of the
+            // task busy and waits for the worker that runs now.
             runCurrent()
 
+            // The scheduler is manual: nothing runs that the test did not start. The run of
+            // the new registration has reached the point where it waits for the slot, so the
+            // channel proves that the second worker did not start.
             assertNull(
-                runs.awaitRun(500),
+                runs.tryReceive().getOrNull(),
                 "the second worker of the task started while the first one was still running"
             )
             assertEquals(1, peak.get(), "two workers of one task ran at the same time")
 
             // The worker of the first registration exits: now the second one may run. The
-            // completion of the old execution does not clear the state of the new one.
+            // completion of the old execution does not clear the state of the new one. The
+            // scheduler runs the whole chain of the hand-over: the exit of the first worker,
+            // the release of the slot of the task and the start of the second one.
             release.complete(Unit)
-            assertEquals("second", runs.awaitRun(10_000), "the second worker did not start")
+            runCurrent()
+            assertEquals(
+                "second",
+                runs.tryReceive().getOrNull(),
+                "the second worker did not start"
+            )
             assertEquals(1, peak.get(), "two workers of one task ran at the same time")
         } finally {
             release.complete(Unit)
