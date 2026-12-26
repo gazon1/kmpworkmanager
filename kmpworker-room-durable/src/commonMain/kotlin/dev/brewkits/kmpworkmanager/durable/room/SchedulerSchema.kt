@@ -51,6 +51,16 @@ object SchedulerSchema {
     const val TAG_TABLE: String = "kmp_work_tag"
     const val QUARANTINE_TABLE: String = "kmp_work_quarantine"
     const val SCHEMA_TABLE: String = "kmp_work_schema"
+
+    /**
+     * The metadata column that marks the current execution as the *immediate* one.
+     *
+     * An immediate execution is the execution a run-now request started; a scheduled execution
+     * is the one the scheduler started when the task was due. The two differ in what a run-now
+     * request that arrives while the execution runs has to do: it is coalesced into a running
+     * immediate execution and reserves the follow-up of a running scheduled execution.
+     */
+    const val META_CURRENT_IS_IMMEDIATE: String = "current_execution_is_immediate"
     const val EXECUTION_TABLE: String = "kmp_work_execution"
     const val OWNER_TABLE: String = "kmp_scheduler_owner"
 
@@ -221,6 +231,7 @@ object SchedulerSchema {
         }
         if (current == CURRENT_VERSION) {
             verifyCurrentSchema(connection)
+            ensureCurrentShape(connection)
             return@schedulerWrite current
         }
         migrateFrom(connection, current = current, legacyTableName, nowMillis, hooks)
@@ -236,6 +247,19 @@ object SchedulerSchema {
             "The scheduler schema version is $version after migration, expected $CURRENT_VERSION"
         }
         return version
+    }
+
+    /**
+     * Adds the columns of the current metadata shape that a database of an earlier build may
+     * still be missing.
+     *
+     * The column is additive and has a default, so a database that already carries it is left
+     * untouched and a database that does not get the column without losing a row. The step is
+     * idempotent and runs on every start, so the engine never reads a metadata row that does
+     * not have the shape it expects.
+     */
+    private suspend fun ensureCurrentShape(connection: PooledConnection) {
+        connection.addColumnIfMissing(META_TABLE, META_CURRENT_IS_IMMEDIATE, "integer not null default 0")
     }
 
     private suspend fun verifyCurrentSchema(connection: PooledConnection) {
@@ -287,6 +311,7 @@ object SchedulerSchema {
         if (current < 4) {
             migrateToVersion4(connection, target, nowMillis, hooks)
         }
+        ensureCurrentShape(connection)
     }
 
     /**

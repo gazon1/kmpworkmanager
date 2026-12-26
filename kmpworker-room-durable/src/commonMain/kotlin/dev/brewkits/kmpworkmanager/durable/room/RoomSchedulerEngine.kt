@@ -405,6 +405,10 @@ internal class RoomSchedulerEngine(
                     SchedulerStore.executionRow(connection, id)?.status == ExecutionDbStatus.RUNNING
                 }
                 val executionId = preassigned ?: newId("exec")
+                // A preassigned execution that is not a follow-up is the execution a run-now
+                // request booked: it is the *immediate* execution of the task. The scheduler
+                // starts a scheduled execution otherwise, and a follow-up stays a follow-up.
+                val immediate = preassigned != null && !meta.currentIsFollowUp
                 SchedulerStore.insertExecution(
                     connection, executionId, workId, payload.workerKey, meta.attempt, now
                 )
@@ -412,10 +416,10 @@ internal class RoomSchedulerEngine(
                     """
                     UPDATE ${SchedulerSchema.META_TABLE}
                     SET state = ?, last_started_at = ?, current_execution_id = ?, updated_at = ?,
-                        running_step_index = NULL
+                        running_step_index = NULL, ${SchedulerSchema.META_CURRENT_IS_IMMEDIATE} = ?
                     WHERE work_id = ? AND state = 'ENQUEUED'
                     """.trimIndent(),
-                    DurableWorkState.RUNNING.name, now, executionId, now, workId
+                    DurableWorkState.RUNNING.name, now, executionId, now, if (immediate) 1 else 0, workId
                 )
                 check(metaChanged == 1) {
                     "The registration/execution gate of '$workId' lost its metadata"
@@ -604,6 +608,16 @@ internal class RoomSchedulerEngine(
                 if (nowMeta.followUpPending && nowMeta.followUpExecutionId != null) {
                     return@schedulerWrite RunNowResult.Queued(nowMeta.followUpExecutionId)
                 }
+                // A run-now request that arrives while the *immediate* execution of the task
+                // runs is coalesced into it: the running execution satisfies the request and
+                // no second execution starts next to it.
+                val runningImmediate = nowMeta.currentExecutionId?.takeIf { id ->
+                    nowMeta.currentExecutionIsImmediate &&
+                        SchedulerStore.executionRow(connection, id)?.status == ExecutionDbStatus.RUNNING
+                }
+                if (runningImmediate != null) {
+                    return@schedulerWrite RunNowResult.Coalesced(runningImmediate)
+                }
                 val followUpId = newId("exec")
                 SchedulerStore.insertExecution(
                     connection, followUpId, workId, payload.workerKey, 0, now
@@ -648,6 +662,7 @@ internal class RoomSchedulerEngine(
                 currentExecutionId = executionId,
                 setCurrentExecutionId = true,
                 currentIsFollowUp = false,
+                currentExecutionIsImmediate = true,
                 setDeferredDueMs = true,
                 deferredDueMs = deferredDue,
                 now = now

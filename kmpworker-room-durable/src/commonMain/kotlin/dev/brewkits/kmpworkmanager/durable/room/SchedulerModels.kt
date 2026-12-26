@@ -50,6 +50,11 @@ internal data class MetaRow(
     val runningStepIndex: Int?,
     val currentExecutionId: String?,
     val currentIsFollowUp: Boolean,
+    /**
+     * Whether the current execution is the *immediate* one - the execution a run-now request
+     * started - instead of a scheduled one the scheduler started when the task was due.
+     */
+    val currentExecutionIsImmediate: Boolean,
     val followUpPending: Boolean,
     val followUpExecutionId: String?,
     val followUpPayloadJson: String?,
@@ -199,6 +204,7 @@ internal class ClaimTransaction(
         currentExecutionId: String? = null,
         setCurrentExecutionId: Boolean = false,
         currentIsFollowUp: Boolean? = null,
+        currentExecutionIsImmediate: Boolean? = null,
         followUpPending: Boolean? = null,
         followUpExecutionId: String? = null,
         setFollowUpExecutionId: Boolean = false,
@@ -237,6 +243,7 @@ internal class ClaimTransaction(
             currentExecutionId = currentExecutionId,
             setCurrentExecutionId = setCurrentExecutionId,
             currentIsFollowUp = currentIsFollowUp,
+            currentExecutionIsImmediate = currentExecutionIsImmediate,
             followUpPending = followUpPending,
             followUpExecutionId = followUpExecutionId,
             setFollowUpExecutionId = setFollowUpExecutionId,

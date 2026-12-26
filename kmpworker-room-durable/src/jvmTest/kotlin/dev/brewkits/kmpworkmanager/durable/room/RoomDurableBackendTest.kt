@@ -35,6 +35,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -324,6 +325,55 @@ class RoomDurableBackendTest {
             assertEquals(1, host.maxActive)
             val followUpOutcome = backend.awaitExecution(assertNotNull(first.executionId)).valueOrError()
             assertEquals(ExecutionOutcome.Succeeded("call-2"), followUpOutcome)
+        } finally {
+            gate.complete(Unit)
+            backend.close()
+            db.close()
+        }
+    }
+
+    @Test
+    fun `runNow during a running immediate execution is coalesced into it`() = runBlockingCompat {
+        val clock = MutableClock(1_000_000L)
+        val db = openTestDatabase("run-now-coalesce", BundledSQLiteDriver())
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val host = RecordingHost {
+            started.complete(Unit)
+            gate.await()
+            WorkerResult.Success("done")
+        }
+        val backend = start(db, clock, host)
+        try {
+            // The task waits for its period: the run-now is the only thing that starts it, so
+            // the execution that runs is the *immediate* one.
+            backend.enqueue(oneTime("immediate", delayMillis = 100_000)).receipt()
+            val first = assertIs<BackendResult.Success<RunNowReceipt>>(
+                backend.runNow(BackendRunNowRequest("immediate"))
+            ).value
+            assertEquals(RunNowDisposition.STARTED, first.disposition)
+            started.await()
+
+            // The immediate execution runs: the request is coalesced into it, no follow-up is
+            // reserved and no second worker starts next to it.
+            val second = assertIs<BackendResult.Success<RunNowReceipt>>(
+                backend.runNow(BackendRunNowRequest("immediate"))
+            ).value
+            assertEquals(RunNowDisposition.COALESCED, second.disposition)
+            assertEquals(
+                first.executionId,
+                second.executionId,
+                "the request names the execution that satisfies it"
+            )
+            gate.complete(Unit)
+            val outcome = backend.awaitExecution(assertNotNull(first.executionId)).valueOrError()
+            assertEquals(ExecutionOutcome.Succeeded("done"), outcome)
+            assertEquals(1, host.countOf("immediate"), "no second worker ran next to the running one")
+            assertEquals(1, host.maxActive)
+            assertFalse(
+                assertNotNull(metaOf(db, "immediate")).followUpPending,
+                "the coalesced request reserved no follow-up"
+            )
         } finally {
             gate.complete(Unit)
             backend.close()
