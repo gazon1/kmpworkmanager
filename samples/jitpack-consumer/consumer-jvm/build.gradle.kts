@@ -17,6 +17,7 @@ dependencies {
     implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:$jitpackVersion")
     implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:$jitpackVersion")
     implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:$jitpackVersion")
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-room-durable:$jitpackVersion")
     implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-http:$jitpackVersion")
     implementation("com.github.gazon1.kmpworkmanager:kmpworker-annotations:$jitpackVersion")
 
@@ -85,6 +86,7 @@ val mainJitpackModules = mapOf(
     "kmpworkmanager-core-jvm" to "jar",
     "kmpworkmanager-jvm-jvm" to "jar",
     "kmpworkmanager-jvm-durable" to "jar",
+    "kmpworkmanager-room-durable-jvm" to "jar",
     "kmpworkmanager-http-jvm" to "jar",
     "kmpworker-annotations-jvm" to "jar",
 )
@@ -94,6 +96,7 @@ val testJitpackModules = mainJitpackModules + mapOf(
 )
 val forbiddenJvmModules = setOf(
     "kmpworkmanager-android",
+    "kmpworkmanager-room-durable-android",
     "kmpworkmanager-http-android",
     "kmpworker-annotations-android",
     "kmpworker-testing-android",
@@ -104,10 +107,10 @@ val compileTransitiveDependencies = mapOf(
     "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm" to "jar",
     "org.jetbrains.kotlinx:kotlinx-datetime-jvm" to "jar",
     "com.squareup.okio:okio-jvm" to "jar",
+    "androidx.room3:room3-runtime-jvm" to "jar",
 )
 val runtimeTransitiveDependencies = mapOf(
     "io.ktor:ktor-client-okhttp-jvm" to "jar",
-    "com.github.kagkarlsson:db-scheduler" to "jar",
     "co.touchlab:kermit-jvm" to "jar",
     "org.jetbrains.kotlinx:atomicfu-jvm" to "jar",
     "org.slf4j:slf4j-api" to "jar",

@@ -1,0 +1,515 @@
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableChainStep {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Long;ZZLdev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Long;ZZLdev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/Long;
+	public final fun component4 ()Z
+	public final fun component5 ()Z
+	public final fun component6 ()Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Long;ZZLdev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;)Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Long;ZZLdev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDeadlineEpochMillis ()Ljava/lang/Long;
+	public final fun getInputJson ()Ljava/lang/String;
+	public final fun getMergeOutputFromPreviousStep ()Z
+	public final fun getRetryPolicy ()Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public final fun getWorkerKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun isIdempotent ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableChainStep$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableChainStep;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableChainStep$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/durable/room/DurableClock {
+	public abstract fun nowMillis ()J
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy$Companion;
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;ILjava/lang/Long;)V
+	public synthetic fun <init> (Ljava/lang/String;ILjava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun component3 ()Ljava/lang/Long;
+	public final fun copy (Ljava/lang/String;ILjava/lang/Long;)Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;Ljava/lang/String;ILjava/lang/Long;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKind ()Ljava/lang/String;
+	public final fun getMaxAgeMillis ()Ljava/lang/Long;
+	public final fun getMaxOccurrences ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableOwnershipException : java/lang/IllegalStateException {
+	public fun <init> (Ljava/lang/String;J)V
+	public final fun getLeaseExpiresAtMillis ()J
+	public final fun getOwnerId ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurablePayloadCodec {
+	public static final field CURRENT_SCHEMA_VERSION I
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurablePayloadCodec;
+	public final fun decode (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;
+	public final fun encode (Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;)Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableQuarantinedItem {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;[BJ)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()[B
+	public final fun component4 ()J
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;[BJ)Ldev/brewkits/kmpworkmanager/durable/room/DurableQuarantinedItem;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableQuarantinedItem;Ljava/lang/String;Ljava/lang/String;[BJILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableQuarantinedItem;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPayloadBytes ()[B
+	public final fun getQuarantinedAt ()J
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getWorkId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy$Companion;
+	public fun <init> ()V
+	public fun <init> (ILjava/lang/String;J)V
+	public synthetic fun <init> (ILjava/lang/String;JILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()I
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()J
+	public final fun copy (ILjava/lang/String;J)Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;ILjava/lang/String;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBackoffDelayMs ()J
+	public final fun getBackoffPolicy ()Ljava/lang/String;
+	public final fun getMaxRetries ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public abstract interface class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Companion;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact : dev/brewkits/kmpworkmanager/durable/room/DurableTrigger {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact$Companion;
+	public fun <init> (J)V
+	public final fun component1 ()J
+	public final fun copy (J)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAtEpochMillis ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Exact$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime : dev/brewkits/kmpworkmanager/durable/room/DurableTrigger {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime$Companion;
+	public fun <init> (J)V
+	public final fun component1 ()J
+	public final fun copy (J)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDelayMs ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$OneTime$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic : dev/brewkits/kmpworkmanager/durable/room/DurableTrigger {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic$Companion;
+	public fun <init> (JLjava/lang/Long;JZ)V
+	public synthetic fun <init> (JLjava/lang/Long;JZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()J
+	public final fun component2 ()Ljava/lang/Long;
+	public final fun component3 ()J
+	public final fun component4 ()Z
+	public final fun copy (JLjava/lang/Long;JZ)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic;JLjava/lang/Long;JZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFlexMs ()Ljava/lang/Long;
+	public final fun getInitialDelayMs ()J
+	public final fun getIntervalMs ()J
+	public final fun getRunImmediately ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableTrigger$Periodic$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableUnresolvedWork {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;J)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()J
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;J)Ldev/brewkits/kmpworkmanager/durable/room/DurableUnresolvedWork;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableUnresolvedWork;Ljava/lang/String;Ljava/lang/String;JILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableUnresolvedWork;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getQuarantinedAtEpochMillis ()J
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getWorkId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload$Companion;
+	public fun <init> (ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLdev/brewkits/kmpworkmanager/durable/room/DurableTrigger;Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;Ljava/util/List;Ljava/lang/Long;Ljava/lang/String;ILjava/lang/Long;Ljava/util/List;ILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;Ljava/lang/Long;JJ)V
+	public synthetic fun <init> (ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLdev/brewkits/kmpworkmanager/durable/room/DurableTrigger;Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;Ljava/util/List;Ljava/lang/Long;Ljava/lang/String;ILjava/lang/Long;Ljava/util/List;ILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;Ljava/lang/Long;JJILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()I
+	public final fun component10 ()Ljava/lang/String;
+	public final fun component11 ()I
+	public final fun component12 ()Ljava/lang/Long;
+	public final fun component13 ()Ljava/util/List;
+	public final fun component14 ()I
+	public final fun component15 ()Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public final fun component16 ()Ljava/lang/Long;
+	public final fun component17 ()J
+	public final fun component18 ()J
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Z
+	public final fun component6 ()Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger;
+	public final fun component7 ()Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public final fun component8 ()Ljava/util/List;
+	public final fun component9 ()Ljava/lang/Long;
+	public final fun copy (ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLdev/brewkits/kmpworkmanager/durable/room/DurableTrigger;Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;Ljava/util/List;Ljava/lang/Long;Ljava/lang/String;ILjava/lang/Long;Ljava/util/List;ILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;Ljava/lang/Long;JJ)Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLdev/brewkits/kmpworkmanager/durable/room/DurableTrigger;Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;Ljava/util/List;Ljava/lang/Long;Ljava/lang/String;ILjava/lang/Long;Ljava/util/List;ILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;Ljava/lang/Long;JJILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAnchorEpochMillis ()Ljava/lang/Long;
+	public final fun getAttempt ()I
+	public final fun getChainSteps ()Ljava/util/List;
+	public final fun getCompletedStepIndex ()I
+	public final fun getCreatedAtEpochMillis ()J
+	public final fun getDeadlineEpochMillis ()Ljava/lang/Long;
+	public final fun getInputJson ()Ljava/lang/String;
+	public final fun getMissedRunPolicy ()Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public final fun getNextAttemptAtEpochMillis ()Ljava/lang/Long;
+	public final fun getPolicy ()Ljava/lang/String;
+	public final fun getRetryPolicy ()Ldev/brewkits/kmpworkmanager/durable/room/DurableRetryPolicy;
+	public final fun getSchemaVersion ()I
+	public final fun getTags ()Ljava/util/List;
+	public final fun getTrigger ()Ldev/brewkits/kmpworkmanager/durable/room/DurableTrigger;
+	public final fun getUpdatedAtEpochMillis ()J
+	public final fun getWorkId ()Ljava/lang/String;
+	public final fun getWorkerKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun intervalMillis ()Ljava/lang/Long;
+	public final fun isIdempotent ()Z
+	public final fun isPeriodic ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public synthetic class dev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableWorkPayload$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/DurableWorkState : java/lang/Enum {
+	public static final field CANCELLED Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static final field ENQUEUED Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static final field FAILED Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static final field INTERRUPTED Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static final field RUNNING Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static final field SUCCEEDED Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static final field UNRESOLVED Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun isTerminal ()Z
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/durable/room/DurableWorkState;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/MalformedPayloadException : java/lang/IllegalStateException {
+	public fun <init> (Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy {
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy;
+	public final fun decide (Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;JJJZLjava/lang/Long;)Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Decision;
+	public static synthetic fun decide$default (Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy;Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;JJJZLjava/lang/Long;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Decision;
+	public final fun nextOccurrenceAfter (JJJ)J
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action : java/lang/Enum {
+	public static final field REPLAY Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+	public static final field RUN_ONCE Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+	public static final field SKIP Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Decision {
+	public fun <init> (Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;JIJLjava/lang/String;)V
+	public final fun component1 ()Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+	public final fun component2 ()J
+	public final fun component3 ()I
+	public final fun component4 ()J
+	public final fun component5 ()Ljava/lang/String;
+	public final fun copy (Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;JIJLjava/lang/String;)Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Decision;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Decision;Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;JIJLjava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Decision;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAction ()Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Action;
+	public final fun getMissedOccurrences ()J
+	public final fun getNextOccurrenceEpochMillis ()J
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getReplayCount ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Kind : java/lang/Enum {
+	public static final field REPLAY_ALL Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Kind;
+	public static final field RUN_ONCE Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Kind;
+	public static final field SKIP Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Kind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Kind;
+	public static fun values ()[Ldev/brewkits/kmpworkmanager/durable/room/MissedRunPolicy$Kind;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/RoomDurableBackend : dev/brewkits/kmpworkmanager/backend/PlatformBackend {
+	public static final field Companion Ldev/brewkits/kmpworkmanager/durable/room/RoomDurableBackend$Companion;
+	public fun <init> (Landroidx/room3/RoomDatabase;Ldev/brewkits/kmpworkmanager/durable/room/RoomDurableConfig;)V
+	public synthetic fun <init> (Landroidx/room3/RoomDatabase;Ldev/brewkits/kmpworkmanager/durable/room/RoomDurableConfig;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun awaitExecution-fHrLeyY (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun cancel (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelAll ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByTag (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun cancelByWorkerKey (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun clearExecutionHistory (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun close (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueue (Ldev/brewkits/kmpworkmanager/backend/BackendTaskRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun enqueueChain (Ldev/brewkits/kmpworkmanager/backend/BackendChainRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun exportMetadata ()Ljava/lang/String;
+	public fun flushPendingProgress ()Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public fun getCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+	public fun getDescriptor ()Ldev/brewkits/kmpworkmanager/backend/BackendDescriptor;
+	public fun getExecutionHistory (ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun observeTaskState (Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/backend/BackendResult;
+	public final fun purgeTerminalHistory (J)I
+	public fun queryTasks (Ldev/brewkits/kmpworkmanager/backend/BackendTaskQuery;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun runNow (Ldev/brewkits/kmpworkmanager/backend/BackendRunNowRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun start (Ldev/brewkits/kmpworkmanager/backend/BackendContext;)V
+	public final fun unresolvedWork ()Ljava/util/List;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/RoomDurableBackend$Companion {
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/RoomDurableBackendKt {
+	public static final fun getRoomDurableBackendCapabilities ()Ldev/brewkits/kmpworkmanager/backend/BackendCapabilities;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/RoomDurableConfig {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;JJILjava/lang/Long;JILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;IIILdev/brewkits/kmpworkmanager/durable/room/DurableClock;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;JJILjava/lang/Long;JILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;IIILdev/brewkits/kmpworkmanager/durable/room/DurableClock;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()I
+	public final fun component11 ()I
+	public final fun component12 ()Ldev/brewkits/kmpworkmanager/durable/room/DurableClock;
+	public final fun component13 ()Ljava/lang/String;
+	public final fun component2 ()J
+	public final fun component3 ()J
+	public final fun component4 ()I
+	public final fun component5 ()Ljava/lang/Long;
+	public final fun component6 ()J
+	public final fun component7 ()I
+	public final fun component8 ()Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public final fun component9 ()I
+	public final fun copy (Ljava/lang/String;JJILjava/lang/Long;JILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;IIILdev/brewkits/kmpworkmanager/durable/room/DurableClock;Ljava/lang/String;)Ldev/brewkits/kmpworkmanager/durable/room/RoomDurableConfig;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/RoomDurableConfig;Ljava/lang/String;JJILjava/lang/Long;JILdev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;IIILdev/brewkits/kmpworkmanager/durable/room/DurableClock;Ljava/lang/String;ILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/RoomDurableConfig;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getClock ()Ldev/brewkits/kmpworkmanager/durable/room/DurableClock;
+	public final fun getDefaultMaxRetries ()I
+	public final fun getDefaultMissedRunPolicy ()Ldev/brewkits/kmpworkmanager/durable/room/DurableMissedRunPolicy;
+	public final fun getExecutionRetention ()I
+	public final fun getHeartbeatIntervalMs ()J
+	public final fun getLeaseDurationMs ()J
+	public final fun getLegacySchedulerTable ()Ljava/lang/String;
+	public final fun getMaxConcurrentExecutions ()I
+	public final fun getMaxExecutionsPerPoll ()I
+	public final fun getMissedHeartbeatsLimit ()I
+	public final fun getOwnerLeaseDurationMs ()Ljava/lang/Long;
+	public final fun getPlatformName ()Ljava/lang/String;
+	public final fun getPollingIntervalMs ()J
+	public final fun getShutdownMaxWaitMs ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/SchedulerSchema {
+	public static final field CURRENT_VERSION I
+	public static final field EXECUTION_TABLE Ljava/lang/String;
+	public static final field INSTANCE Ldev/brewkits/kmpworkmanager/durable/room/SchedulerSchema;
+	public static final field LEGACY_SCHEDULER_TABLE Ljava/lang/String;
+	public static final field LEGACY_WORK_TASK Ljava/lang/String;
+	public static final field META_TABLE Ljava/lang/String;
+	public static final field OWNER_TABLE Ljava/lang/String;
+	public static final field QUARANTINE_TABLE Ljava/lang/String;
+	public static final field SCHEMA_TABLE Ljava/lang/String;
+	public static final field TAG_TABLE Ljava/lang/String;
+	public static final field TASK_TABLE Ljava/lang/String;
+	public final fun executionDdl ()Ljava/lang/String;
+	public final fun getOwnedTables ()Ljava/util/Set;
+	public final fun indexes ()Ljava/util/List;
+	public final fun initialize (Landroidx/room3/RoomDatabase;Ljava/lang/String;JLdev/brewkits/kmpworkmanager/durable/room/SchedulerSchema$SchemaHooks;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun initialize$default (Ldev/brewkits/kmpworkmanager/durable/room/SchedulerSchema;Landroidx/room3/RoomDatabase;Ljava/lang/String;JLdev/brewkits/kmpworkmanager/durable/room/SchedulerSchema$SchemaHooks;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun inspect (Landroidx/room3/RoomDatabase;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun metaDdlV1 ()Ljava/lang/String;
+	public final fun ownerDdl ()Ljava/lang/String;
+	public final fun quarantineDdl ()Ljava/lang/String;
+	public final fun readVersion (Landroidx/room3/PooledConnection;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun schemaDdl ()Ljava/lang/String;
+	public final fun tagDdl ()Ljava/lang/String;
+	public final fun taskDdl ()Ljava/lang/String;
+	public final fun validateTableName (Ljava/lang/String;)Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/SchedulerSchema$SchemaHooks {
+	public fun <init> ()V
+	public final fun getAfterLegacyRowsMigrated ()Lkotlin/jvm/functions/Function1;
+	public final fun getAfterTablesCreated ()Lkotlin/jvm/functions/Function1;
+	public final fun getBeforeVersionWrite ()Lkotlin/jvm/functions/Function2;
+	public final fun setAfterLegacyRowsMigrated (Lkotlin/jvm/functions/Function1;)V
+	public final fun setAfterTablesCreated (Lkotlin/jvm/functions/Function1;)V
+	public final fun setBeforeVersionWrite (Lkotlin/jvm/functions/Function2;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/SchedulerSchemaState {
+	public fun <init> (ILjava/util/List;Z)V
+	public final fun component1 ()I
+	public final fun component2 ()Ljava/util/List;
+	public final fun component3 ()Z
+	public final fun copy (ILjava/util/List;Z)Ldev/brewkits/kmpworkmanager/durable/room/SchedulerSchemaState;
+	public static synthetic fun copy$default (Ldev/brewkits/kmpworkmanager/durable/room/SchedulerSchemaState;ILjava/util/List;ZILjava/lang/Object;)Ldev/brewkits/kmpworkmanager/durable/room/SchedulerSchemaState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getLegacyTablePresent ()Z
+	public final fun getSchedulerTables ()Ljava/util/List;
+	public final fun getVersion ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/StorageUnavailableException : java/lang/IllegalStateException {
+	public fun <init> (Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/UnsupportedPayloadVersionException : java/lang/IllegalStateException {
+	public fun <init> (I)V
+	public final fun getFoundVersion ()I
+}
+
+public final class dev/brewkits/kmpworkmanager/durable/room/UnsupportedSchemaVersionException : java/lang/IllegalStateException {
+	public fun <init> (I)V
+	public final fun getFoundVersion ()I
+}
+

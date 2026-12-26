@@ -52,8 +52,10 @@ database the caller owns and reconciles them when the application starts again.
 
 ```kotlin
 dependencies {
-    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v4.1.0") // Durable JVM backend
-    implementation("org.xerial:sqlite-jdbc:3.55.0.0") // The consumer supplies the JDBC driver
+    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm-durable:v5.0.0") // Durable JVM backend (Room)
+    // The consumer owns the RoomDatabase and supplies the Room driver:
+    implementation("androidx.room3:room3-runtime:3.0.3")
+    implementation("androidx.sqlite:sqlite-bundled:2.7.1")
 }
 ```
 
@@ -352,11 +354,14 @@ without an Android SDK and without Apple tooling. It is documented as
 [in-process only](docs/jvm-backend.md) - it does not claim OS-managed background transfer
 or process-death survival.
 
-**A durable JVM backend.** `kmpworker-jvm-durable` is the opt-in counterpart: it keeps the
-registrations in a database the **caller** owns, so a schedule survives the process. It is
-**at-least-once, never exactly-once**, it supports **one backend owner per database**, and it
-does not claim OS boot recovery. See [the durable JVM backend](docs/jvm-durable-backend.md)
-and [ADR-003](docs/decisions/2026-12-24-durable-jvm-backend.md).
+**A durable JVM backend.** `kmpworker-jvm-durable` is the opt-in counterpart: it keeps
+registrations in a caller-owned **RoomDatabase** through the cross-platform Room Scheduler
+Engine (`kmpworker-room-durable`, Android + JVM Desktop), so a schedule survives the process.
+It is **at-least-once, never exactly-once**, supports **one engine owner per database**, and
+does not claim OS boot recovery. Existing 4.x db-scheduler databases are migrated through the
+compatibility migration. See [the durable JVM backend](docs/jvm-durable-backend.md),
+[ADR-005](docs/decisions/2026-12-25-room-scheduler-engine.md) and the
+[room engine implementation report](docs/decisions/2026-12-25-room-engine-implementation.md).
 
 **Compose Desktop sample.** The sample app now has a `jvm()` target that runs against the
 JVM backend, next to the existing Android app target.
@@ -459,7 +464,9 @@ runs on Linux CI - there is no simulator-only or Apple-only test set any more.
 | `kmpworker` androidInstrumentedTest | device / emulator |
 | `kmpworker-http` commonTest / jvmTest | JVM |
 | `kmpworker-jvm` jvmTest | JVM |
-| `kmpworker-jvm-durable` test | JVM (own SQLite file, child processes) |
+| `kmpworker-jvm-durable` test | JVM (Room-backed facade + shared conformance) |
+| `kmpworker-room-durable` jvmTest | JVM (Room bundled SQLite, child processes) |
+| `kmpworker-room-durable` androidUnitTest | JVM (Robolectric + Android SQLite driver) |
 | `kmpworker-ksp` test | JVM |
 | `kmpworker-testing-android` commonTest | JVM |
 | `kmpworker-testing` test (conformance suite) | JVM |
@@ -512,7 +519,7 @@ assertTrue(fakeScheduler.cancelledIds.isEmpty())
 | [Platform Backend SPI](docs/decisions/2026-12-23-platform-backend-spi.md) | Capability contract and [external backend sample](samples/external-backend/README.md) |
 | [JVM Backend](docs/jvm-backend.md) | In-process JVM Desktop backend: [capability table](docs/jvm-backend.md) and [sample](samples/jvm-backend/README.md) |
 | [Koin Integration](docs/koin-integration.md) | Optional Koin adapter - Koin stays out of every other artifact |
-| [Durable JVM Backend](docs/jvm-durable-backend.md) | Opt-in durable JVM backend: [capability table](docs/jvm-durable-backend.md) and [sample](samples/jvm-durable-backend/README.md) |
+| [Durable JVM Backend](docs/jvm-durable-backend.md) | Opt-in durable JVM backend on the Room Scheduler Engine: [capability table](docs/jvm-durable-backend.md), [JVM sample](samples/jvm-durable-backend/README.md) and [Android sample](samples/room-durable-android/README.md) |
 | [Backend Developer Guide](docs/backend-developer-guide.md) | How to implement, test and publish your own backend: artifacts, SPI, capability semantics, conformance suite, troubleshooting |
 | [CI](docs/ci.md) | The CI matrix, the required status checks and their local equivalents |
 | [Releasing](docs/releasing.md) | JitPack distribution, semantic-release, Conventional Commits, JitPack build logs and recovery |
