@@ -60,7 +60,7 @@ object SchedulerSchema {
      * request that arrives while the execution runs has to do: it is coalesced into a running
      * immediate execution and reserves the follow-up of a running scheduled execution.
      */
-    const val META_CURRENT_IS_IMMEDIATE: String = "current_execution_is_immediate"
+    internal const val META_CURRENT_IS_IMMEDIATE: String = "current_execution_is_immediate"
     const val EXECUTION_TABLE: String = "kmp_work_execution"
     const val OWNER_TABLE: String = "kmp_scheduler_owner"
 
