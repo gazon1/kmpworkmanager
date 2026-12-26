@@ -65,6 +65,15 @@ tasks.register<Delete>("clean") {
 // and positive regression fixtures so it cannot silently stop checking anything.
 apply(from = rootProject.file("gradle/verify-platform-boundary.gradle.kts"))
 
+// The Robolectric runtime jars. Robolectric downloads them itself at test time,
+// straight from Maven Central, without a retry: a hundred megabyte artifact
+// that several CI jobs pull at the same time comes back as HTTP 429 and takes
+// every Robolectric test of the job down with it. The script resolves the same
+// jars through Gradle - cached, retried and mirrored - and publishes them into
+// the local Maven repository, where Robolectric picks them up instead of
+// downloading them. It carries the details.
+apply(from = rootProject.file("gradle/robolectric-sdks.gradle.kts"))
+
 // A single entry point for CI and for local verification: the guard plus its regression test.
 tasks.register("verifySupportedPlatforms") {
     group = "verification"
