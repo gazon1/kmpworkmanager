@@ -36,6 +36,25 @@ const PUBLISHED_JITPACK_COORDINATES = [
     "kmpworker-testing",
 ];
 
+const FIXTURE_BASE_VERSION = "1.0.0";
+const FIXTURE_FIRST_RELEASE_VERSION = "1.1.0";
+
+function writeSyntheticReleaseMetadata(work, config) {
+    const changelogTitle = pluginConfig(config, "@semantic-release/changelog").changelogTitle;
+    fs.writeFileSync(
+        path.join(work, "CHANGELOG.md"),
+        `${changelogTitle}\n\n## [${FIXTURE_BASE_VERSION}] - 2026-01-01\n\n### Added\n\n- synthetic baseline release\n`
+    );
+
+    const propertiesPath = path.join(work, "gradle.properties");
+    const properties = fs.readFileSync(propertiesPath, "utf8");
+    assert.match(properties, /^VERSION_NAME=.*$/m, "synthetic release fixture needs VERSION_NAME");
+    fs.writeFileSync(
+        propertiesPath,
+        properties.replace(/^VERSION_NAME=.*$/m, `VERSION_NAME=${FIXTURE_BASE_VERSION}`)
+    );
+}
+
 let passed = 0;
 function pass(name) {
     console.log(`ok   - ${name}`);
@@ -137,7 +156,7 @@ function createCommitlintRepo() {
     return { dir, env, git, commit, lintRange, lintTitle, cleanup };
 }
 
-function createReleaseFixture() {
+function createReleaseFixture({ baselineTag = `v${FIXTURE_BASE_VERSION}` } = {}) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), "kmpwm-recovery-"));
     const work = path.join(temp, "work");
     const origin = path.join(temp, "origin.git");
@@ -170,6 +189,7 @@ function createReleaseFixture() {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(path.join(ROOT, file), target);
     }
+    writeSyntheticReleaseMetadata(work, config);
     fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
     fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
     git(["init", "-q", "-b", "main"]);
@@ -177,7 +197,7 @@ function createReleaseFixture() {
     git(["config", "user.name", "release test"]);
     git(["add", "-A"]);
     git(["commit", "-q", "-m", "chore: baseline"]);
-    git(["tag", "v4.0.0"]);
+    git(["tag", baselineTag]);
     const bareInit = runProcess("git", ["init", "-q", "--bare", "--initial-branch=main", origin], { env });
     assert.equal(bareInit.status, 0, bareInit.stderr);
     git(["remote", "add", "origin", `file://${origin}`]);
@@ -304,7 +324,11 @@ async function main() {
 
         const changelog = pluginConfig(config, "@semantic-release/changelog");
         assert.equal(changelog.changelogFile, "CHANGELOG.md");
-        assert.equal(changelog.changelogTitle, read("CHANGELOG.md").slice(0, read("CHANGELOG.md").indexOf("## [")).trim());
+        assert.ok(changelog.changelogTitle.trim().length > 0, "changelog title must be configured");
+        assert.ok(
+            read("CHANGELOG.md").startsWith(`${changelog.changelogTitle}\n\n`),
+            "the checked-in changelog must retain the configured title before generated release entries"
+        );
 
         assert.ok(pluginEntry(config, "./scripts/release/semantic-release-version-sync.cjs"));
         const git = pluginConfig(config, "@semantic-release/git");
@@ -407,7 +431,7 @@ async function main() {
             { cwd: repo.work, env: repo.env }
         );
 
-        const valid = createReleaseFixture();
+        const valid = createReleaseFixture({ baselineTag: "v4.0.0" });
         try {
             const expected = valid.git(["rev-parse", "HEAD"]);
             const result = verify(valid, expected);
@@ -422,7 +446,7 @@ async function main() {
             valid.cleanup();
         }
 
-        const missing = createReleaseFixture();
+        const missing = createReleaseFixture({ baselineTag: "v4.0.0" });
         try {
             const expected = missing.git(["rev-parse", "HEAD"]);
             missing.git(["tag", "-d", "v4.0.0"]);
@@ -433,7 +457,7 @@ async function main() {
             missing.cleanup();
         }
 
-        const misplaced = createReleaseFixture();
+        const misplaced = createReleaseFixture({ baselineTag: "v4.0.0" });
         try {
             const expected = misplaced.git(["rev-parse", "HEAD"]);
             misplaced.commit("chore: unrelated commit");
@@ -456,21 +480,21 @@ async function main() {
                 fs.mkdirSync(path.dirname(target), { recursive: true });
                 fs.writeFileSync(target, content);
             };
-            write("gradle.properties", "VERSION_NAME=4.0.0\nother=value\n");
+            write("gradle.properties", "VERSION_NAME=1.0.0\nother=value\n");
             write(
                 "README.md",
                 [
-                    '    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")',
-                    '    api("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v4.0.0")',
-                    '    ksp("com.github.gazon1.kmpworkmanager:kmpworker-ksp:v4.0.0")',
+                    '    implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v1.0.0")',
+                    '    api("com.github.gazon1.kmpworkmanager:kmpworkmanager-core:v1.0.0")',
+                    '    ksp("com.github.gazon1.kmpworkmanager:kmpworker-ksp:v1.0.0")',
                     "    // historical Ktor 2 pin: dev.brewkits:kmpworkmanager:2.5.1",
                     "import dev.brewkits.kmpworkmanager.utils.Logger",
                 ].join("\n") + "\n"
             );
-            write("kmpworker/README.md", 'kmpworkmanager = "v4.0.0"\n');
+            write("kmpworker/README.md", 'kmpworkmanager = "v1.0.0"\n');
             write(
                 "docs/jvm-backend.md",
-                'implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v4.0.0")\n'
+                'implementation("com.github.gazon1.kmpworkmanager:kmpworkmanager-jvm:v1.0.0")\n'
             );
             const changed = versionSync.prepare(
                 {},
@@ -501,8 +525,8 @@ async function main() {
             const synced = versionSync.syncCoordinates(content, "9.9.9");
             assert.doesNotMatch(
                 synced,
-                /com\.github\.gazon1\.kmpworkmanager:[A-Za-z0-9._-]+:v?4\.0\.0\b/,
-                `${file} still has a 4.0.0 JitPack coordinate after version-sync`
+                /com\.github\.gazon1\.kmpworkmanager:[A-Za-z0-9._-]+:v?1\.0\.0\b/,
+                `${file} still has a 1.0.0 JitPack coordinate after version-sync`
             );
         }
         assert.match(read("README.md"), /Ktor 2-compatible release \(`2\.5\.1`\)/);
@@ -582,6 +606,7 @@ async function main() {
                 fs.mkdirSync(path.dirname(target), { recursive: true });
                 fs.copyFileSync(path.join(ROOT, file), target);
             }
+            writeSyntheticReleaseMetadata(work, config);
             fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
             fs.cpSync(path.join(ROOT, "scripts/release"), path.join(work, "scripts/release"), { recursive: true });
 
@@ -590,7 +615,7 @@ async function main() {
             git(["config", "user.name", "release test"]);
             git(["add", "-A"]);
             git(["commit", "-q", "-m", "chore: baseline"]);
-            git(["tag", "v4.0.0"]);
+            git(["tag", `v${FIXTURE_BASE_VERSION}`]);
             const bareInit = runProcess("git", ["init", "-q", "--bare", "--initial-branch=main", origin], { env });
             assert.equal(bareInit.status, 0, bareInit.stderr);
             git(["remote", "add", "origin", `file://${origin}`]);
@@ -601,16 +626,22 @@ async function main() {
             commit("bug.txt", "fix\n", "fix: resolve the bug");
             release();
             let head = git(["rev-parse", "HEAD"]);
-            assert.deepEqual(tags(), ["v4.1.0", "v4.0.0"]);
-            assert.equal(git(["rev-parse", "v4.1.0"]), head);
-            assert.equal(git(["show", "-s", "--format=%s", "HEAD"]), "chore(release): 4.1.0 [skip ci]");
-            assert.equal(readFile(work, "gradle.properties").split("\n")[0], "VERSION_NAME=4.1.0");
-            assert.match(readFile(work, "README.md"), /com\.github\.gazon1\.kmpworkmanager:kmpworkmanager-jvm:v4\.1\.0/);
+            assert.deepEqual(tags(), [`v${FIXTURE_FIRST_RELEASE_VERSION}`, `v${FIXTURE_BASE_VERSION}`]);
+            assert.equal(git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), head);
+            assert.equal(git(["show", "-s", "--format=%s", "HEAD"]), `chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`);
+            assert.equal(readFile(work, "gradle.properties").split("\n")[0], `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`);
+            assert.match(readFile(work, "README.md"), /com\.github\.gazon1\.kmpworkmanager:kmpworkmanager-jvm:v1\.1\.0/);
             const changelog = readFile(work, "CHANGELOG.md");
-            assert.ok(changelog.startsWith("# Changelog\n\nAll notable changes to KMP WorkManager"));
-            assert.match(changelog, /\[4\.1\.0\]/);
-            assert.ok(changelog.indexOf("[4.1.0]") < changelog.indexOf("[4.0.0]"));
-            assert.match(changelog, /## \[4\.0\.0\] - 2026-12-23/);
+            assert.ok(changelog.startsWith(`${pluginConfig(config, "@semantic-release/changelog").changelogTitle}\n\n`));
+            const releasedVersion = readFile(work, "gradle.properties").match(/^VERSION_NAME=(.+)$/m)?.[1];
+            assert.match(releasedVersion, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
+            assert.equal(releasedVersion, FIXTURE_FIRST_RELEASE_VERSION);
+            assert.equal(git(["describe", "--tags", "--exact-match", "HEAD"]), `v${releasedVersion}`);
+            const changelogVersions = [...changelog.matchAll(/^#{1,2} \[([0-9]+\.[0-9]+\.[0-9]+)\]/gm)].map((match) => match[1]);
+            assert.equal(changelogVersions[0], releasedVersion, "newest changelog entry must match VERSION_NAME");
+            assert.ok(changelogVersions.includes(FIXTURE_BASE_VERSION), "changelog must retain the synthetic baseline entry");
+            assert.ok(changelog.indexOf(`[${FIXTURE_FIRST_RELEASE_VERSION}]`) < changelog.indexOf(`[${FIXTURE_BASE_VERSION}]`));
+            assert.match(changelog, /#{1,2} \[1\.0\.0\] - 2026-01-01/);
             assert.match(changelog, /add first feature/);
             assert.match(changelog, /resolve the bug/);
             const committedFiles = git(["show", "--name-only", "--format=", "HEAD"]).split("\n");
@@ -619,30 +650,30 @@ async function main() {
             }
             assert.equal(git(["status", "--porcelain"]), "");
             assert.equal(gitOrigin(["rev-parse", "refs/heads/main"]), head);
-            assert.equal(gitOrigin(["rev-parse", "refs/tags/v4.1.0^{commit}"]), head);
+            assert.equal(gitOrigin(["rev-parse", `refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}^{commit}`]), head);
 
             // Rerun the same commit: no new version, tag, commit or push.
             release();
             assert.equal(git(["rev-parse", "HEAD"]), head);
-            assert.deepEqual(tags(), ["v4.1.0", "v4.0.0"]);
+            assert.deepEqual(tags(), [`v${FIXTURE_FIRST_RELEASE_VERSION}`, `v${FIXTURE_BASE_VERSION}`]);
 
             // fix -> patch, feat -> minor, perf -> patch, breaking ! -> major,
             // breaking footer -> major, revert -> no release, docs -> no release.
             commit("bug2.txt", "fix\n", "fix: second bug");
             release();
-            assert.equal(tags()[0], "v4.1.1");
+            assert.equal(tags()[0], "v1.1.1");
 
             commit("feature2.txt", "feat\n", "feat: second feature");
             release();
-            assert.equal(tags()[0], "v4.2.0");
+            assert.equal(tags()[0], "v1.2.0");
 
             commit("perf.txt", "perf\n", "perf: make the scheduler faster");
             release();
-            assert.equal(tags()[0], "v4.2.1");
+            assert.equal(tags()[0], "v1.2.1");
 
             commit("breaking.txt", "breaking\n", "feat!: drop the old contract");
             release();
-            assert.equal(tags()[0], "v5.0.0");
+            assert.equal(tags()[0], "v2.0.0");
 
             commit(
                 "breaking-footer.txt",
@@ -650,7 +681,7 @@ async function main() {
                 "feat: add the new contract\n\nBREAKING CHANGE: the old contract is gone"
             );
             release();
-            assert.equal(tags()[0], "v6.0.0");
+            assert.equal(tags()[0], "v3.0.0");
 
             const tagList = tags();
             commit("revert.txt", "revert\n", `Revert "feat: add first feature"\n\nThis reverts commit ${featureCommit}.`);
@@ -891,10 +922,10 @@ async function main() {
         const recovery = createReleaseFixture();
         try {
             const target = recovery.git(["rev-parse", "HEAD"]);
-            recovery.commit("chore(release): 4.1.0 [skip ci]", {
+            recovery.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
                 "gradle.properties": readFile(recovery.work, "gradle.properties").replace(
                     /^VERSION_NAME=.*$/m,
-                    "VERSION_NAME=4.1.0"
+                    `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`
                 ),
             });
             const releaseCommit = recovery.git(["rev-parse", "HEAD"]);
@@ -905,14 +936,14 @@ async function main() {
             assert.equal(state.mode, "recovery");
             assert.equal(state.main_tip, releaseCommit);
             assert.equal(state.checkout_sha, releaseCommit);
-            assert.equal(state.version, "4.1.0");
-            assert.equal(state.tag, "v4.1.0");
+            assert.equal(state.version, FIXTURE_FIRST_RELEASE_VERSION);
+            assert.equal(state.tag, `v${FIXTURE_FIRST_RELEASE_VERSION}`);
             const verified = recovery.runState("verify", [
                 "--target-sha", target,
                 "--expected-mode", "recovery",
                 "--expected-main-tip", releaseCommit,
                 "--expected-checkout-sha", releaseCommit,
-                "--expected-version", "4.1.0",
+                "--expected-version", FIXTURE_FIRST_RELEASE_VERSION,
             ]);
             assert.equal(verified.status, 0, `${verified.stdout}\n${verified.stderr}`);
         } finally {
@@ -939,8 +970,8 @@ async function main() {
                 name: "several commits on top of the verified SHA",
                 expected: /neither the verified commit|single release commit/i,
                 prepare: (repo, _target) => {
-                    repo.commit("chore(release): 4.1.0 [skip ci]", {
-                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    repo.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
+                        "gradle.properties": updateVersion(repo, FIXTURE_FIRST_RELEASE_VERSION),
                     });
                     repo.commit("fix: unrelated follow-up");
                     repo.git(["push", "-q", "origin", "main"]);
@@ -951,8 +982,8 @@ async function main() {
                 expected: /neither the verified commit|single release commit/i,
                 prepare: (repo, _target) => {
                     repo.commit("feat: intermediate commit");
-                    repo.commit("chore(release): 4.1.0 [skip ci]", {
-                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    repo.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
+                        "gradle.properties": updateVersion(repo, FIXTURE_FIRST_RELEASE_VERSION),
                     });
                     repo.git(["push", "-q", "origin", "main"]);
                 },
@@ -961,8 +992,8 @@ async function main() {
                 name: "a release commit with an unknown message format",
                 expected: /not a recognized release commit/i,
                 prepare: (repo, _target) => {
-                    repo.commit("chore(release): 4.1.0", {
-                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    repo.commit("chore(release): 1.1.0", {
+                        "gradle.properties": updateVersion(repo, FIXTURE_FIRST_RELEASE_VERSION),
                     });
                     repo.git(["push", "-q", "origin", "main"]);
                 },
@@ -971,8 +1002,8 @@ async function main() {
                 name: "a release commit with an extra body",
                 expected: /not a recognized release commit/i,
                 prepare: (repo, _target) => {
-                    repo.commit("chore(release): 4.1.0 [skip ci]\n\nunexpected body", {
-                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    repo.commit("chore(release): 1.1.0 [skip ci]\n\nunexpected body", {
+                        "gradle.properties": updateVersion(repo, FIXTURE_FIRST_RELEASE_VERSION),
                     });
                     repo.git(["push", "-q", "origin", "main"]);
                 },
@@ -981,18 +1012,18 @@ async function main() {
                 name: "a release commit whose version does not match VERSION_NAME",
                 expected: /VERSION_NAME/i,
                 prepare: (repo, _target) => {
-                    repo.commit("chore(release): 4.1.0 [skip ci]");
+                    repo.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`);
                     repo.git(["push", "-q", "origin", "main"]);
                 },
             },
             {
                 name: "a release commit whose tag already exists",
-                expected: /tag v4\.1\.0 already exists/i,
+                expected: /tag v1\.1\.0 already exists/i,
                 prepare: (repo, _target) => {
-                    repo.commit("chore(release): 4.1.0 [skip ci]", {
-                        "gradle.properties": updateVersion(repo, "4.1.0"),
+                    repo.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
+                        "gradle.properties": updateVersion(repo, FIXTURE_FIRST_RELEASE_VERSION),
                     });
-                    repo.git(["tag", "v4.1.0"]);
+                    repo.git(["tag", `v${FIXTURE_FIRST_RELEASE_VERSION}`]);
                     repo.git(["push", "-q", "origin", "main", "--tags"]);
                 },
             },
@@ -1018,10 +1049,10 @@ async function main() {
             try {
                 const target = repo.git(["rev-parse", "HEAD"]);
                 if (mode === "recovery") {
-                    repo.commit("chore(release): 4.1.0 [skip ci]", {
+                    repo.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
                         "gradle.properties": readFile(repo.work, "gradle.properties").replace(
                             /^VERSION_NAME=.*$/m,
-                            "VERSION_NAME=4.1.0"
+                            `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`
                         ),
                     });
                     repo.git(["push", "-q", "origin", "main"]);
@@ -1059,9 +1090,9 @@ async function main() {
             assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
             const releaseCommit = repo.git(["rev-parse", "HEAD"]);
             assert.equal(repo.git(["rev-parse", "HEAD^"]), target);
-            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), releaseCommit);
             assert.equal(repo.gitOrigin(["rev-parse", "refs/heads/main"]), releaseCommit);
-            assert.equal(repo.gitOrigin(["rev-parse", "refs/tags/v4.1.0^{commit}"]), releaseCommit);
+            assert.equal(repo.gitOrigin(["rev-parse", `refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}^{commit}`]), releaseCommit);
 
             const changelogBefore = readFile(repo.work, "CHANGELOG.md");
             const gradleBefore = readFile(repo.work, "gradle.properties");
@@ -1070,14 +1101,14 @@ async function main() {
 
             // Model the failure after @semantic-release/git pushed the release commit but before
             // semantic-release created/pushed the tag.
-            repo.git(["tag", "-d", "v4.1.0"]);
-            repo.git(["push", "-q", "origin", ":refs/tags/v4.1.0"]);
+            repo.git(["tag", "-d", `v${FIXTURE_FIRST_RELEASE_VERSION}`]);
+            repo.git(["push", "-q", "origin", `:refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}`]);
             const state = parseKeyValueOutput(
                 repo.runState("resolve", ["--target-sha", target]).stdout
             );
             assert.equal(state.mode, "recovery");
             assert.equal(state.checkout_sha, releaseCommit);
-            assert.equal(state.version, "4.1.0");
+            assert.equal(state.version, FIXTURE_FIRST_RELEASE_VERSION);
 
             const recoveryEnv = {
                 RELEASE_MODE: state.mode,
@@ -1094,9 +1125,9 @@ async function main() {
             assert.equal(readFile(repo.work, "gradle.properties"), gradleBefore);
             assert.equal(readFile(repo.work, "README.md"), readmeBefore);
             assert.equal(repo.git(["status", "--porcelain"]), "");
-            assert.deepEqual(repo.git(["tag", "--sort=-v:refname"]).split("\n"), ["v4.1.0", "v4.0.0"]);
-            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
-            assert.equal(repo.gitOrigin(["rev-parse", "refs/tags/v4.1.0^{commit}"]), releaseCommit);
+            assert.deepEqual(repo.git(["tag", "--sort=-v:refname"]).split("\n"), [`v${FIXTURE_FIRST_RELEASE_VERSION}`, "v1.0.0"]);
+            assert.equal(repo.git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), releaseCommit);
+            assert.equal(repo.gitOrigin(["rev-parse", `refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}^{commit}`]), releaseCommit);
             assert.equal(repo.gitOrigin(["rev-parse", "refs/heads/main"]), releaseCommit);
 
             // Re-running after successful completion must not publish or move the existing tag.
@@ -1105,7 +1136,7 @@ async function main() {
             const rerunRecovery = repo.release(recoveryEnv);
             assert.equal(rerunRecovery.status, 0, `${rerunRecovery.stdout}\n${rerunRecovery.stderr}`);
             assert.match(`${rerunRecovery.stdout}\n${rerunRecovery.stderr}`, /no (relevant changes|new version)/i);
-            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), releaseCommit);
             assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit);
             assert.equal(readFile(repo.work, "CHANGELOG.md"), changelogBefore);
 
@@ -1113,7 +1144,7 @@ async function main() {
             const rerun = repo.release();
             assert.equal(rerun.status, 0, `${rerun.stdout}\n${rerun.stderr}`);
             assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit);
-            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), releaseCommit);
         } finally {
             repo.cleanup();
         }
@@ -1128,14 +1159,14 @@ async function main() {
             assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
             const releaseCommit = repo.git(["rev-parse", "HEAD"]);
             const changelogBefore = readFile(repo.work, "CHANGELOG.md");
-            repo.git(["tag", "-d", "v4.1.0"]);
-            repo.git(["push", "-q", "origin", ":refs/tags/v4.1.0"]);
+            repo.git(["tag", "-d", `v${FIXTURE_FIRST_RELEASE_VERSION}`]);
+            repo.git(["push", "-q", "origin", `:refs/tags/v${FIXTURE_FIRST_RELEASE_VERSION}`]);
 
             const recovered = repo.release();
             assert.equal(recovered.status, 0, `${recovered.stdout}\n${recovered.stderr}`);
             assert.equal(repo.git(["rev-parse", "HEAD"]), releaseCommit);
             assert.equal(readFile(repo.work, "CHANGELOG.md"), changelogBefore);
-            assert.equal(repo.git(["rev-parse", "v4.1.0"]), releaseCommit);
+            assert.equal(repo.git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), releaseCommit);
             assert.equal(repo.git(["status", "--porcelain"]), "");
         } finally {
             repo.cleanup();
@@ -1148,10 +1179,10 @@ async function main() {
             versionMismatch.commit("feat: add first feature");
             versionMismatch.commit("fix: resolve the bug");
             const target = versionMismatch.git(["rev-parse", "HEAD"]);
-            versionMismatch.commit("chore(release): 4.2.0 [skip ci]", {
+            versionMismatch.commit("chore(release): 1.2.0 [skip ci]", {
                 "gradle.properties": readFile(versionMismatch.work, "gradle.properties").replace(
                     /^VERSION_NAME=.*$/m,
-                    "VERSION_NAME=4.2.0"
+                    "VERSION_NAME=1.2.0"
                 ),
             });
             versionMismatch.git(["push", "-q", "origin", "main"]);
@@ -1162,14 +1193,14 @@ async function main() {
                 RELEASE_TARGET_SHA: target,
                 RELEASE_MAIN_TIP: releaseCommit,
                 RELEASE_CHECKOUT_SHA: releaseCommit,
-                RELEASE_VERSION: "4.2.0",
+                RELEASE_VERSION: "1.2.0",
             });
             assert.notEqual(result.status, 0, "a release commit for the wrong calculated version must fail");
-            assert.match(`${result.stdout}\n${result.stderr}`, /4\.2\.0|4\.1\.0|version/i);
+            assert.match(`${result.stdout}\n${result.stderr}`, /1\.2\.0|1\.1\.0|version/i);
             assert.equal(versionMismatch.git(["rev-parse", "HEAD"]), releaseCommit);
             assert.equal(versionMismatch.git(["status", "--porcelain"]), "");
             assert.equal(readFile(versionMismatch.work, "CHANGELOG.md"), changelogBefore);
-            assert.deepEqual(versionMismatch.git(["tag", "--sort=-v:refname"]).split("\n"), ["v4.0.0"]);
+            assert.deepEqual(versionMismatch.git(["tag", "--sort=-v:refname"]).split("\n"), ["v1.0.0"]);
         } finally {
             versionMismatch.cleanup();
         }
@@ -1179,10 +1210,10 @@ async function main() {
             incompleteFiles.commit("feat: add first feature");
             incompleteFiles.commit("fix: resolve the bug");
             const target = incompleteFiles.git(["rev-parse", "HEAD"]);
-            incompleteFiles.commit("chore(release): 4.1.0 [skip ci]", {
+            incompleteFiles.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
                 "gradle.properties": readFile(incompleteFiles.work, "gradle.properties").replace(
                     /^VERSION_NAME=.*$/m,
-                    "VERSION_NAME=4.1.0"
+                    `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`
                 ),
             });
             incompleteFiles.git(["push", "-q", "origin", "main"]);
@@ -1193,13 +1224,13 @@ async function main() {
                 RELEASE_TARGET_SHA: target,
                 RELEASE_MAIN_TIP: releaseCommit,
                 RELEASE_CHECKOUT_SHA: releaseCommit,
-                RELEASE_VERSION: "4.1.0",
+                RELEASE_VERSION: FIXTURE_FIRST_RELEASE_VERSION,
             });
             assert.notEqual(result.status, 0, "incomplete release files must fail recovery");
             assert.equal(incompleteFiles.git(["rev-parse", "HEAD"]), releaseCommit);
             assert.equal(incompleteFiles.git(["status", "--porcelain"]), "");
             assert.equal(readFile(incompleteFiles.work, "CHANGELOG.md"), changelogBefore);
-            assert.deepEqual(incompleteFiles.git(["tag", "--sort=-v:refname"]).split("\n"), ["v4.0.0"]);
+            assert.deepEqual(incompleteFiles.git(["tag", "--sort=-v:refname"]).split("\n"), ["v1.0.0"]);
         } finally {
             incompleteFiles.cleanup();
         }
@@ -1209,10 +1240,10 @@ async function main() {
             existingTag.commit("feat: add first feature");
             existingTag.commit("fix: resolve the bug");
             const target = existingTag.git(["rev-parse", "HEAD"]);
-            existingTag.commit("chore(release): 4.1.0 [skip ci]", {
+            existingTag.commit(`chore(release): ${FIXTURE_FIRST_RELEASE_VERSION} [skip ci]`, {
                 "gradle.properties": readFile(existingTag.work, "gradle.properties").replace(
                     /^VERSION_NAME=.*$/m,
-                    "VERSION_NAME=4.1.0"
+                    `VERSION_NAME=${FIXTURE_FIRST_RELEASE_VERSION}`
                 ),
             });
             existingTag.git(["push", "-q", "origin", "main"]);
@@ -1221,22 +1252,22 @@ async function main() {
             // or overwritten. Put the tag on an earlier commit so semantic-release still
             // calculates a release and reaches the recovery guard.
             const tagTarget = existingTag.git(["rev-parse", "HEAD^^"]);
-            existingTag.git(["tag", "v4.1.0", tagTarget]);
-            existingTag.git(["push", "-q", "origin", "refs/tags/v4.1.0"]);
+            existingTag.git(["tag", `v${FIXTURE_FIRST_RELEASE_VERSION}`, tagTarget]);
+            existingTag.git(["push", "-q", "origin", "refs/tags/v1.1.0"]);
             const changelogBefore = readFile(existingTag.work, "CHANGELOG.md");
             const result = existingTag.release({
                 RELEASE_MODE: "recovery",
                 RELEASE_TARGET_SHA: target,
                 RELEASE_MAIN_TIP: releaseCommit,
                 RELEASE_CHECKOUT_SHA: releaseCommit,
-                RELEASE_VERSION: "4.1.0",
+                RELEASE_VERSION: FIXTURE_FIRST_RELEASE_VERSION,
             });
             assert.notEqual(result.status, 0, "recovery must reject an existing tag");
             assert.match(`${result.stdout}\n${result.stderr}`, /tag|exists|release/i);
             assert.equal(existingTag.git(["rev-parse", "HEAD"]), releaseCommit);
             assert.equal(existingTag.git(["status", "--porcelain"]), "");
             assert.equal(readFile(existingTag.work, "CHANGELOG.md"), changelogBefore);
-            assert.equal(existingTag.git(["rev-parse", "v4.1.0"]), tagTarget);
+            assert.equal(existingTag.git(["rev-parse", `v${FIXTURE_FIRST_RELEASE_VERSION}`]), tagTarget);
         } finally {
             existingTag.cleanup();
         }
