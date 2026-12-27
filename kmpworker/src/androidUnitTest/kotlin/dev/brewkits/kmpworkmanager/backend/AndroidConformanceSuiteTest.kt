@@ -45,6 +45,11 @@ import org.robolectric.shadows.ShadowAlarmManager
  * native engine stays in the platform-specific test beside it
  * ([AndroidBackendConformanceTest]).
  *
+ * The integration of the published reusable suite with the Android backend is therefore
+ * **NOT_COVERED**, and the minimal architectural decision it needs is tracked in issue #94
+ * (https://github.com/gazon1/kmpworkmanager/issues/94). This test does not fake a backend and
+ * does not change the public SPI: it reports the gap instead of hiding it.
+ *
  * What this test adds on top of the platform-specific one is the shared part: the published
  * capability catalog decides which group belongs to which capability, and the published report
  * format says - for every capability the Android backend advertises - whether that guarantee

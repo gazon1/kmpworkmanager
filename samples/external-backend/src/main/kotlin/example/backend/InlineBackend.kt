@@ -115,10 +115,36 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
     /** Whether the backend is closed. Guarded by [lock]. */
     private var closed: Boolean = false
 
+    init {
+        // The job of the backend is the life of the backend: when it ends - because the
+        // caller cancelled the scope the backend belongs to, or because the backend was
+        // closed - the state of the backend is released and every waiter is woken up. The
+        // cleanup runs in the thread that ends the job, never in the cancelled scope.
+        backendJob.invokeOnCompletion {
+            var released: List<CompletableDeferred<Unit>> = emptyList()
+            synchronized(lock) {
+                released = tasks.values.mapNotNull { it.slotFree }
+                tasks.clear()
+                host = null
+                closed = true
+            }
+            released.forEach { it.complete(Unit) }
+        }
+    }
+
+    /**
+     * Whether the backend accepts work.
+     *
+     * A backend is ready when it is not closed, when its own job is still alive - the scope
+     * of the caller is the parent of that job, and the cancellation of that scope ends the
+     * backend - and when it has a host that runs its workers. Guarded by [lock].
+     */
+    private fun isReady(): Boolean = !closed && backendJob.isActive && host != null
+
     override fun start(context: BackendContext) {
         synchronized(lock) {
             // A backend that is already closed stays closed: it accepts no work any more.
-            if (!closed) host = context.executionHost
+            if (!closed && backendJob.isActive) host = context.executionHost
         }
     }
 
@@ -138,9 +164,12 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
             // close that wins the race refuses the registration, and a registration that
             // wins the race is a registration the backend really owns.
             val executionHost = host
-            if (executionHost == null || closed) {
+            if (executionHost == null || !isReady()) {
                 return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
             }
+            // A task that was cancelled while its worker still runs keeps its state: the new
+            // registration waits for the same slot instead of running a second worker of the
+            // same task id next to the first one.
             val state = tasks.getOrPut(request.id) { TaskState() }
             // The sample always replaces: arming the same id again drops the previous run
             // and the follow-up that was reserved for it. The execution that is running keeps
@@ -194,7 +223,7 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
             // a receipt of [RunNowDisposition.STARTED] always names an execution the backend
             // really accepted.
             val executionHost = host
-            if (executionHost == null || closed) {
+            if (executionHost == null || !isReady()) {
                 return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
             }
             val state = tasks[request.id]
@@ -202,6 +231,23 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                     RejectionReason.UNKNOWN_TASK,
                     "No task registered with id '${request.id}'"
                 )
+            if (state.request == null) {
+                // The registration of the task was cancelled: the task is unknown to the
+                // backend now, although its worker may still be running.
+                return BackendResult.Rejected(
+                    RejectionReason.UNKNOWN_TASK,
+                    "The task '${request.id}' was cancelled"
+                )
+            }
+            val active = state.active
+            if (active != null && active.generation != state.generation) {
+                // The execution that runs belongs to an older registration: it cannot satisfy
+                // the request of the current one, and it must not reserve a follow-up for it.
+                return BackendResult.Rejected(
+                    RejectionReason.INVALID_REQUEST,
+                    "A previous registration is still running"
+                )
+            }
             val reserved = state.followUpId
             if (reserved != null) {
                 // The one pending follow-up of the task: the request joins it.
@@ -209,7 +255,6 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                     RunNowReceipt(request.id, RunNowDisposition.QUEUED, reserved)
                 )
             }
-            val active = state.active
             if (active != null) {
                 if (active.isImmediate) {
                     // An immediate execution is running: the request is coalesced into it.
@@ -227,6 +272,7 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
             // Nothing runs: the pending schedule is dropped and the work starts at once.
             val executionId = newExecutionId(request.id)
             val registered = state.request!!
+            val generation = state.generation
             dropped = state.scheduledJob
             // The pending schedule is dropped: the coroutine of the old registration must
             // not run the request of a registration that is not the current one any more.
@@ -244,7 +290,12 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                     completeExecution(executionHost, request.id, executionId)
                 }
             }
-            state.active = ActiveExecution(executionId, isImmediate = true, job = job)
+            // A job that is cancelled before its body runs never reaches the finally block:
+            // the completion handler releases the slot of the task in that case too. The
+            // handling of a completion is idempotent, so the finally block and the handler
+            // never finish one execution twice.
+            job.invokeOnCompletion { completeExecution(executionHost, request.id, executionId) }
+            state.active = ActiveExecution(executionId, generation, isImmediate = true, job = job)
             state.slotFree = CompletableDeferred()
             execution = job
             BackendResult.Success(RunNowReceipt(request.id, RunNowDisposition.STARTED, executionId))
@@ -259,20 +310,30 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
     override fun cancel(id: String): BackendResult<Unit> {
         var scheduled: Job? = null
         var running: Job? = null
-        var released: CompletableDeferred<Unit>? = null
         synchronized(lock) {
-            val state = tasks.remove(id)
-            // The registration is gone: the follow-up of the task is gone with it, and the
-            // execution that runs is cancelled on a best-effort basis.
-            scheduled = state?.scheduledJob
-            running = state?.active?.job
-            released = state?.slotFree
+            val state = tasks[id] ?: return BackendResult.Success(Unit)
+            // The registration of the task is invalidated: the follow-up that was reserved
+            // for it is gone with it, and a run-now for the task is unknown from now on.
+            state.request = null
+            state.followUpId = null
+            state.generation += 1
+            scheduled = state.scheduledJob
+            state.scheduledJob = null
+            running = state.active?.job
+            if (state.active == null) {
+                // Nothing runs: the state of the task is gone for good.
+                tasks.remove(id)
+            }
+            // A worker that still runs owns the slot of the task until it has physically
+            // exited: the state of the task stays as a tombstone until then, and a
+            // registration that arrives in the meantime waits for the same slot.
         }
         // The jobs are cancelled outside of the lock: a cancelled coroutine may resume on this
         // thread and would deadlock on the lock.
+        // The slot of the task is *not* released here: the request to cancel a worker is not
+        // the proof that the worker has exited.
         scheduled?.cancel()
         running?.cancel()
-        released?.complete(Unit)
         return BackendResult.Success(Unit)
     }
 
@@ -307,7 +368,12 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
      * run-now may reserve.
      */
     private class TaskState {
-        /** The registration of the task: the worker it runs and its payload. */
+        /**
+         * The registration of the task: the worker it runs and its payload.
+         *
+         * `null` means that the registration is not valid any more - the task was cancelled -
+         * while the state itself may still exist as the tombstone of a worker that runs.
+         */
         var request: BackendTaskRequest? = null
 
         /** The generation of the registration. Every new registration gets a new one. */
@@ -332,6 +398,8 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
     /** The execution that owns the slot of a task while it runs. */
     private class ActiveExecution(
         val executionId: ExecutionId,
+        /** The generation of the registration this execution belongs to. */
+        val generation: Long,
         val isImmediate: Boolean,
         val job: Job?
     )
@@ -371,6 +439,7 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                     val id = newExecutionId(request.id)
                     state.active = ActiveExecution(
                         id,
+                        generation,
                         isImmediate = false,
                         job = scheduledJob
                     )
@@ -385,6 +454,12 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                 val signal = waitFor ?: return
                 signal.await()
                 continue
+            }
+            // The completion of the job releases the slot of the task even when the body of
+            // the coroutine never runs. The handling of a completion is idempotent, so the
+            // finally block and the handler never finish one execution twice.
+            scheduledJob?.invokeOnCompletion {
+                completeExecution(executionHost, request.id, id)
             }
             try {
                 executionHost.execute(
@@ -409,7 +484,7 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
      * An execution that no longer owns the task does not touch its state: the state of a
      * newer registration - and of a newer execution - stays untouched.
      */
-    private suspend fun completeExecution(
+    private fun completeExecution(
         executionHost: BackendExecutionHost,
         taskId: String,
         executionId: ExecutionId
@@ -424,7 +499,7 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
             released = state.slotFree
             state.slotFree = null
             val reserved = state.followUpId
-            if (reserved != null) {
+            if (reserved != null && state.request != null) {
                 // The follow-up takes the slot of the execution that is over: it is the
                 // running immediate execution of the task now.
                 val registered = state.request!!
@@ -438,9 +513,17 @@ class InlineBackend(scope: CoroutineScope? = null) : PlatformBackend {
                         completeExecution(executionHost, taskId, reserved)
                     }
                 }
-                state.active = ActiveExecution(reserved, isImmediate = true, job = job)
+                job.invokeOnCompletion { completeExecution(executionHost, taskId, reserved) }
+                state.active = ActiveExecution(reserved, state.generation, isImmediate = true, job = job)
                 state.slotFree = CompletableDeferred()
                 followUp = job
+            } else {
+                state.followUpId = null
+                if (state.request == null) {
+                    // The task was cancelled and nobody registered it again: the tombstone of
+                    // the task is gone with the execution that owned the slot.
+                    tasks.remove(taskId)
+                }
             }
         }
         // Outside of the lock: the run that waits for the slot may take it now, and the

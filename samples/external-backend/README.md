@@ -107,12 +107,17 @@ staging step:
 - **Lifecycle and scheduling:** the readiness check of an operation and the acceptance of that
   operation are one atomic step, so a close either refuses the operation
   (`Rejected(BACKEND_NOT_READY)`) or the operation is really accepted - a `STARTED` receipt always
-  names an execution the backend accepted. Every registration carries a generation: a scheduled run
-  of a replaced registration finds the newer registration and returns without running anything,
-  and the completion of an older execution never touches the state of a newer one. A cancellation
-  request is not the proof that the worker exited - the slot of a task stays busy until the worker
-  has physically exited, so two executions of one task never run at the same time and a follow-up
-  starts only after the previous worker exited.
+  names an execution the backend accepted. A backend whose caller scope was cancelled is not
+  ready any more: it refuses new work instead of handing out receipts for work that will never
+  run. Every registration carries a generation: a scheduled run of a replaced registration finds
+  the newer registration and returns without running anything, and the completion of an older
+  execution never touches the state of a newer one. An execution belongs to the generation it
+  was started for, so a `runNow` of the current registration is never coalesced into or queued
+  behind the execution of an older one - it is refused with `Rejected(INVALID_REQUEST)` and it
+  reserves no follow-up. A cancellation request is not the proof that the worker exited: it
+  invalidates the registration (a later `runNow` of that task does not know it any more), but the
+  slot of the task stays busy until the worker has physically exited, so two executions of one
+  task never run at the same time and a follow-up starts only after the previous worker exited.
 - **Durability:** none. The sample is in-process only: a task does not survive the process. The
   durable JVM profile does not exist yet and is deliberately not simulated here.
 
@@ -123,7 +128,7 @@ staging step:
 | [InlineBackendTest.kt](src/test/kotlin/example/backend/InlineBackendTest.kt) | the consumer | Enqueue and worker execution, result visibility, cancellation before and while running, explicit unsupported results, startup failure, close idempotency and caller-scope ownership, worker progress. |
 | [InlineBackendConformanceTest.kt](src/test/kotlin/example/backend/InlineBackendConformanceTest.kt) | the consumer | Runs the **published** conformance suite against `InlineBackend`. The consumer writes a subclass and nothing else; the test classes come from `dev.brewkits:kmpworkmanager-testing`. |
 | [InlineBackendRunNowTest.kt](src/test/kotlin/example/backend/InlineBackendRunNowTest.kt) | the consumer | The run-now contract of the SPI, driven through the public operations of the runtime: an unknown task, a pending schedule that is replaced by an immediate start, the coalescing into a running immediate execution, the one reserved follow-up of a running scheduled execution, the follow-up that starts only after the running worker exited, the follow-up of a cancelled task, and the concurrent run-nows that share one execution. Every wait is a signal of the worker, never a delay. |
-| [InlineBackendLifecycleTest.kt](src/test/kotlin/example/backend/InlineBackendLifecycleTest.kt) | the consumer | The lifecycle and the scheduling races of the backend: the operations that arrive after a close and the operations that race it, the consistency of a backend whose close won the race, a replaced registration that must never run its request, and a registration that replaces a running task whose worker ignores the cancellation. Every wait is a signal of the worker or of the run itself, never a delay. |
+| [InlineBackendLifecycleTest.kt](src/test/kotlin/example/backend/InlineBackendLifecycleTest.kt) | the consumer | The lifecycle and the scheduling races of the backend: the operations that arrive after a close and the operations that race it, the consistency of a backend whose close won the race, a replaced registration that must never run its request, a registration that replaces a running task whose worker ignores the cancellation, a cancelled task that keeps its slot until its worker exited, a `runNow` that must not join the execution of an older registration, a backend whose caller scope was cancelled and an execution that is cancelled before it starts. Every wait is a signal of the worker or of the run itself - the virtual time of the test scheduler, never a delay. |
 
 The conformance report prints the backend identity, the declared capability set and one line per
 test group: passed, failed, skipped (with the capability that is missing) or not covered. A

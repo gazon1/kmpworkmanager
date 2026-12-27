@@ -9,6 +9,7 @@ import dev.brewkits.kmpworkmanager.backend.BackendRunNowRequest
 import dev.brewkits.kmpworkmanager.backend.BackendRuntime
 import dev.brewkits.kmpworkmanager.backend.BackendTaskRequest
 import dev.brewkits.kmpworkmanager.backend.RejectionReason
+import dev.brewkits.kmpworkmanager.backend.RunNowDisposition
 import dev.brewkits.kmpworkmanager.backend.RunNowReceipt
 import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.Worker
@@ -17,23 +18,23 @@ import dev.brewkits.kmpworkmanager.background.domain.WorkerFactory
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -51,37 +52,6 @@ import kotlin.test.assertTrue
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class InlineBackendLifecycleTest {
-
-    /**
-     * A dispatcher that runs a task only when the test says so.
-     *
-     * It is the way to hold a coroutine between two of its steps: a coroutine that was
-     * resumed - its trigger elapsed - waits in the queue of the dispatcher until the test
-     * runs it. That is the window in which a registration is replaced.
-     */
-    private class ManualDispatcher : CoroutineDispatcher() {
-        private val lock = Any()
-        private val queue = ArrayDeque<Runnable>()
-        private var signal: CountDownLatch = CountDownLatch(0)
-
-        override fun dispatch(context: CoroutineContext, block: Runnable) {
-            synchronized(lock) {
-                queue.addLast(block)
-                signal.countDown()
-            }
-        }
-
-        /** Arms the signal that is counted down when the next task is dispatched. */
-        fun arm(): CountDownLatch = synchronized(lock) {
-            CountDownLatch(1).also { signal = it }
-        }
-
-        /** Runs the next task of the queue, if there is one. */
-        fun runNext() {
-            val task = synchronized(lock) { queue.removeFirstOrNull() } ?: return
-            task.run()
-        }
-    }
 
     /** The worker of the lifecycle tests: it reports every run it starts. */
     private class ReportingWorker(private val runs: Channel<String>) : Worker {
@@ -238,39 +208,29 @@ class InlineBackendLifecycleTest {
     fun `a replaced registration never runs the request of the older registration`() = runTest {
         val executed = Collections.synchronizedList(mutableListOf<String>())
         val runs = Channel<String>(Channel.UNLIMITED)
-        val dispatcher = ManualDispatcher()
-        // The backend runs on the manual dispatcher: the test decides when the runs of the
-        // backend happen. The host answers directly, so the run of a worker is observed in the
-        // very step that starts it.
-        val backend = InlineBackend(CoroutineScope(Job() + dispatcher))
+        val backend = InlineBackend(backgroundScope)
         backend.start(recordingContext(executed, runs))
         try {
             // The first registration waits for its trigger.
-            runBlocking {
-                backend.enqueue(
-                    BackendTaskRequest("replaced", TaskTrigger.OneTime(100), "Echo", "old")
-                )
-            }
-            dispatcher.runNext()
-            // The trigger of the first registration elapses: its run is resumed and waits in
-            // the queue of the dispatcher. It has not entered the state machine yet.
-            val resumed = dispatcher.arm()
-            assertTrue(
-                resumed.await(10, TimeUnit.SECONDS),
-                "the trigger of the first registration did not elapse"
+            backend.enqueue(
+                BackendTaskRequest("replaced", TaskTrigger.OneTime(100), "Echo", "old")
             )
+            // The scheduler of the test runs the backend: the run of the first registration
+            // waits for its trigger.
+            runCurrent()
+            // The virtual time reaches the moment the trigger elapses. The run of the older
+            // registration is resumed, but it did not enter the state machine yet: the
+            // scheduler runs it only when the test says so.
+            advanceTimeBy(100)
 
             // A second registration replaces the first one.
-            runBlocking {
-                backend.enqueue(
-                    BackendTaskRequest("replaced", TaskTrigger.OneTime(0), "Echo", "new")
-                )
-            }
-            // The resumed run of the older registration runs now: it belongs to a registration
-            // that is not the current one any more and must not run its request.
-            dispatcher.runNext()
-            // The run of the current registration runs now.
-            dispatcher.runNext()
+            backend.enqueue(
+                BackendTaskRequest("replaced", TaskTrigger.OneTime(0), "Echo", "new")
+            )
+            // The queued work runs now: the run of the older registration belongs to a
+            // registration that is not the current one any more and must not run its request,
+            // while the run of the current registration runs its own request exactly once.
+            runCurrent()
 
             assertEquals(
                 listOf("new"),
@@ -340,6 +300,211 @@ class InlineBackendLifecycleTest {
             runCatching { runtime.close() }
         }
     }
+
+    @Test
+    fun `a cancelled task keeps its slot until the worker has physically exited`() = runTest {
+        val runs = Channel<String>(Channel.UNLIMITED)
+        val release = CompletableDeferred<Unit>()
+        val active = AtomicInteger(0)
+        val peak = AtomicInteger(0)
+        val runtime = BackendRuntime.create(
+            InlineBackend(backgroundScope),
+            factoryOf("Echo" to StubbornWorker(runs, release, active, peak))
+        )
+        try {
+            runtime.operations.enqueue(
+                BackendTaskRequest("stubborn", TaskTrigger.OneTime(0), "Echo", "first")
+            )
+            // The scheduler of the test runs the backend: the worker of the first registration
+            // starts in this step and stays alive until the test releases it.
+            runCurrent()
+            assertEquals(
+                "first",
+                runs.tryReceive().getOrNull(),
+                "the first worker did not start"
+            )
+
+            // The task is cancelled: its registration is gone, but its worker still runs. The
+            // request to cancel a worker is not the proof that the worker exited.
+            assertEquals(BackendResult.Success(Unit), runtime.operations.cancel("stubborn"))
+            // The registration of the task is gone: a run-now of it does not know the task.
+            val refused = runtime.operations.runNow(BackendRunNowRequest("stubborn"))
+            assertEquals(
+                RejectionReason.UNKNOWN_TASK,
+                assertIs<BackendResult.Rejected>(refused).reason,
+                "a run-now of a cancelled task must not find the task"
+            )
+
+            // The task is registered again while the worker of the cancelled registration
+            // still runs: the new registration waits for the same slot.
+            runtime.operations.enqueue(
+                BackendTaskRequest("stubborn", TaskTrigger.OneTime(0), "Echo", "second")
+            )
+            runCurrent()
+            assertNull(
+                runs.tryReceive().getOrNull(),
+                "the second worker of the task started while the first one was still running"
+            )
+            assertEquals(1, peak.get(), "two workers of one task ran at the same time")
+
+            // The worker of the cancelled registration exits: now the new registration may run.
+            release.complete(Unit)
+            runCurrent()
+            assertEquals(
+                "second",
+                runs.tryReceive().getOrNull(),
+                "the worker of the new registration did not start"
+            )
+            assertEquals(1, peak.get(), "two workers of one task ran at the same time")
+        } finally {
+            release.complete(Unit)
+            runCatching { runtime.close() }
+        }
+    }
+
+    @Test
+    fun `a run-now of a replaced registration does not join the execution of the older one`() =
+        runTest {
+            val runs = Channel<String>(Channel.UNLIMITED)
+            val release = CompletableDeferred<Unit>()
+            val active = AtomicInteger(0)
+            val peak = AtomicInteger(0)
+            val runtime = BackendRuntime.create(
+                InlineBackend(backgroundScope),
+                factoryOf("Echo" to StubbornWorker(runs, release, active, peak))
+            )
+            try {
+                runtime.operations.enqueue(
+                    BackendTaskRequest("stale", TaskTrigger.OneTime(0), "Echo", "first")
+                )
+                runCurrent()
+                assertEquals(
+                    "first",
+                    runs.tryReceive().getOrNull(),
+                    "the worker of the older registration did not start"
+                )
+
+                // The registration is replaced while the worker of the older one still runs.
+                runtime.operations.enqueue(
+                    BackendTaskRequest("stale", TaskTrigger.OneTime(0), "Echo", "second")
+                )
+
+                // The run-now of the new registration must not join the execution of the older
+                // one: that execution belongs to a registration that is not current any more.
+                val refused = runtime.operations.runNow(BackendRunNowRequest("stale"))
+                val rejected = assertIs<BackendResult.Rejected>(refused)
+                assertEquals(
+                    RejectionReason.INVALID_REQUEST,
+                    rejected.reason,
+                    "a run-now must not join the execution of an older registration"
+                )
+                runCurrent()
+                assertNull(
+                    runs.tryReceive().getOrNull(),
+                    "the second worker of the task started while the first one was still running"
+                )
+                assertEquals(1, peak.get(), "two workers of one task ran at the same time")
+
+                // The worker of the older registration exits: the new registration runs its
+                // own worker - and nothing else: the refused request reserved no follow-up.
+                release.complete(Unit)
+                runCurrent()
+                assertEquals(
+                    "second",
+                    runs.tryReceive().getOrNull(),
+                    "the worker of the new registration did not start"
+                )
+                assertNull(
+                    runs.tryReceive().getOrNull(),
+                    "the refused request reserved a follow-up that ran a second worker"
+                )
+                assertEquals(1, peak.get(), "two workers of one task ran at the same time")
+            } finally {
+                release.complete(Unit)
+                runCatching { runtime.close() }
+            }
+        }
+
+    @Test
+    fun `a backend refuses the operations that arrive after the scope of the caller was cancelled`() =
+        runTest {
+            val callerJob = Job()
+            val backend = InlineBackend(
+                CoroutineScope(callerJob + StandardTestDispatcher(testScheduler))
+            )
+            backend.start(contextOf())
+            try {
+                backend.enqueue(
+                    BackendTaskRequest("task", TaskTrigger.OneTime(60_000), "Echo", null)
+                )
+
+                // The caller cancels its scope: the backend belongs to that scope and its work
+                // stops with it.
+                callerJob.cancel()
+
+                val enqueued = backend.enqueue(
+                    BackendTaskRequest("task", TaskTrigger.OneTime(0), "Echo", null)
+                )
+                assertEquals(
+                    BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY),
+                    enqueued,
+                    "a backend whose caller scope was cancelled must not accept a registration"
+                )
+                val started = backend.runNow(BackendRunNowRequest("task"))
+                assertEquals(
+                    BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY),
+                    started,
+                    "a backend whose caller scope was cancelled must not accept a run-now"
+                )
+            } finally {
+                runCatching { backend.close() }
+            }
+        }
+
+    @Test
+    fun `an execution that is cancelled before it starts leaves no worker and no stuck slot`() =
+        runTest {
+            val executed = Collections.synchronizedList(mutableListOf<String>())
+            val runs = Channel<String>(Channel.UNLIMITED)
+            val backend = InlineBackend(
+                CoroutineScope(Job() + StandardTestDispatcher(testScheduler))
+            )
+            backend.start(recordingContext(executed, runs))
+            try {
+                backend.enqueue(
+                    BackendTaskRequest("lazy", TaskTrigger.OneTime(60_000), "Echo", "old")
+                )
+                val receipt = backend.runNow(BackendRunNowRequest("lazy"))
+                assertEquals(
+                    RunNowDisposition.STARTED,
+                    assertIs<BackendResult.Success<RunNowReceipt>>(receipt).value.disposition
+                )
+
+                // The execution is cancelled before the body of its coroutine runs: the worker
+                // never starts, and the slot of the task must not stay reserved for good.
+                backend.cancel("lazy")
+                runCurrent()
+                assertEquals(
+                    emptyList(),
+                    executed.toList(),
+                    "the worker of a cancelled execution must not run"
+                )
+
+                // The task is registered again: the slot of the cancelled execution was
+                // released, so the new registration runs its own worker.
+                backend.enqueue(
+                    BackendTaskRequest("lazy", TaskTrigger.OneTime(0), "Echo", "new")
+                )
+                runCurrent()
+                assertEquals(
+                    listOf("new"),
+                    executed.toList(),
+                    "the new registration did not run its worker"
+                )
+            } finally {
+                runCatching { backend.close() }
+            }
+        }
 
     private companion object {
         /** The number of threads that race the close. */

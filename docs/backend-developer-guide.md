@@ -116,7 +116,7 @@ The backend never calls a worker by itself. It asks Core to do it, through the
     override fun start(context: BackendContext) {
         synchronized(lock) {
             // A backend that is already closed stays closed: it accepts no work any more.
-            if (!closed) host = context.executionHost
+            if (!closed && backendJob.isActive) host = context.executionHost
         }
     }
 ```
@@ -251,10 +251,19 @@ effort, because a delayed run depends on the process staying alive.
     /** Whether the backend is closed. Guarded by [lock]. */
     private var closed: Boolean = false
 
+    /**
+     * Whether the backend accepts work.
+     *
+     * A backend is ready when it is not closed, when its own job is still alive - the scope
+     * of the caller is the parent of that job, and the cancellation of that scope ends the
+     * backend - and when it has a host that runs its workers. Guarded by [lock].
+     */
+    private fun isReady(): Boolean = !closed && backendJob.isActive && host != null
+
     override fun start(context: BackendContext) {
         synchronized(lock) {
             // A backend that is already closed stays closed: it accepts no work any more.
-            if (!closed) host = context.executionHost
+            if (!closed && backendJob.isActive) host = context.executionHost
         }
     }
 ```
@@ -273,6 +282,12 @@ written under it only. The readiness check of an operation and the acceptance of
 operation are therefore one atomic step - an operation that is accepted before the close is
 really accepted, and an operation that arrives after the close finds the closed state and is
 refused.
+
+The readiness of a backend is **three** conditions, not one: it is not closed, its own job is
+still alive and it has a host. The second condition matters because the backend job is a child
+of the caller job: when the caller cancels its scope, the backend stops with it and must not
+accept work any more - a backend that keeps accepting registrations after its scope was
+cancelled hands out receipts for work that will never run.
 
 ### 3.3 Enqueue, dispatch the worker, answer explicitly
 
@@ -295,7 +310,7 @@ refused.
             // close that wins the race refuses the registration, and a registration that
             // wins the race is a registration the backend really owns.
             val executionHost = host
-            if (executionHost == null || closed) {
+            if (executionHost == null || !isReady()) {
                 return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
             }
             val state = tasks.getOrPut(request.id) { TaskState() }
@@ -353,20 +368,30 @@ Five rules are visible here:
     override fun cancel(id: String): BackendResult<Unit> {
         var scheduled: Job? = null
         var running: Job? = null
-        var released: CompletableDeferred<Unit>? = null
         synchronized(lock) {
-            val state = tasks.remove(id)
-            // The registration is gone: the follow-up of the task is gone with it, and the
-            // execution that runs is cancelled on a best-effort basis.
-            scheduled = state?.scheduledJob
-            running = state?.active?.job
-            released = state?.slotFree
+            val state = tasks[id] ?: return BackendResult.Success(Unit)
+            // The registration of the task is invalidated: the follow-up that was reserved
+            // for it is gone with it, and a run-now for the task is unknown from now on.
+            state.request = null
+            state.followUpId = null
+            state.generation += 1
+            scheduled = state.scheduledJob
+            state.scheduledJob = null
+            running = state.active?.job
+            if (state.active == null) {
+                // Nothing runs: the state of the task is gone for good.
+                tasks.remove(id)
+            }
+            // A worker that still runs owns the slot of the task until it has physically
+            // exited: the state of the task stays as a tombstone until then, and a
+            // registration that arrives in the meantime waits for the same slot.
         }
         // The jobs are cancelled outside of the lock: a cancelled coroutine may resume on this
         // thread and would deadlock on the lock.
+        // The slot of the task is *not* released here: the request to cancel a worker is not
+        // the proof that the worker has exited.
         scheduled?.cancel()
         running?.cancel()
-        released?.complete(Unit)
         return BackendResult.Success(Unit)
     }
 
@@ -401,6 +426,15 @@ refuses every operation and no registration of the backend is left behind. The j
 cancelled outside of the lock - a cancelled coroutine may resume on the thread that cancelled
 it, and it would deadlock on the lock that thread already holds.
 
+The cancellation of a task and the exit of its worker are two different events, and a backend
+must not confuse them. `cancel(id)` invalidates the *registration*: the request is dropped, the
+reserved follow-up is dropped and a later `runNow` of that task does not know the task any
+more. The *slot* of the task - the guarantee that at most one worker of one task id runs at a
+time - stays with the worker that still runs: a worker that ignores its cancellation is still
+running, and a registration that arrives in the meantime waits for the same slot instead of
+starting a second worker of the same task id. The state of such a task is a tombstone: it
+exists as long as the worker runs, and it is gone with the execution that owned the slot.
+
 ### 3.5 Start a registered task right now
 
 *Executable excerpt - `samples/external-backend/src/main/kotlin/example/backend/InlineBackend.kt`.*
@@ -414,7 +448,7 @@ it, and it would deadlock on the lock that thread already holds.
             // a receipt of [RunNowDisposition.STARTED] always names an execution the backend
             // really accepted.
             val executionHost = host
-            if (executionHost == null || closed) {
+            if (executionHost == null || !isReady()) {
                 return BackendResult.Rejected(RejectionReason.BACKEND_NOT_READY)
             }
             val state = tasks[request.id]
@@ -422,6 +456,23 @@ it, and it would deadlock on the lock that thread already holds.
                     RejectionReason.UNKNOWN_TASK,
                     "No task registered with id '${request.id}'"
                 )
+            if (state.request == null) {
+                // The registration of the task was cancelled: the task is unknown to the
+                // backend now, although its worker may still be running.
+                return BackendResult.Rejected(
+                    RejectionReason.UNKNOWN_TASK,
+                    "The task '${request.id}' was cancelled"
+                )
+            }
+            val active = state.active
+            if (active != null && active.generation != state.generation) {
+                // The execution that runs belongs to an older registration: it cannot satisfy
+                // the request of the current one, and it must not reserve a follow-up for it.
+                return BackendResult.Rejected(
+                    RejectionReason.INVALID_REQUEST,
+                    "A previous registration is still running"
+                )
+            }
             val reserved = state.followUpId
             if (reserved != null) {
                 // The one pending follow-up of the task: the request joins it.
@@ -429,7 +480,6 @@ it, and it would deadlock on the lock that thread already holds.
                     RunNowReceipt(request.id, RunNowDisposition.QUEUED, reserved)
                 )
             }
-            val active = state.active
             if (active != null) {
                 if (active.isImmediate) {
                     // An immediate execution is running: the request is coalesced into it.
@@ -447,6 +497,7 @@ it, and it would deadlock on the lock that thread already holds.
             // Nothing runs: the pending schedule is dropped and the work starts at once.
             val executionId = newExecutionId(request.id)
             val registered = state.request!!
+            val generation = state.generation
             dropped = state.scheduledJob
             // The pending schedule is dropped: the coroutine of the old registration must
             // not run the request of a registration that is not the current one any more.
@@ -464,7 +515,12 @@ it, and it would deadlock on the lock that thread already holds.
                     completeExecution(executionHost, request.id, executionId)
                 }
             }
-            state.active = ActiveExecution(executionId, isImmediate = true, job = job)
+            // A job that is cancelled before its body runs never reaches the finally block:
+            // the completion handler releases the slot of the task in that case too. The
+            // handling of a completion is idempotent, so the finally block and the handler
+            // never finish one execution twice.
+            job.invokeOnCompletion { completeExecution(executionHost, request.id, executionId) }
+            state.active = ActiveExecution(executionId, generation, isImmediate = true, job = job)
             state.slotFree = CompletableDeferred()
             execution = job
             BackendResult.Success(RunNowReceipt(request.id, RunNowDisposition.STARTED, executionId))
@@ -484,6 +540,8 @@ backend, and it has five outcomes:
 | The state of the task | The receipt |
 | --- | --- |
 | The task was never registered | `Rejected(UNKNOWN_TASK)` |
+| The task was cancelled | `Rejected(UNKNOWN_TASK)` - the registration is gone even if its worker still runs |
+| The running execution belongs to an older registration | `Rejected(INVALID_REQUEST)` - an execution of a previous registration never satisfies the request of the current one |
 | Only a scheduled run is waiting for its trigger | The waiting run is dropped, the work starts at once - `STARTED` |
 | An *immediate* execution is running | No second execution starts - `COALESCED` with the identity of that execution |
 | A *scheduled* execution is running | The one pending follow-up of the task is reserved - `QUEUED` |
@@ -503,6 +561,14 @@ running execution has physically exited, so two executions of one task never run
 time, and the backlog of a task never grows beyond one follow-up. A backend that coalesces a
 request into a running *scheduled* execution instead of reserving the follow-up loses that
 request: the work would never run.
+
+Every execution belongs to the generation of the registration it started for. A registration
+that replaces an older one does not inherit its execution: the request of the new registration
+is neither coalesced into the execution of the older one nor queued behind it - that
+execution belongs to a registration that is not current any more, and it cannot satisfy the
+request of the current one. Such a request is refused with
+`BackendResult.Rejected(RejectionReason.INVALID_REQUEST)` and it reserves no follow-up: the
+current registration runs its own work when the slot of the task becomes free.
 
 The sample is in-process, so it has no follow-up of its own beyond the one it reserves here -
 but the rule is the rule: it reserves the follow-up, it joins it, and it starts it only after
