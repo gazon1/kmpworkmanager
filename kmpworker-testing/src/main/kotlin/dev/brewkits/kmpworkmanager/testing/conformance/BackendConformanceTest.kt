@@ -701,6 +701,11 @@ abstract class BackendConformanceTest {
                     fixture.gate.release()
                     fixture.gate.awaitSecondStart()
                     assertEquals(2, fixture.gate.startCount())
+                    assertEquals(
+                        1,
+                        fixture.gate.maxActive(),
+                        "the follow-up ran next to the worker that was still running"
+                    )
                 } finally {
                     fixture.close()
                 }
@@ -1315,13 +1320,25 @@ private const val GATED_WORKER: String = "conformance.gated"
 private class ConformanceGate {
     private val lock = Any()
     private var starts = 0
+    private var active = 0
+    private var maxActive = 0
     private val firstStart = CompletableDeferred<Unit>()
     private val secondStart = CompletableDeferred<Unit>()
     private val released = CompletableDeferred<Unit>()
 
-    /** Records the start of a run of the parked worker. */
+    /**
+     * Records the start of a run of the parked worker.
+     *
+     * The worker is inside its work now: the number of the workers that run at the same
+     * time is what proves that two executions of one task never run together.
+     */
     fun onStart() {
-        val count = synchronized(lock) { starts += 1; starts }
+        val count = synchronized(lock) {
+            starts += 1
+            active += 1
+            if (active > maxActive) maxActive = active
+            starts
+        }
         if (count == 1) firstStart.complete(Unit) else secondStart.complete(Unit)
     }
 
@@ -1338,6 +1355,21 @@ private class ConformanceGate {
     /** How often the parked worker started. */
     fun startCount(): Int = synchronized(lock) { starts }
 
+    /**
+     * Records the exit of a run of the parked worker from its work.
+     *
+     * The exit is recorded in the `finally` of the worker, so it is seen when the worker
+     * returned, when it failed and when it was cancelled.
+     */
+    fun onExit() {
+        synchronized(lock) {
+            if (active > 0) active -= 1
+        }
+    }
+
+    /** The highest number of workers that were inside their work at the same time. */
+    fun maxActive(): Int = synchronized(lock) { maxActive }
+
     /** Waits until the parked worker started for the first time. */
     suspend fun awaitFirstStart() {
         firstStart.await()
@@ -1352,9 +1384,15 @@ private class ConformanceGate {
 /** The worker that parks at the gate until the suite releases it. */
 private class GatedWorker(private val gate: ConformanceGate) : Worker {
     override suspend fun doWork(input: String?, env: WorkerEnvironment): WorkerResult {
-        gate.onStart()
-        gate.awaitRelease()
-        return WorkerResult.Success("done")
+        try {
+            gate.onStart()
+            gate.awaitRelease()
+            return WorkerResult.Success("done")
+        } finally {
+            // The worker physically left its work - released, failed or cancelled. Only
+            // after this point a follow-up may start.
+            gate.onExit()
+        }
     }
 }
 

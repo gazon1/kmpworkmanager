@@ -51,6 +51,8 @@ class InlineBackendRunNowTest {
     private class ParkingGate {
         private val lock = Any()
         private var starts = 0
+        private var active = 0
+        private var maxActive = 0
         private val first = CompletableDeferred<Unit>()
         private val second = CompletableDeferred<Unit>()
         private val release = CompletableDeferred<Unit>()
@@ -58,7 +60,15 @@ class InlineBackendRunNowTest {
 
         /** Records the start of a run of the worker. */
         fun entered() {
-            val count = synchronized(lock) { starts += 1; starts }
+            val count = synchronized(lock) {
+                starts += 1
+                // The worker is inside its work now: the number of the workers that run at
+                // the same time is what proves that two executions of one task never run
+                // together.
+                active += 1
+                if (active > maxActive) maxActive = active
+                starts
+            }
             if (count == 1) first.complete(Unit) else second.complete(Unit)
         }
 
@@ -75,6 +85,21 @@ class InlineBackendRunNowTest {
         /** How often the worker started. */
         fun startCount(): Int = synchronized(lock) { starts }
 
+        /**
+         * Records the exit of a run of the worker from its work.
+         *
+         * The exit is recorded in the `finally` of the worker, so it is seen when the worker
+         * returned, when it failed and when it was cancelled.
+         */
+        fun leave() {
+            synchronized(lock) {
+                if (active > 0) active -= 1
+            }
+        }
+
+        /** The highest number of workers that were inside their work at the same time. */
+        fun maxActive(): Int = synchronized(lock) { maxActive }
+
         /** Waits until the worker started for the first time. */
         suspend fun awaitFirstStart() {
             first.await()
@@ -87,6 +112,7 @@ class InlineBackendRunNowTest {
 
         /** Records the exit of a run of the worker. */
         fun exited() {
+            leave()
             exit.complete(Unit)
         }
 
@@ -201,6 +227,11 @@ class InlineBackendRunNowTest {
             gate.release()
             gate.awaitSecondStart()
             assertEquals(2, gate.startCount())
+            assertEquals(
+                1,
+                gate.maxActive(),
+                "the follow-up ran next to the worker that was still running"
+            )
         } finally {
             runtime.close()
         }
