@@ -6,12 +6,17 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.testing.WorkManagerTestInitHelper
 import dev.brewkits.kmpworkmanager.KmpWorkManager
 import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
 import dev.brewkits.kmpworkmanager.background.domain.AndroidWorker
 import dev.brewkits.kmpworkmanager.background.domain.AndroidWorkerFactory
+import dev.brewkits.kmpworkmanager.background.domain.ExistingPolicy
+import dev.brewkits.kmpworkmanager.background.domain.ScheduleResult
+import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.background.domain.WorkerEnvironment
 import dev.brewkits.kmpworkmanager.background.domain.WorkerResult
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -20,8 +25,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlarmManager
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import kotlin.test.assertEquals
@@ -162,6 +169,69 @@ class ExactAlarmReconciliationTest {
     ) : ContextWrapper(base) {
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
             if (name == alarmPrefsName) preferences else super.getSharedPreferences(name, mode)
+    }
+
+    /**
+     * The shared preferences of the alarm store, with a pause in the read of the records
+     * and a log of the writes.
+     *
+     * The pause is the window the race of the KEEP policy needs: the scheduling request
+     * reads the records of the store and is held there, so a concurrent scheduling of the
+     * same id happens exactly between the question ("is there already an alarm for this
+     * id?") and the action ("save the metadata and arm the alarm"). The pause sits on the
+     * observed thread only, so the test itself is never blocked by it.
+     *
+     * The writes are logged so that a test can prove that a request did not touch the
+     * store at all - the observable difference between "kept the existing alarm" and
+     * "wrote its own alarm over it".
+     */
+    private inner class PausingReaderPreferences(
+        private val delegate: SharedPreferences,
+        private val pausedThread: () -> Thread?
+    ) : SharedPreferences by delegate {
+
+        private val reached = CountDownLatch(1)
+        private val resume = CountDownLatch(1)
+        private val pausedOnce = AtomicBoolean(false)
+        private val writes = Collections.synchronizedList(mutableListOf<String>())
+
+        override fun getAll(): Map<String, *> {
+            // The value is read first: the request has to see the state of the store as it
+            // was before the concurrent scheduling.
+            val snapshot = delegate.all
+            if (Thread.currentThread() === pausedThread() && pausedOnce.compareAndSet(false, true)) {
+                reached.countDown()
+                resume.await(30, TimeUnit.SECONDS)
+            }
+            return snapshot
+        }
+
+        override fun edit(): SharedPreferences.Editor = RecordingEditor(delegate.edit())
+
+        /** Waits until the observed thread has read the records and is paused. */
+        fun awaitPaused(timeoutMs: Long = 10_000): Boolean =
+            reached.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+        /** Lets the observed thread continue. */
+        fun resume() = resume.countDown()
+
+        /** The records that were written to the store, in the order of the writes. */
+        fun writtenRecords(): List<String> = writes.toList()
+
+        private inner class RecordingEditor(
+            private val delegate: SharedPreferences.Editor
+        ) : SharedPreferences.Editor by delegate {
+            override fun putString(key: String, value: String?): SharedPreferences.Editor {
+                if (key.startsWith(alarmKeyPrefix)) writes.add(value ?: "")
+                return delegate.putString(key, value)
+            }
+        }
+    }
+
+    /** A scheduler on the given context - the exact alarms need a WorkManager around. */
+    private fun newScheduler(ctx: Context): NativeTaskScheduler {
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        return NativeTaskScheduler(ctx)
     }
 
     /**
@@ -617,6 +687,331 @@ class ExactAlarmReconciliationTest {
             scheduledAlarms().none { it.triggerAtMs == overdue },
             "the overdue alarm must not be restored"
         )
+    }
+
+    // ---- the KEEP policy against a concurrent scheduling ------------------------------
+
+    /**
+     * A KEEP request must never take the alarm away from the task that owns it.
+     *
+     * The race: the KEEP request asks the store whether there is already an alarm for
+     * the id - and the answer was taken outside the critical section of the scheduling. A
+     * concurrent REPLACE request can slip into the window between that question and the
+     * action of the KEEP request: it saves its metadata and registers its PendingIntent,
+     * and the KEEP request - which saw nothing - then cancels that PendingIntent and
+     * overwrites that metadata. The KEEP request would have turned into a REPLACE, and
+     * the request that arrived second would have won.
+     *
+     * The window is deterministic: the shared preferences of the store pause the KEEP
+     * request in the read of the records, so the concurrent scheduling happens exactly in
+     * the window - and the test does not depend on the scheduling of the threads.
+     */
+    @Test
+    fun keepDoesNotOverwriteAnAlarmThatWasScheduledConcurrently() {
+        val id = "task-keep-race"
+        val keepAt = futureIn(hours = 1)
+        val replaceAt = futureIn(hours = 5)
+
+        val keeperThread = AtomicReference<Thread>()
+        val preferences = PausingReaderPreferences(
+            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE)
+        ) { keeperThread.get() }
+        val scheduler = newScheduler(PausingContext(context, preferences))
+
+        val keeperResult = AtomicReference<ScheduleResult>()
+        val keeperDone = CountDownLatch(1)
+        val keeper = Thread({
+            keeperResult.set(
+                runBlocking {
+                    scheduler.enqueue(
+                        id = id,
+                        trigger = TaskTrigger.Exact(atEpochMillis = keepAt),
+                        workerClassName = "com.example.KeepWorker",
+                        inputJson = "{\"keep\":1}",
+                        policy = ExistingPolicy.KEEP
+                    )
+                }
+            )
+            keeperDone.countDown()
+        }, "keeper")
+        keeperThread.set(keeper)
+
+        val replacerDone = CountDownLatch(1)
+        val replacer = Thread({
+            runBlocking {
+                scheduler.enqueue(
+                    id = id,
+                    trigger = TaskTrigger.Exact(atEpochMillis = replaceAt),
+                    workerClassName = "com.example.ReplaceWorker",
+                    inputJson = "{\"replace\":2}",
+                    policy = ExistingPolicy.REPLACE
+                )
+            }
+            replacerDone.countDown()
+        }, "replacer")
+
+        keeper.start()
+        assertTrue(
+            preferences.awaitPaused(),
+            "the KEEP request must reach the check of the existing alarm"
+        )
+
+        replacer.start()
+        // The concurrent request either finishes (the KEEP request does not hold the lock)
+        // or it waits for the lock of the KEEP request. It must never be lost.
+        awaitFinishedOrBlocked(replacer, replacerDone)
+
+        preferences.resume()
+
+        assertTrue(
+            keeperDone.await(30, TimeUnit.SECONDS),
+            "the KEEP request must finish - a test that passes because a thread hung is worthless"
+        )
+        assertTrue(
+            replacerDone.await(30, TimeUnit.SECONDS),
+            "the REPLACE request must finish - a test that passes because a thread hung is worthless"
+        )
+        keeper.join(30_000)
+        replacer.join(30_000)
+        assertFalse(keeper.isAlive, "the KEEP thread must have finished")
+        assertFalse(replacer.isAlive, "the REPLACE thread must have finished")
+
+        assertEquals(ScheduleResult.ACCEPTED, keeperResult.get(), "the KEEP request must be accepted")
+
+        // The REPLACE request owns the alarm: the KEEP request must not have taken it
+        // away from it.
+        val stored = AlarmStore.find(context, id)
+        assertNotNull(stored, "the alarm of the id must survive")
+        assertEquals(
+            replaceAt,
+            stored?.atEpochMillis,
+            "the KEEP request must not overwrite the metadata of the concurrent request"
+        )
+        assertEquals("com.example.ReplaceWorker", stored?.workerClassName, "the worker must not change")
+        assertEquals("{\"replace\":2}", stored?.inputJson, "the input must not change")
+
+        val alarm = requireNotNull(scheduledAlarms().singleOrNull()) {
+            "the alarm must be registered in AlarmManager"
+        }
+        assertEquals(
+            replaceAt,
+            alarm.triggerAtMs,
+            "the registration must carry the trigger time of the concurrent request"
+        )
+        val intent = Shadows.shadowOf(alarm.operation).savedIntent
+        assertEquals("com.example.ReplaceWorker", intent.getStringExtra(AlarmReceiver.EXTRA_WORKER_CLASS))
+        assertEquals("{\"replace\":2}", intent.getStringExtra(AlarmReceiver.EXTRA_INPUT_JSON))
+        assertTrue(
+            scheduledAlarms().none { it.triggerAtMs == keepAt },
+            "the KEEP request must not arm its own trigger time"
+        )
+    }
+
+    /**
+     * Two concurrent KEEP requests must not overwrite each other.
+     *
+     * Both requests ask the same question - "is there already an alarm for this id?" - and
+     * both can see the same empty store and both write. Only one of them may write: the
+     * other one keeps the alarm that is already there. The number of writes to the store
+     * is the observable difference between "the second request kept the alarm of the
+     * first" and "the second request overwrote it".
+     */
+    @Test
+    fun twoConcurrentKeepRequestsDoNotOverwriteEachOther() {
+        val id = "task-keep-keep"
+        val firstAt = futureIn(hours = 1)
+        val secondAt = futureIn(hours = 5)
+
+        val firstThread = AtomicReference<Thread>()
+        val preferences = PausingReaderPreferences(
+            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE)
+        ) { firstThread.get() }
+        val scheduler = newScheduler(PausingContext(context, preferences))
+
+        val firstResult = AtomicReference<ScheduleResult>()
+        val firstDone = CountDownLatch(1)
+        val first = Thread({
+            firstResult.set(
+                runBlocking {
+                    scheduler.enqueue(
+                        id = id,
+                        trigger = TaskTrigger.Exact(atEpochMillis = firstAt),
+                        workerClassName = "com.example.FirstWorker",
+                        inputJson = "{\"first\":1}",
+                        policy = ExistingPolicy.KEEP
+                    )
+                }
+            )
+            firstDone.countDown()
+        }, "first-keeper")
+        firstThread.set(first)
+
+        val secondResult = AtomicReference<ScheduleResult>()
+        val secondDone = CountDownLatch(1)
+        val second = Thread({
+            secondResult.set(
+                runBlocking {
+                    scheduler.enqueue(
+                        id = id,
+                        trigger = TaskTrigger.Exact(atEpochMillis = secondAt),
+                        workerClassName = "com.example.SecondWorker",
+                        inputJson = "{\"second\":2}",
+                        policy = ExistingPolicy.KEEP
+                    )
+                }
+            )
+            secondDone.countDown()
+        }, "second-keeper")
+
+        first.start()
+        assertTrue(
+            preferences.awaitPaused(),
+            "the first KEEP request must reach the check of the existing alarm"
+        )
+
+        second.start()
+        awaitFinishedOrBlocked(second, secondDone)
+
+        preferences.resume()
+
+        assertTrue(
+            firstDone.await(30, TimeUnit.SECONDS),
+            "the first KEEP request must finish - a test that passes because a thread hung is worthless"
+        )
+        assertTrue(
+            secondDone.await(30, TimeUnit.SECONDS),
+            "the second KEEP request must finish - a test that passes because a thread hung is worthless"
+        )
+        first.join(30_000)
+        second.join(30_000)
+        assertFalse(first.isAlive, "the first KEEP thread must have finished")
+        assertFalse(second.isAlive, "the second KEEP thread must have finished")
+
+        assertEquals(ScheduleResult.ACCEPTED, firstResult.get(), "the first KEEP request must be accepted")
+        assertEquals(ScheduleResult.ACCEPTED, secondResult.get(), "the second KEEP request must be accepted")
+
+        // Only one of the two requests may write to the store - the other one keeps the
+        // alarm that is already there. Two writes mean that one KEEP request overwrote the
+        // alarm of the other one.
+        assertEquals(
+            1,
+            preferences.writtenRecords().size,
+            "only one of the two KEEP requests may write to the store - the other one keeps the existing alarm"
+        )
+
+        val stored = AlarmStore.find(context, id)
+        assertNotNull(stored, "the alarm of the id must survive")
+        assertEquals(
+            firstAt,
+            stored?.atEpochMillis,
+            "the alarm that was registered first must keep its trigger time"
+        )
+        assertEquals("com.example.FirstWorker", stored?.workerClassName, "the worker must not change")
+        assertEquals("{\"first\":1}", stored?.inputJson, "the input must not change")
+
+        val alarm = requireNotNull(scheduledAlarms().singleOrNull()) {
+            "the alarm must be registered in AlarmManager"
+        }
+        assertEquals(firstAt, alarm.triggerAtMs, "the registration must not move")
+        assertTrue(
+            scheduledAlarms().none { it.triggerAtMs == secondAt },
+            "the second request must not arm its own trigger time"
+        )
+    }
+
+    /** A KEEP request of an alarm that is already there changes nothing. */
+    @Test
+    fun keepKeepsTheExistingTriggerTimeAndInput() {
+        val id = "task-keep-existing"
+        val at = futureIn(hours = 3)
+        val existing = metadata(
+            id = id,
+            atEpochMillis = at,
+            worker = "com.example.ExistingWorker",
+            input = "{\"v\":1}"
+        )
+        persist(existing)
+        assertTrue(
+            ExactAlarms.arm(context, existing, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+
+        val scheduler = newScheduler(context)
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn(hours = 9)),
+                workerClassName = "com.example.OtherWorker",
+                inputJson = "{\"v\":2}",
+                policy = ExistingPolicy.KEEP
+            )
+        }
+
+        assertEquals(ScheduleResult.ACCEPTED, result, "a KEEP request of an existing alarm is accepted")
+
+        val stored = AlarmStore.find(context, id)
+        assertNotNull(stored, "the record of the alarm must survive")
+        assertEquals(at, stored?.atEpochMillis, "the trigger time of the existing alarm must not move")
+        assertEquals("com.example.ExistingWorker", stored?.workerClassName, "the worker must not change")
+        assertEquals("{\"v\":1}", stored?.inputJson, "the input must not change")
+
+        val alarm = requireNotNull(scheduledAlarms().singleOrNull()) {
+            "the alarm must stay registered in AlarmManager"
+        }
+        assertEquals(at, alarm.triggerAtMs, "the registration must not move")
+        val intent = Shadows.shadowOf(alarm.operation).savedIntent
+        assertEquals("com.example.ExistingWorker", intent.getStringExtra(AlarmReceiver.EXTRA_WORKER_CLASS))
+        assertEquals("{\"v\":1}", intent.getStringExtra(AlarmReceiver.EXTRA_INPUT_JSON))
+    }
+
+    /** A REPLACE request still replaces the metadata and the registration. */
+    @Test
+    fun replaceReplacesTheMetadataAndTheRegistration() {
+        val id = "task-replace-existing"
+        val old = futureIn(hours = 1)
+        val new = futureIn(hours = 5)
+        val existing = metadata(
+            id = id,
+            atEpochMillis = old,
+            worker = "com.example.OldWorker",
+            input = "{\"v\":1}"
+        )
+        persist(existing)
+        assertTrue(
+            ExactAlarms.arm(context, existing, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+
+        val scheduler = newScheduler(context)
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = new),
+                workerClassName = "com.example.NewWorker",
+                inputJson = "{\"v\":2}",
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.ACCEPTED, result, "a REPLACE request is accepted")
+
+        val stored = AlarmStore.find(context, id)
+        assertNotNull(stored, "the record of the alarm must survive")
+        assertEquals(new, stored?.atEpochMillis, "the trigger time must be replaced")
+        assertEquals("com.example.NewWorker", stored?.workerClassName, "the worker must be replaced")
+        assertEquals("{\"v\":2}", stored?.inputJson, "the input must be replaced")
+
+        val alarm = requireNotNull(scheduledAlarms().singleOrNull()) {
+            "the alarm must be registered exactly once"
+        }
+        assertEquals(new, alarm.triggerAtMs, "the registration must carry the new trigger time")
+        assertTrue(
+            scheduledAlarms().none { it.triggerAtMs == old },
+            "the old trigger time must not stay registered"
+        )
+        val intent = Shadows.shadowOf(alarm.operation).savedIntent
+        assertEquals("com.example.NewWorker", intent.getStringExtra(AlarmReceiver.EXTRA_WORKER_CLASS))
+        assertEquals("{\"v\":2}", intent.getStringExtra(AlarmReceiver.EXTRA_INPUT_JSON))
     }
 
     // ---- malformed state ---------------------------------------------------------------

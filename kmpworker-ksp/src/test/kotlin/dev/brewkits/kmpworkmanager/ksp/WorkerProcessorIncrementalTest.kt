@@ -41,6 +41,15 @@ import kotlin.test.assertTrue
  * incremental build. The processor, the code generator and the generated files are the real
  * ones: every round is a real compilation with a real KSP run.
  *
+ * **What this is not.** This is a simulation of the incremental contract, not an
+ * end-to-end incremental Gradle build. A real one would have to carry the state of KSP
+ * between two compilations — the compiler plugin only knows which files are dirty when
+ * the Gradle plugin tells it, and the harness has no hook for that: kotlin-compile-testing
+ * offers a working directory for the *KAPT* incremental data only, and no equivalent for
+ * KSP. Driving a real incremental build would need the KSP Gradle plugin and a test
+ * project — that is, new dependencies — so the contract is checked here instead, and the
+ * check is not presented as an end-to-end incremental build.
+ *
  * What the rounds cover:
  * - a clean build: both factories are generated and declare their source files;
  * - a change of one worker: the *unchanged* worker must survive in the factory;

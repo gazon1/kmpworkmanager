@@ -599,51 +599,81 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         inputJson: String?,
         policy: ExistingPolicy
     ): ScheduleResult {
-        if (policy == ExistingPolicy.KEEP && AlarmStore.getFutureAlarms(context).any { it.id == id }) {
-            return ScheduleResult.ACCEPTED
-        }
-
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val canSchedule = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) alarmManager.canScheduleExactAlarms() else true
 
         Logger.i(LogTags.ALARM, "Package: ${context.packageName}, canSchedule: $canSchedule")
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && !canSchedule) {
-            Logger.e(LogTags.ALARM, "SCHEDULE_EXACT_ALARM permission not granted — rejecting exact alarm for '$id'")
-            return ScheduleResult.REJECTED_OS_POLICY
-        }
 
-        // AlarmStore.save() below always persists the FULL inputJson into SharedPreferences
-        // (unlike the Intent-extra path just below, which spills large payloads to a
-        // cacheDir file) — reject clearly-pathological sizes now rather than silently
-        // bloating the shared alarms.xml file every exact-alarm task reads/writes.
-        if (inputJson != null && inputJson.encodeToByteArray().size > MAX_ALARM_PERSISTED_INPUT_JSON_BYTES) {
-            Logger.e(
-                LogTags.ALARM,
-                "Rejecting exact alarm '$id': inputJson (${inputJson.encodeToByteArray().size} bytes) exceeds " +
-                    "the $MAX_ALARM_PERSISTED_INPUT_JSON_BYTES byte limit for AlarmStore persistence. " +
-                    "Exact alarms persist their full input to SharedPreferences for reboot-survival; " +
-                    "use a smaller payload or a different trigger type for large inputs."
-            )
-            return ScheduleResult.REJECTED_OS_POLICY
-        }
-
-        val receiverClass = getAlarmReceiverClass() ?: return ScheduleResult.REJECTED_OS_POLICY
-
-        // The intent and the PendingIntent are built by [ExactAlarms] — the same path the
-        // reconciliation uses to restore an alarm. Two paths that build a PendingIntent
-        // would drift apart (a different request code, a different receiver, a different
-        // spill threshold), and the drift would only show up as an alarm that never fires.
-        val metadata = AlarmStore.AlarmMetadata(
-            id = id,
-            atEpochMillis = trigger.atEpochMillis,
-            workerClassName = workerClassName,
-            inputJson = inputJson,
-            // The receiver of the alarm is stored with it: the reconciliation has to rebuild
-            // the very same PendingIntent, and a host app may have its own receiver.
-            receiverClassName = receiverClass.name
-        )
-
+        // The whole decision and the whole action run in ONE critical section — the lock of
+        // [ExactAlarms], the same lock the reconciliation and the cancellation take.
+        //
+        // **Why the decision has to be inside it.** The `KEEP` policy asks "is there already
+        // an alarm for this id?" — and the answer is only meaningful together with the action
+        // that follows it. Decided outside the lock, the answer is a snapshot that another
+        // scheduling can invalidate in the window between the question and the action: a
+        // concurrent `REPLACE` saves its metadata and registers its PendingIntent, and the
+        // `KEEP` request — which saw nothing — then cancels that PendingIntent and overwrites
+        // that metadata. A `KEEP` would have turned into a `REPLACE`, and the request that
+        // arrived second would have won. Two concurrent `KEEP` requests race the same way:
+        // both can see nothing and both write.
+        //
+        // Inside the lock the question and the action are atomic: a scheduling either happens
+        // completely before the critical section (and the `KEEP` request sees its record and
+        // keeps it) or completely after it (and the `REPLACE` request replaces the alarm the
+        // `KEEP` request has just registered — which is what a `REPLACE` is for). The lock is
+        // **process-local**: it protects against the races inside one process, it says nothing
+        // about a second process.
+        //
+        // The order of the checks inside the section is the order they had before: the `KEEP`
+        // guard comes first, so a `KEEP` request for an id that is already armed is accepted
+        // without a permission, without a payload check and without a receiver — it changes
+        // nothing at all.
         return synchronized(ExactAlarms.lock) {
+            if (policy == ExistingPolicy.KEEP && AlarmStore.getFutureAlarms(context).any { it.id == id }) {
+                Logger.i(
+                    LogTags.ALARM,
+                    "Exact alarm '$id' already exists and the policy is KEEP — keeping the existing alarm " +
+                        "(its worker, its input and its trigger time stay untouched)."
+                )
+                return@synchronized ScheduleResult.ACCEPTED
+            }
+
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && !canSchedule) {
+                Logger.e(LogTags.ALARM, "SCHEDULE_EXACT_ALARM permission not granted — rejecting exact alarm for '$id'")
+                return@synchronized ScheduleResult.REJECTED_OS_POLICY
+            }
+
+            // AlarmStore.save() below always persists the FULL inputJson into SharedPreferences
+            // (unlike the Intent-extra path just below, which spills large payloads to a
+            // cacheDir file) — reject clearly-pathological sizes now rather than silently
+            // bloating the shared alarms.xml file every exact-alarm task reads/writes.
+            if (inputJson != null && inputJson.encodeToByteArray().size > MAX_ALARM_PERSISTED_INPUT_JSON_BYTES) {
+                Logger.e(
+                    LogTags.ALARM,
+                    "Rejecting exact alarm '$id': inputJson (${inputJson.encodeToByteArray().size} bytes) exceeds " +
+                        "the $MAX_ALARM_PERSISTED_INPUT_JSON_BYTES byte limit for AlarmStore persistence. " +
+                        "Exact alarms persist their full input to SharedPreferences for reboot-survival; " +
+                        "use a smaller payload or a different trigger type for large inputs."
+                )
+                return@synchronized ScheduleResult.REJECTED_OS_POLICY
+            }
+
+            val receiverClass = getAlarmReceiverClass() ?: return@synchronized ScheduleResult.REJECTED_OS_POLICY
+
+            // The intent and the PendingIntent are built by [ExactAlarms] — the same path the
+            // reconciliation uses to restore an alarm. Two paths that build a PendingIntent
+            // would drift apart (a different request code, a different receiver, a different
+            // spill threshold), and the drift would only show up as an alarm that never fires.
+            val metadata = AlarmStore.AlarmMetadata(
+                id = id,
+                atEpochMillis = trigger.atEpochMillis,
+                workerClassName = workerClassName,
+                inputJson = inputJson,
+                // The receiver of the alarm is stored with it: the reconciliation has to rebuild
+                // the very same PendingIntent, and a host app may have its own receiver.
+                receiverClassName = receiverClass.name
+            )
+
             // Cancel any stale PendingIntent first (idempotency guard — handles divergence between
             // AlarmStore and AlarmManager state, e.g. after AlarmStore clear without AlarmManager cancel).
             ExactAlarms.cancelPendingIntent(context, id, receiverClass)
