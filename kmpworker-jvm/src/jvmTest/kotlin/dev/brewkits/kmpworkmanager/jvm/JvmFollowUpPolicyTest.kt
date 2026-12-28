@@ -272,7 +272,7 @@ class JvmFollowUpPolicyTest {
     }
 
     @Test
-    fun `run-now shares the payload and identity of an enqueue follow-up`() = runTest {
+    fun `a run-now during a running immediate execution is coalesced into it`() = runTest {
         val worker = ParkingWorker()
         val runtime = BackendRuntime.create(JvmBackend(scope = backgroundScope), factoryOf(worker))
         val scheduler = JvmTaskScheduler(runtime)
@@ -283,13 +283,16 @@ class JvmFollowUpPolicyTest {
             worker.started.await()
             val duplicate = request.copy(policy = ExistingPolicy.QUEUE_ONE_FOLLOW_UP, inputJson = "enqueued")
             assertIs<BackendResult.Success<ScheduleReceipt>>(runtime.operations.enqueue(duplicate))
-            val next = assertIs<RunNowOutcome.Queued>(scheduler.runNow(request.id))
-            assertEquals(next, scheduler.runNow(request.id))
+            // The execution that runs is an immediate one: the request is coalesced into it
+            // and names its identity - the follow-up of the enqueue is not its business.
+            val coalesced = assertIs<RunNowOutcome.Coalesced>(scheduler.runNow(request.id))
+            assertEquals(first.executionId, coalesced.executionId)
+            assertEquals(coalesced, scheduler.runNow(request.id))
             assertEquals(listOf<String?>("registered"), worker.inputs)
 
             worker.release.complete(Unit)
-            assertIs<ExecutionOutcome.Succeeded>(scheduler.awaitExecution(requireNotNull(next.executionId)))
             assertIs<ExecutionOutcome.Succeeded>(scheduler.awaitExecution(first.executionId))
+            // The follow-up of the enqueue still runs - after the immediate execution exited.
             assertEquals(listOf<String?>("registered", "enqueued"), worker.inputs)
             assertEquals(1, worker.peakConcurrency.get())
         } finally {

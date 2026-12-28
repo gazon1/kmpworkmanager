@@ -2,6 +2,7 @@ import java.io.File
 import org.gradle.api.artifacts.Configuration
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.Project
 
 /**
  * The platform dependency boundary guard.
@@ -37,7 +38,9 @@ val boundaryModules = listOf(
     "kmpworker-http",
     "kmpworker-jvm",
     "kmpworker-jvm-durable",
+    "kmpworker-koin",
     "kmpworker-room-durable",
+    "kmpworker-room-durable-testing",
     "kmpworker-testing",
     "kmpworker-testing-android",
     "kmpworker-annotations",
@@ -569,6 +572,25 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = setOf("com.github.kagkarlsson:db-scheduler")
     ),
+    // The unpublished Room test fixture: it shares the Room/SQLite runtime of the Room
+    // Scheduler Engine, so AndroidX coordinates are legitimate on both classpaths, but the
+    // Android facade and the retired db-scheduler must stay out of it.
+    BoundaryClasspath(
+        path = ":kmpworker-room-durable-testing",
+        configuration = "jvmRuntimeClasspath",
+        allowAndroidX = true,
+        allowAndroidArtifacts = false,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = androidFacadeCoordinates + setOf("com.github.kagkarlsson:db-scheduler")
+    ),
+    BoundaryClasspath(
+        path = ":kmpworker-room-durable-testing",
+        configuration = "debugRuntimeClasspath",
+        allowAndroidX = true,
+        allowAndroidArtifacts = true,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = setOf("com.github.kagkarlsson:db-scheduler")
+    ),
     // The reusable conformance suite: a plain JVM artifact that a backend author
     // depends on, so it must not drag the Android facade into a desktop classpath.
     BoundaryClasspath(
@@ -578,6 +600,25 @@ val boundaryClasspaths: List<BoundaryClasspath> = listOf(
         allowAndroidArtifacts = false,
         forbiddenProjects = setOf(":kmpworker"),
         forbiddenModules = androidFacadeCoordinates
+    ),
+    // The optional Koin integration: a plain JVM artifact as well. It is the one artifact
+    // that may depend on Koin, and it must not drag the Android facade into a desktop
+    // classpath either.
+    BoundaryClasspath(
+        path = ":kmpworker-koin",
+        configuration = "jvmRuntimeClasspath",
+        allowAndroidX = false,
+        allowAndroidArtifacts = false,
+        forbiddenProjects = setOf(":kmpworker"),
+        forbiddenModules = androidFacadeCoordinates
+    ),
+    // The Android variant of the same artifact: AndroidX is legitimate here.
+    BoundaryClasspath(
+        path = ":kmpworker-koin",
+        configuration = "debugRuntimeClasspath",
+        allowAndroidX = true,
+        allowAndroidArtifacts = true,
+        forbiddenProjects = setOf(":kmpworker")
     ),
     // The KSP processor: a plain JVM artifact (kotlin("jvm")), never an Android one.
     BoundaryClasspath(
@@ -758,6 +799,47 @@ val classpathCheckTasks: List<org.gradle.api.tasks.TaskProvider<out org.gradle.a
         }
     }
 
+/**
+ * The project paths of the modules of the supported matrix, taken from the Gradle project
+ * model and not from the text of `settings.gradle.kts`.
+ *
+ * The model is the only source of truth here: a textual scan of the settings file only sees
+ * the `include(":module")` form, so a module added as `include(":a", ":b")` - a perfectly
+ * valid spelling - would silently stay outside the guard. The spikes are the one exception
+ * that is kept: they are not published artifacts of the supported matrix.
+ */
+fun matrixProjectPaths(project: Project): Set<String> =
+    project.allprojects
+        .map { it.path }
+        .filter { it != ":" && !it.startsWith(":spikes") }
+        .toSet()
+
+/**
+ * Compares the modules that really exist in the build with the modules the guard covers.
+ *
+ * Both directions matter: a module nobody scans is a module whose sources and dependencies
+ * nobody checks, and a module that no longer exists is a promise the guard cannot keep.
+ */
+fun matrixCoverageViolations(included: Set<String>, guarded: List<String>): List<String> {
+    val guardedPaths = guarded.map { ":$it" }.toSet()
+    val unscanned = included.filterNot { it in guardedPaths }.sorted()
+    val unknown = guardedPaths.filterNot { it in included }.sorted()
+    return buildList {
+        if (unscanned.isNotEmpty()) {
+            add(
+                "The platform boundary guard does not scan the sources of: " +
+                    unscanned.joinToString()
+            )
+        }
+        if (unknown.isNotEmpty()) {
+            add(
+                "The platform boundary guard scans modules that are not part of the matrix: " +
+                    unknown.joinToString()
+            )
+        }
+    }
+}
+
 val verifyPlatformBoundary by tasks.registering {
     group = "verification"
     description = "Fail if Apple/Native dependencies leak into the supported Android + JVM artifacts."
@@ -765,6 +847,22 @@ val verifyPlatformBoundary by tasks.registering {
     doLast {
         val root = rootProject.projectDir
         val violations = mutableListOf<BoundaryViolation>()
+
+        // The guard has to cover every module of the supported matrix. The matrix is the
+        // set of projects the build really contains - taken from the Gradle project model,
+        // so that a module added in any `include(...)` spelling is caught - and it has to
+        // match the list of modules this guard scans.
+        val coverageViolations = matrixCoverageViolations(
+            matrixProjectPaths(rootProject),
+            boundaryModules
+        )
+        if (coverageViolations.isNotEmpty()) {
+            throw GradleException(
+                "The platform boundary guard does not cover the supported matrix " +
+                    "(${coverageViolations.size} problem(s)):\n" +
+                    coverageViolations.joinToString("\n") { "  - $it" }
+            )
+        }
 
         violations.addAll(scanSources(root, boundaryModules))
         violations.addAll(scanBuildScripts(root))
@@ -1192,6 +1290,59 @@ val verifyPlatformBoundarySelfTest by tasks.registering {
             }
         }
         logger.lifecycle("Rejected as expected: an Android artifact on every JVM classpath; allowed on the Android variants.")
+
+        // ── The guard must scan every module of the supported matrix ─────────────────
+        //
+        // The list of scanned modules is a list in this file, so it can fall behind the
+        // matrix: a new module that nobody adds here is a module whose sources nobody
+        // checks, and the guard would still be green. The matrix itself is the set of
+        // projects the Gradle build really contains - not the text of `settings.gradle.kts`,
+        // which only sees one spelling of `include(...)` and would miss a module added in
+        // any other valid form. The spikes are the only exception: they are not published
+        // artifacts.
+        val included = matrixProjectPaths(rootProject)
+        val coverageViolations = matrixCoverageViolations(included, boundaryModules)
+        check(coverageViolations.isEmpty()) {
+            coverageViolations.joinToString("\n")
+        }
+        logger.lifecycle("Scanned by the source guard: ${boundaryModules.joinToString()}")
+
+        // The completeness check has to react to a module that the build contains and
+        // the guard does not cover, and to a module the guard covers but the build does
+        // not have. Both are checked here so that the check cannot silently become a
+        // no-op.
+        check(matrixCoverageViolations(included + ":kmpworker-new-module", boundaryModules).isNotEmpty()) {
+            "The platform boundary guard accepted a module that nobody scans"
+        }
+        check(matrixCoverageViolations(included, boundaryModules + "kmpworker-removed-module").isNotEmpty()) {
+            "The platform boundary guard accepted a module that is not part of the matrix"
+        }
+        logger.lifecycle("Rejected as expected: an unscanned module and a module that is not in the matrix.")
+
+        // The spikes are excluded from the matrix - they are not published artifacts.
+        check(included.none { it.startsWith(":spikes") }) {
+            "The platform boundary guard treats a spike module as part of the supported matrix"
+        }
+        check(matrixProjectPaths(rootProject).none { it.startsWith(":spikes") }) {
+            "The platform boundary guard treats a spike module as part of the supported matrix"
+        }
+        logger.lifecycle("Excluded as expected: the spike modules.")
+
+        // The optional Koin artifact is part of the matrix, so its classpath follows the
+        // same rules as every other published JVM artifact.
+        val koinClasspath = boundaryClasspaths.first {
+            it.path == ":kmpworker-koin" && it.configuration == "jvmRuntimeClasspath"
+        }
+        check(checkClasspath(koinClasspath, listOf(component("androidx.work", "work-runtime"))).isNotEmpty()) {
+            "The classpath check accepted AndroidX on the Koin integration classpath"
+        }
+        check(checkClasspath(koinClasspath, listOf(projectComponent(":kmpworker"))).isNotEmpty()) {
+            "The classpath check accepted the Android facade on the Koin integration classpath"
+        }
+        check(checkClasspath(koinClasspath, listOf(component("dev.brewkits", "kmpworkmanager-ios"))).isNotEmpty()) {
+            "The classpath check accepted an Apple artifact on the Koin integration classpath"
+        }
+        logger.lifecycle("Rejected as expected: AndroidX, the Android facade and an Apple artifact on the Koin classpath.")
     }
 }
 

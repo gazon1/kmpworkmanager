@@ -42,7 +42,13 @@ The JVM artifact `kmpworkmanager-jvm-durable` exposes the same engine through
   ambiguous work becomes `INTERRUPTED` and stays visible.
 - **Schema version 4** (`kmp_work_schema`) with ordered additive migrations v1→v4, including
   adoption of the shipped db-scheduler `scheduled_tasks` (`kmp-work` rows only; foreign rows
-  and the legacy table untouched). Missing/unknown schema fails closed.
+  and the legacy table untouched). Missing/unknown schema fails closed. The engine adds the
+  columns of the current metadata shape on every start, so a database of an earlier build
+  gains them without losing a row.
+- **One run-now contract.** A request during a running *immediate* execution - the one a run-now
+  request started - is coalesced into that execution; a request during a running *scheduled*
+  execution reserves the one follow-up of the task. The metadata records which kind of
+  execution is current, so the decision survives a restart.
 - **Destructive Room migration contract**: `fallbackToDestructiveMigration()` with the default
   `dropAllTables = true` wipes scheduler work and is prohibited; `dropAllTables = false`
   preserves scheduler tables.

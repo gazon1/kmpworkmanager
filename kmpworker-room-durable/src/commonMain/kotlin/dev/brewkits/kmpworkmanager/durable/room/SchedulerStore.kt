@@ -18,7 +18,8 @@ internal object SchedulerStore {
             "completed_step_index, terminal, next_attempt_at, replay_remaining, replay_occurrence, " +
             "chain_output, running_step_index, current_execution_id, current_is_follow_up, " +
             "follow_up_pending, follow_up_execution_id, follow_up_payload_json, deferred_due_ms, " +
-            "deferred_attempt, deferred_next_attempt_at, deferred_last_error"
+            "deferred_attempt, deferred_next_attempt_at, deferred_last_error, " +
+            SchedulerSchema.META_CURRENT_IS_IMMEDIATE
 
     private const val TASK_COLUMNS =
         "work_id, payload_json, due_at_ms, status, claim_owner, lease_expires_at_ms, version, " +
@@ -124,6 +125,7 @@ internal object SchedulerStore {
                 replay_occurrence = 0,
                 current_execution_id = NULL,
                 current_is_follow_up = 0,
+                ${SchedulerSchema.META_CURRENT_IS_IMMEDIATE} = 0,
                 follow_up_pending = 0,
                 follow_up_execution_id = NULL,
                 follow_up_payload_json = NULL,
@@ -222,6 +224,7 @@ internal object SchedulerStore {
         currentExecutionId: String? = null,
         setCurrentExecutionId: Boolean = false,
         currentIsFollowUp: Boolean? = null,
+        currentExecutionIsImmediate: Boolean? = null,
         followUpPending: Boolean? = null,
         followUpExecutionId: String? = null,
         setFollowUpExecutionId: Boolean = false,
@@ -266,6 +269,18 @@ internal object SchedulerStore {
         if (setDeferredNextAttemptAt) set("deferred_next_attempt_at", deferredNextAttemptAt)
         if (setDeferredLastError) set("deferred_last_error", deferredLastError)
         if (setRunningStepIndex) set("running_step_index", runningStepIndex)
+
+        // The immediate marker belongs to the execution that is current: a new current
+        // execution or a follow-up is never the immediate one of an earlier request, so the
+        // marker is cleared with them. An explicit value wins, because the request that
+        // books the immediate execution sets it in the same update.
+        var immediate: Boolean? = null
+        if (setCurrentExecutionId) immediate = false
+        if (currentIsFollowUp != null) immediate = false
+        if (currentExecutionIsImmediate != null) immediate = currentExecutionIsImmediate
+        if (immediate != null) {
+            set(SchedulerSchema.META_CURRENT_IS_IMMEDIATE, if (immediate) 1 else 0)
+        }
 
         connection.updateCount(
             "UPDATE ${SchedulerSchema.META_TABLE} SET ${sets.joinToString(", ")} WHERE work_id = ?",
@@ -479,7 +494,8 @@ internal object SchedulerStore {
         deferredDueMs = nullableLong(24),
         deferredAttempt = nullableInt(25),
         deferredNextAttemptAt = nullableLong(26),
-        deferredLastError = nullableText(27)
+        deferredLastError = nullableText(27),
+        currentExecutionIsImmediate = getInt(28) != 0
     )
 
     private fun SQLiteStatement.nullableLong(index: Int): Long? = if (isNull(index)) null else getLong(index)

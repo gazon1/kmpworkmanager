@@ -259,8 +259,8 @@ internal class JvmTaskEngine(
          * The execution of this task that is in flight right now, if any.
          *
          * The slot is what keeps one task from being executed twice at the same time: a
-         * run-now asked for while the worker is running reserves a follow-up, and a recurring
-         * execution that wakes up while a run-now is in flight waits for it.
+         * run-now asked for while a *scheduled* worker is running reserves a follow-up, and a
+         * recurring execution that wakes up while a run-now is in flight waits for it.
          *
          * The slot belongs to the entry and not to the generation: a worker of a replaced
          * generation that is still winding down keeps the next execution of the same task id
@@ -286,8 +286,15 @@ internal class JvmTaskEngine(
          */
         var pendingFollowUp: PendingFollowUp? = null
 
-        /** The immediate run that holds the slot but has yet to begin executing. */
-        var unstartedImmediateId: ExecutionId? = null
+        /**
+         * The identity of the immediate execution that holds the slot.
+         *
+         * The field is set when a run-now books the slot and it stays set while the worker
+         * runs: a request that arrives in that time is coalesced into that execution, as the
+         * SPI asks. It is empty while a *scheduled* execution holds the slot - such a
+         * request reserves the one pending follow-up of the task instead.
+         */
+        var inFlightImmediateId: ExecutionId? = null
 
         /**
          * Bumped on every re-arm and on every cancellation.
@@ -654,8 +661,12 @@ internal class JvmTaskEngine(
     /**
      * Runs [id] once, right now, without touching its schedule.
      *
-     * A request shares any immediate execution that is booked and has yet to begin. Once a
-     * worker is executing, requests share one successor, which starts when the worker exits.
+     * A request shares any immediate execution of the task - one that is booked and has yet
+     * to begin, and one that is already running: the running execution satisfies the request
+     * and no second execution starts next to it.
+     *
+     * A *scheduled* execution of the task is the other case: the request reserves the one
+     * pending follow-up of the task, which starts when the running worker exits.
      *
      * A run-now asked for while the task is only *waiting* for its next period starts an
      * execution at once; the recurring schedule is not touched.
@@ -717,12 +728,17 @@ internal class JvmTaskEngine(
         if (entry.inFlightGeneration != entry.generation) {
             return JvmRunNow(JvmImmediateResult.PREVIOUS_GENERATION_RUNNING)
         }
+        // The slot is held by an immediate execution - booked or already running. The
+        // request is coalesced into it: no second execution starts and the running one
+        // satisfies the request. That is the rule of the SPI for an immediate execution,
+        // and it is the reason no follow-up is reserved here.
+        entry.inFlightImmediateId?.let { return JvmRunNow(JvmImmediateResult.ALREADY_RUNNING, it) }
         entry.pendingFollowUp?.let {
             beginExecution(entry.id, it.executionId)
             return JvmRunNow(JvmImmediateResult.QUEUED, it.executionId)
         }
-        entry.unstartedImmediateId?.let { return JvmRunNow(JvmImmediateResult.ALREADY_RUNNING, it) }
-
+        // A scheduled execution is running: the request reserves the one pending follow-up
+        // of the task, which starts only after the running execution has physically exited.
         val followUp = PendingFollowUp(
             plan = entry.plan,
             executionId = beginExecution(entry.id),
@@ -761,12 +777,12 @@ internal class JvmTaskEngine(
         val token = CompletableDeferred<Unit>()
         entry.inFlight = token
         entry.inFlightGeneration = generation
-        entry.unstartedImmediateId = followUp.executionId
+        // The slot belongs to an immediate execution from the moment it is booked: a request
+        // that arrives before the worker starts and a request that arrives while it runs are
+        // both satisfied by this execution.
+        entry.inFlightImmediateId = followUp.executionId
         val name = CoroutineName("kmpworker-jvm-now-${entry.id}")
         val job = scope.launch(start = CoroutineStart.LAZY, context = name) {
-            synchronized(lock) {
-                if (entry.inFlight === token) entry.unstartedImmediateId = null
-            }
             executeWithRetries(
                 entry = entry,
                 generation = generation,
@@ -788,7 +804,7 @@ internal class JvmTaskEngine(
         // before the worker starts, so that a caller that awaits it right away waits.
         if (job.isCancelled) {
             entry.inFlight = null
-            entry.unstartedImmediateId = null
+            entry.inFlightImmediateId = null
             return null
         }
         beginExecution(entry.id, followUp.executionId)
@@ -1066,6 +1082,9 @@ internal class JvmTaskEngine(
                     val fresh = CompletableDeferred<Unit>()
                     entry.inFlight = fresh
                     entry.inFlightGeneration = generation
+                    // The slot belongs to the recurring execution now: a run-now that
+                    // arrives while it runs reserves the one pending follow-up of the task.
+                    entry.inFlightImmediateId = null
                     fresh
                 } else {
                     waiting = current
@@ -1092,7 +1111,7 @@ internal class JvmTaskEngine(
         synchronized(lock) {
             if (entry.inFlight === token) {
                 entry.inFlight = null
-                entry.unstartedImmediateId = null
+                entry.inFlightImmediateId = null
                 // The follow-up that arrived while the execution was in flight starts now:
                 // the execution that held the slot is physically over, so the follow-up does
                 // not overlap with it. There is at most one of them.

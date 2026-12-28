@@ -131,8 +131,14 @@ class BackendContractSuite(private val subject: ContractSubject) {
     }
 
     /**
-     * Requests during an active execution share one successor. Once that successor runs,
-     * another group of requests can reserve one more execution.
+     * Requests during a running *immediate* execution are coalesced into it.
+     *
+     * The execution that runs is the one the first request started: every request that
+     * arrives while it runs names that execution and starts no second one. The rule is the
+     * one of the backend SPI: an immediate execution that is already running satisfies the
+     * request. A *scheduled* execution is a different case - there the request reserves the
+     * one pending follow-up of the task - and the reusable conformance suite of the SPI
+     * (`kmpworker-testing`) covers it.
      */
     suspend fun checkRepeatedRequestIsCoalesced() {
         val taskId = "kmp-contract-coalesced"
@@ -145,35 +151,25 @@ class BackendContractSuite(private val subject: ContractSubject) {
         val executionId = (first as RunNowOutcome.Started).executionId
         subject.startWorker(taskId, executionId)
 
-        val secondId = checkOneFollowUp(taskId, executionId)
-        val failure = ExecutionOutcome.Failed(FAILURE_MESSAGE)
-        subject.finishWorkerWith(taskId, failure)
-        check(subject.scheduler.awaitExecution(executionId) == failure)
-
-        subject.startWorker(taskId, secondId)
-        val thirdId = checkOneFollowUp(taskId, secondId)
-        check(thirdId != executionId) { "The third execution reused the first execution's identity" }
-        subject.finishWorker(taskId)
-        check(subject.scheduler.awaitExecution(secondId) is ExecutionOutcome.Succeeded)
-
-        subject.startWorker(taskId, thirdId)
-        subject.finishWorker(taskId)
-        check(subject.scheduler.awaitExecution(thirdId) is ExecutionOutcome.Succeeded)
-        check(subject.scheduler.awaitExecution(executionId) == failure)
-    }
-
-    private suspend fun checkOneFollowUp(taskId: String, runningId: ExecutionId): ExecutionId {
-        val queued = subject.scheduler.runNow(taskId)
-        check(queued is RunNowOutcome.Queued) {
-            "A request during a running execution must reserve a successor, was $queued"
+        val second = subject.scheduler.runNow(taskId)
+        check(second is RunNowOutcome.Coalesced) {
+            "A request during a running immediate execution must be coalesced into it, was $second"
         }
-        val followUpId = checkNotNull(queued.executionId)
-        check(followUpId != runningId)
+        check(second.executionId == executionId) {
+            "A coalesced request must name the execution that satisfies it, was ${second.executionId}"
+        }
         val duplicates = coroutineScope {
             List(4) { async { subject.scheduler.runNow(taskId) } }.awaitAll()
         }
-        check(duplicates.all { it == queued }) { "All repeated requests must name the same follow-up: $duplicates" }
-        return followUpId
+        check(duplicates.all { it == second }) {
+            "All repeated requests must name the same execution: $duplicates"
+        }
+
+        // The running execution satisfies the coalesced requests: it reports its own
+        // outcome, and no second execution of the task took its place.
+        val failure = ExecutionOutcome.Failed(FAILURE_MESSAGE)
+        subject.finishWorkerWith(taskId, failure)
+        check(subject.scheduler.awaitExecution(executionId) == failure)
     }
 
     /**
@@ -260,21 +256,17 @@ class BackendContractSuite(private val subject: ContractSubject) {
         val executionId = (outcome as RunNowOutcome.Started).executionId
 
         subject.startWorker(taskId, executionId)
-        val followUpId = checkOneFollowUp(taskId, executionId)
 
-        coroutineScope {
+        val answer = coroutineScope {
             val waiters = List(2) {
-                async(start = CoroutineStart.UNDISPATCHED) { subject.scheduler.awaitExecution(followUpId) }
+                async(start = CoroutineStart.UNDISPATCHED) { subject.scheduler.awaitExecution(executionId) }
             }
-            check(waiters.none { it.isCompleted }) { "A reserved follow-up must be observable before it starts" }
             subject.scheduler.cancel(taskId)
-            check(waiters.awaitAll().all { it == ExecutionOutcome.Cancelled })
+            subject.finishWorkerWith(taskId, ExecutionOutcome.Cancelled)
+            waiters.awaitAll()
         }
-        subject.finishWorkerWith(taskId, ExecutionOutcome.Cancelled)
-
-        val result = subject.scheduler.awaitExecution(executionId)
-        check(result is ExecutionOutcome.Cancelled) {
-            "A cancelled execution must report a cancelled outcome, was $result"
+        check(answer.all { it == ExecutionOutcome.Cancelled }) {
+            "A cancelled execution must report a cancelled outcome, was $answer"
         }
     }
 

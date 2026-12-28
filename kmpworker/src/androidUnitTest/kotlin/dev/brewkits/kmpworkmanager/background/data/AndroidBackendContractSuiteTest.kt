@@ -22,8 +22,33 @@ import kotlin.test.Test
 /**
  * The Android backend against the shared contract suite.
  *
- * The suite lives in the published testing artifact, so the very same checks run against the
- * JVM backend - the two backends cannot drift apart without a test failing.
+ * The suite is `BackendContractSuite` of the module `:kmpworker-testing-android` - the legacy
+ * test doubles of the Android facade. It is written against the public scheduler API, so the
+ * very same checks run against the JVM backend (JvmContractSuiteTest of the module
+ * `:kmpworker-jvm`) - the two backends cannot drift apart without a test failing.
+ *
+ * This is **not** the reusable conformance suite of the backend SPI
+ * (`BackendConformanceTest` of the published module `:kmpworker-testing`). That suite drives a
+ * backend through the Core execution host; the Android backend dispatches its workers through
+ * its own native registry (WorkManager and the AlarmManager), so it cannot run that suite
+ * without a change of the production execution path (ADR-001). The guarantees that the
+ * reusable suite checks for the Android backend and the groups that remain uncovered are
+ * reported by `AndroidConformanceSuiteTest`.
+ *
+ * What this suite checks: the run-now contract over the public scheduler API - a request for
+ * an unknown task is refused, a request without an id is rejected, a request against an idle
+ * task starts an execution, repeated requests during a running *immediate* execution are
+ * coalesced into it, and the outcome of an execution is observed by its waiters (a shared
+ * outcome, a failed and a cancelled execution, an unknown execution id, a waiter that cancels,
+ * an earlier outcome that a later execution does not change) and the close of the backend
+ * completes its waiters.
+ *
+ * The guarantees that this suite does not check are checked beside it:
+ * [AndroidFollowUpPolicyTest] covers the pending follow-up of a task - a run-now during a
+ * running *scheduled* execution reserves exactly one follow-up, a cancel or a replacement drops
+ * it, an expired follow-up is skipped - and [AndroidFollowUpHandoffTest] covers the handoff of
+ * an execution to WorkManager, the recovery of a persisted follow-up and the coalescing of a
+ * run-now into a running immediate execution.
  *
  * The worker of an execution is not run by WorkManager here: the test scheduler keeps the
  * work pending, and the suite's `startWorker` / `finishWorker` drive the very callbacks the
@@ -110,7 +135,7 @@ class AndroidBackendContractSuiteTest {
     }
 
     @Test
-    fun `repeated requests share one follow-up after each running execution`() = runTest {
+    fun `repeated requests during a running execution are coalesced into it`() = runTest {
         suite().checkRepeatedRequestIsCoalesced()
     }
 

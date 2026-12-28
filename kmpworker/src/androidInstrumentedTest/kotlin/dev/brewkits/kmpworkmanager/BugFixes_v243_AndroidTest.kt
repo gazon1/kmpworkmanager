@@ -92,7 +92,7 @@ class BugFixes_v243_AndroidTest {
      * Verify that cleanupZombieInputFiles deletes old kmp_input_*.json files.
      */
     @Test
-    fun testZombieFileCleanup() = runTest {
+    fun testZombieFileCleanup() {
         val cacheDir = context.cacheDir
         
         // 1. Create a fresh file (should NOT be deleted)
@@ -111,28 +111,11 @@ class BugFixes_v243_AndroidTest {
         nonMatchingFile.writeText("{}")
         nonMatchingFile.setLastModified(oldTimestamp)
 
-        // Reset the singleton guard for testing purposes
-        NativeTaskScheduler.resetCleanupStartedForTesting()
-
-        // Run cleanup
-        NativeTaskScheduler.cleanupZombieInputFiles(context)
-        
-        // Wait for CoroutineScope(Dispatchers.IO).launch to complete
-        // Since we can't easily await the internal scope, we poll
-        var attempts = 0
-        while (oldFile.exists() && attempts < 50) {
-            kotlinx.coroutines.delay(100)
-            attempts++
-        }
-        
-        if (oldFile.exists()) {
-            val lastMod = oldFile.lastModified()
-            val now = System.currentTimeMillis()
-            val age = now - lastMod
-            android.util.Log.e("Test", "Old file still exists! Age: ${age}ms, LastMod: $lastMod, Now: $now")
-            val cacheFiles = cacheDir.list()?.joinToString()
-            android.util.Log.e("Test", "Files in cache: $cacheFiles")
-        }
+        // The sweep is run directly, not through the background entry point: the cleanup runs
+        // on Dispatchers.IO and nobody can observe when it is over, so a test that polls for
+        // the result races that coroutine - with the virtual clock of runTest it never waits
+        // at all and the assertion depends on the machine the test runs on.
+        NativeTaskScheduler.sweepZombieInputFiles(context)
 
         assertTrue("Fresh file should remain", freshFile.exists())
         assertTrue("Old file should be deleted", !oldFile.exists())

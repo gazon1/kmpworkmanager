@@ -840,10 +840,14 @@ class AndroidFollowUpPolicyTest {
         // The old worker reports again: it must not give the slot of the new execution back.
         coordinator().onExecutionFinished(id, running, ExecutionOutcome.Succeeded("done"))
 
-        val queued = assertNotNull(assertIs<RunNowOutcome.Queued>(scheduler.runNow(id)).executionId)
+        // The immediate execution still holds the slot: the request is coalesced into it and
+        // no second execution starts. A slot that the old worker had given back would start
+        // an execution of its own instead.
+        val coalesced = assertIs<RunNowOutcome.Coalesced>(scheduler.runNow(id))
+        assertEquals(ExecutionId(current), coalesced.executionId)
         assertTrue(executionWorks(id).isEmpty())
         coordinator().onExecutionFinished(id, current, ExecutionOutcome.Succeeded("done"))
-        assertEquals(queued.value, executionWorks(id).single().id.toString())
+        assertTrue(executionWorks(id).isEmpty())
     }
 
     @Test

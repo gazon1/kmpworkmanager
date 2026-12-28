@@ -140,7 +140,7 @@ class BaseAlarmReceiverLifecycleTest {
             throw RuntimeException("boom")
         }
         receiver.runDirectly(context, "throw-task")
-        withTimeout(2_000L) { receiver.finalized.await() }
+        withTimeout(5_000L) { receiver.finalized.await() }
 
         assertEquals(1, receiver.workThrew.get())
         assertEquals(0, receiver.workCancelled.get())

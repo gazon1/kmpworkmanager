@@ -416,9 +416,11 @@ class JvmBackend(
      * A task id is never executed twice at the same time. What a run-now does with an
      * execution that is already in flight depends on that execution:
      *
-     * - An immediate run that has yet to start satisfies requests with its own ID.
-     * - A running execution gets one **queued** successor. Repeated requests share the
-     *   successor's ID, and the successor starts only after the running worker exits.
+     * - An immediate run - booked or already running - satisfies the requests with its own
+     *   ID: the request is **coalesced** into it and no second execution starts.
+     * - A running *scheduled* execution gets one **queued** successor. Repeated requests
+     *   share the successor's ID, and the successor starts only after the running worker
+     *   exits.
      *
      * A queued run is dropped by a cancel, a replace and a close.
      *
