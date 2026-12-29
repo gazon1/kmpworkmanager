@@ -1014,6 +1014,245 @@ class ExactAlarmReconciliationTest {
         assertEquals("{\"v\":2}", intent.getStringExtra(AlarmReceiver.EXTRA_INPUT_JSON))
     }
 
+    // ---- the receiver of a cancelled or replaced alarm -----------------------------------
+
+    /**
+     * The receiver the alarm was registered with — the one of the previous version of the app.
+     */
+    private class FirstAlarmReceiver : AlarmReceiver()
+
+    /**
+     * The receiver the current version of the app uses.
+     *
+     * The component of a PendingIntent is part of its identity: a PendingIntent that was
+     * registered for [FirstAlarmReceiver] is not the PendingIntent of [SecondAlarmReceiver],
+     * even when the request code and the task id are the same.
+     */
+    private class SecondAlarmReceiver : AlarmReceiver()
+
+    /** A scheduler whose alarms reach another receiver than the default one. */
+    private class ReceiverScheduler(
+        context: Context,
+        private val receiver: Class<out AlarmReceiver>?
+    ) : NativeTaskScheduler(context) {
+        override fun getAlarmReceiverClass(): Class<out AlarmReceiver>? = receiver
+    }
+
+    /** A scheduler on the given context with a receiver of its own. */
+    private fun newScheduler(ctx: Context, receiver: Class<out AlarmReceiver>?): NativeTaskScheduler {
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        return ReceiverScheduler(ctx, receiver)
+    }
+
+    /** The component of the intent of a registration. */
+    private fun receiverOf(alarm: ShadowAlarmManager.ScheduledAlarm): String? =
+        Shadows.shadowOf(alarm.operation).savedIntent.component?.className
+
+    /**
+     * A cancellation has to remove the registration of the receiver the alarm was actually
+     * registered with.
+     *
+     * The app was updated and its receiver changed: the alarm is still registered for the
+     * old receiver, and a cancellation that only looks at the current receiver does not
+     * find it — the alarm stays armed and can fire after it was cancelled.
+     */
+    @Test
+    fun cancelRemovesThePendingIntentOfTheReceiverTheAlarmWasRegisteredWith() {
+        val id = "task-cancel-other-receiver"
+        val at = futureIn()
+        val record = metadata(
+            id = id,
+            atEpochMillis = at,
+            worker = "com.example.OldWorker",
+            receiver = FirstAlarmReceiver::class.java.name
+        )
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, FirstAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+        assertEquals(1, scheduledAlarms().size, "precondition: exactly one registration")
+        assertEquals(
+            FirstAlarmReceiver::class.java.name,
+            receiverOf(scheduledAlarms().single()),
+            "precondition: the alarm reaches the old receiver"
+        )
+
+        // The current version of the app uses another receiver.
+        val scheduler = newScheduler(context, SecondAlarmReceiver::class.java)
+        scheduler.cancel(id)
+
+        assertNull(
+            AlarmStore.find(context, id),
+            "the cancellation must remove the record of the alarm"
+        )
+        assertTrue(
+            scheduledAlarms().isEmpty(),
+            "the registration of the old receiver must be removed - a cancelled alarm must not fire"
+        )
+    }
+
+    /**
+     * A replacement has to cancel the registration of the previous receiver as well.
+     *
+     * Otherwise the old alarm stays armed next to the new one: two alarms for one task,
+     * and the old one fires with a trigger time that was replaced long ago.
+     */
+    @Test
+    fun replaceCancelsThePendingIntentOfThePreviousReceiver() {
+        val id = "task-replace-other-receiver"
+        val old = futureIn(hours = 1)
+        val new = futureIn(hours = 5)
+        val record = metadata(
+            id = id,
+            atEpochMillis = old,
+            worker = "com.example.OldWorker",
+            receiver = FirstAlarmReceiver::class.java.name
+        )
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, FirstAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+        assertEquals(1, scheduledAlarms().size, "precondition: exactly one registration")
+
+        val scheduler = newScheduler(context, SecondAlarmReceiver::class.java)
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = new),
+                workerClassName = "com.example.NewWorker",
+                inputJson = "{\"v\":2}",
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.ACCEPTED, result, "a REPLACE request is accepted")
+
+        val alarm = requireNotNull(scheduledAlarms().singleOrNull()) {
+            "exactly one alarm must be registered - the old receiver must not stay armed: " +
+                scheduledAlarms().joinToString { it.triggerAtMs.toString() }
+        }
+        assertEquals(new, alarm.triggerAtMs, "the registration must carry the new trigger time")
+        assertEquals(
+            SecondAlarmReceiver::class.java.name,
+            receiverOf(alarm),
+            "the new alarm must reach the receiver of the current version of the app"
+        )
+
+        val stored = AlarmStore.find(context, id)
+        assertNotNull(stored, "the record of the alarm must survive")
+        assertEquals(new, stored?.atEpochMillis, "the trigger time must be replaced")
+        assertEquals("com.example.NewWorker", stored?.workerClassName, "the worker must be replaced")
+    }
+
+    /**
+     * A record that names a receiver that cannot be loaded any more is restored with the
+     * fallback of the reconciliation — and the cancellation has to remove *that*
+     * registration, even when the scheduler of the current version of the app uses another
+     * receiver.
+     */
+    @Test
+    fun cancelRemovesTheRegistrationThatTheReconciliationCreatedWithTheFallback() {
+        val id = "task-fallback-receiver"
+        persist(
+            metadata(
+                id = id,
+                atEpochMillis = futureIn(),
+                receiver = "com.example.GoneReceiver"
+            )
+        )
+
+        // The reconciliation falls back to the receiver of its caller.
+        assertEquals(1, ExactAlarms.reconcile(context, FirstAlarmReceiver::class.java))
+        assertEquals(
+            FirstAlarmReceiver::class.java.name,
+            receiverOf(scheduledAlarms().single()),
+            "the restored alarm must reach the fallback receiver"
+        )
+
+        val scheduler = newScheduler(context, SecondAlarmReceiver::class.java)
+        scheduler.cancel(id)
+
+        assertNull(AlarmStore.find(context, id), "the record of the alarm must be removed")
+        assertTrue(
+            scheduledAlarms().isEmpty(),
+            "the registration of the fallback receiver must be removed"
+        )
+    }
+
+    /**
+     * A record written before the receiver class was stored is restored with the fallback
+     * of the reconciliation — and its registration is cancelled the same way.
+     */
+    @Test
+    fun aRecordWithoutARceiverClassIsCancelledThroughTheFallbackOfTheReconciliation() {
+        val id = "task-legacy-record"
+        persist(metadata(id = id, atEpochMillis = futureIn(), receiver = null))
+
+        assertEquals(1, ExactAlarms.reconcile(context, FirstAlarmReceiver::class.java))
+        assertEquals(
+            FirstAlarmReceiver::class.java.name,
+            receiverOf(scheduledAlarms().single()),
+            "the restored alarm must reach the fallback receiver"
+        )
+
+        val scheduler = newScheduler(context, SecondAlarmReceiver::class.java)
+        scheduler.cancel(id)
+
+        assertNull(AlarmStore.find(context, id), "the record of the alarm must be removed")
+        assertTrue(
+            scheduledAlarms().isEmpty(),
+            "the registration of the fallback receiver must be removed"
+        )
+    }
+
+    /** A second cancellation of the same id does nothing and does not fail. */
+    @Test
+    fun aRepeatedCancelIsIdempotent() {
+        val id = "task-cancel-twice"
+        val record = metadata(
+            id = id,
+            atEpochMillis = futureIn(),
+            receiver = FirstAlarmReceiver::class.java.name
+        )
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, FirstAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+
+        val scheduler = newScheduler(context, SecondAlarmReceiver::class.java)
+        scheduler.cancel(id)
+        scheduler.cancel(id)
+
+        assertNull(AlarmStore.find(context, id), "the record must stay removed")
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may survive the cancellation")
+    }
+
+    /** The cancellation with an unchanged receiver keeps working as before. */
+    @Test
+    fun cancelWithTheSameReceiverRemovesTheRegistration() {
+        val id = "task-cancel-same-receiver"
+        val at = futureIn()
+        val record = metadata(
+            id = id,
+            atEpochMillis = at,
+            receiver = FirstAlarmReceiver::class.java.name
+        )
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, FirstAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+
+        val scheduler = newScheduler(context, FirstAlarmReceiver::class.java)
+        scheduler.cancel(id)
+
+        assertNull(AlarmStore.find(context, id), "the record of the alarm must be removed")
+        assertTrue(scheduledAlarms().isEmpty(), "the registration must be removed")
+    }
+
     // ---- malformed state ---------------------------------------------------------------
 
     /** A broken row is removed with a diagnostic — the other alarms are still restored. */

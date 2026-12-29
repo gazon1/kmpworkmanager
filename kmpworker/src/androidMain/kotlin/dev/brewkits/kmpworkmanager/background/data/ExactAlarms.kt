@@ -175,6 +175,15 @@ internal object ExactAlarms {
             return false
         }
 
+        // The record has to name the receiver the alarm is really registered with: a
+        // cancellation looks the PendingIntent up by the component of the record. A record
+        // that named a receiver which cannot be loaded any more (the host app renamed it)
+        // was restored with the fallback — the record is updated to say so, otherwise the
+        // cancellation would look for a component that was never registered.
+        if (current.receiverClassName != receiverClass.name) {
+            AlarmStore.save(context, current.copy(receiverClassName = receiverClass.name))
+        }
+
         Logger.i(
             LogTags.ALARM,
             "Restored alarm '${current.id}' → ${current.atEpochMillis}ms " +
@@ -255,38 +264,86 @@ internal object ExactAlarms {
      *
      * Both are removed under [lock], so a reconciliation that is running at the same time
      * cannot re-create the alarm from an older snapshot.
+     *
+     * **The receiver of the registration.** The component of a PendingIntent is part of
+     * its identity: a PendingIntent that was registered for `OldAlarmReceiver` is not the
+     * PendingIntent of `NewAlarmReceiver`, even when the request code and the task id are
+     * the same. A cancellation that only looked at the receiver of the current version of
+     * the app would therefore leave the registration of an alarm whose receiver changed
+     * (an app update that renamed the receiver) alive — and that alarm could fire after it
+     * was cancelled. The record is read first: it names the receiver the alarm was
+     * registered with.
+     *
+     * The registration is cancelled **before** the record is removed: a record must never
+     * claim an alarm that is still armed, and a cancellation that failed to find the
+     * registration must not pretend that the alarm is gone.
      */
     fun cancel(context: Context, id: String, receiverClass: Class<out AlarmReceiver>?) =
         synchronized(lock) {
+            val metadata = AlarmStore.find(context, id)
+            cancelRegisteredPendingIntents(
+                context,
+                id,
+                storedReceiverClassName = metadata?.receiverClassName,
+                receiverClass = receiverClass
+            )
             AlarmStore.remove(context, id)
-            if (receiverClass != null) cancelPendingIntent(context, id, receiverClass)
         }
 
     /**
-     * Cancels the [PendingIntent] of an alarm in AlarmManager, without touching the store.
+     * Cancels the [PendingIntent] of an alarm in AlarmManager — every component the alarm
+     * may have been registered with — without touching the store.
      *
-     * `FLAG_NO_CREATE` looks the pending intent up without creating one, so an alarm that
-     * was never scheduled is not affected.
+     * The candidates are:
+     *
+     * - the receiver stored with the record: the receiver the alarm was registered with;
+     * - the receiver of the caller: the receiver of the current version of the app;
+     * - the default receiver of the library: the fallback a record whose receiver class
+     *   cannot be loaded any more was restored with.
+     *
+     * A candidate that was never registered is a no-op — the lookup uses `FLAG_NO_CREATE`,
+     * so it creates nothing.
+     *
+     * The receiver is looked up by **name**: a record may name a receiver that cannot be
+     * loaded any more, and the registration of that receiver still has to be found. The
+     * component of the lookup intent is the one the registration was created with — the
+     * package of the app and the name of the receiver class.
      */
     @Suppress("TooGenericExceptionCaught") // The exact type varies by API level and OEM.
-    fun cancelPendingIntent(context: Context, id: String, receiverClass: Class<out AlarmReceiver>) {
-        try {
-            val intent = Intent(context, receiverClass).apply {
-                putExtra(AlarmReceiver.EXTRA_TASK_ID, id)
+    fun cancelRegisteredPendingIntents(
+        context: Context,
+        id: String,
+        storedReceiverClassName: String? = null,
+        receiverClass: Class<out AlarmReceiver>? = null
+    ) {
+        val candidates = LinkedHashSet<String>()
+        storedReceiverClassName?.let { candidates.add(it) }
+        receiverClass?.let { candidates.add(it.name) }
+        candidates.add(DefaultAlarmReceiver::class.java.name)
+        for (candidate in candidates) {
+            try {
+                // The component of the registration is the package of the context (the app)
+                // and the name of the receiver class — the very component the PendingIntent
+                // was created with (`Intent(context, receiverClass)`). The class itself does
+                // not have to exist any more: a record may name a receiver the app does not
+                // have any more, and its registration still has to be found.
+                val intent = Intent()
+                    .setClassName(context.packageName, candidate)
+                    .putExtra(AlarmReceiver.EXTRA_TASK_ID, id)
+                val existing = PendingIntent.getBroadcast(
+                    context,
+                    PendingIntentCodes.forTaskId(id),
+                    intent,
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (existing != null) {
+                    alarmManager(context).cancel(existing)
+                    existing.cancel()
+                    Logger.d(LogTags.ALARM, "Cancelled AlarmManager PendingIntent for '$id'")
+                }
+            } catch (e: Exception) {
+                Logger.w(LogTags.ALARM, "Failed to cancel AlarmManager PendingIntent for '$id'", e)
             }
-            val existing = PendingIntent.getBroadcast(
-                context,
-                PendingIntentCodes.forTaskId(id),
-                intent,
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-            )
-            if (existing != null) {
-                alarmManager(context).cancel(existing)
-                existing.cancel()
-                Logger.d(LogTags.ALARM, "Cancelled AlarmManager PendingIntent for '$id'")
-            }
-        } catch (e: Exception) {
-            Logger.w(LogTags.ALARM, "Failed to cancel AlarmManager PendingIntent for '$id'", e)
         }
     }
 

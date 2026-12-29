@@ -676,7 +676,19 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
 
             // Cancel any stale PendingIntent first (idempotency guard — handles divergence between
             // AlarmStore and AlarmManager state, e.g. after AlarmStore clear without AlarmManager cancel).
-            ExactAlarms.cancelPendingIntent(context, id, receiverClass)
+            //
+            // The previous registration has to be cancelled with the receiver it was registered
+            // with: the component of a PendingIntent is part of its identity, so a receiver that
+            // changed (an app update that renamed the receiver) leaves the old registration
+            // alive — the old alarm would fire next to the new one, with a trigger time that
+            // was replaced long ago. The previous record is read before it is overwritten.
+            val previous = AlarmStore.find(context, id)
+            ExactAlarms.cancelRegisteredPendingIntents(
+                context,
+                id,
+                storedReceiverClassName = previous?.receiverClassName,
+                receiverClass = receiverClass
+            )
 
             // Save BEFORE arming, on purpose: the alarm can fire the instant it is set, and
             // AlarmReceiver/AlarmBootReceiver need the metadata to already be there. The cost of
@@ -697,7 +709,12 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 // attempt to schedule the same id.
                 Logger.e(LogTags.ALARM, "AlarmManager refused exact alarm '$id' — rolling back stored metadata")
                 AlarmStore.remove(context, id)
-                ExactAlarms.cancelPendingIntent(context, id, receiverClass)
+                ExactAlarms.cancelRegisteredPendingIntents(
+                    context,
+                    id,
+                    storedReceiverClassName = metadata.receiverClassName,
+                    receiverClass = receiverClass
+                )
                 ScheduleResult.REJECTED_OS_POLICY
             }
         }
