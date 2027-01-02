@@ -52,9 +52,11 @@ internal enum class AlarmCancellation {
  * - A record whose time has passed is **dropped**, not fired. An exact alarm that was due
  *   while the app was not running cannot be delivered at its time any more, and firing it
  *   right now would turn every missed alarm into an immediate burst of work — the opposite
- *   of what the caller asked for. The record is removed with a warning so that the loss is
- *   visible in the log. This is the same policy [AlarmStore.getFutureAlarms] has always
- *   applied to the records it pruned.
+ *   of what the caller asked for. The registration is cancelled **before** the record is
+ *   removed: a registration that stayed armed would deliver a broadcast for an alarm whose
+ *   record is gone, and the receiver would find no metadata for the task. The record is
+ *   removed with a warning so that the loss is visible in the log. This is the same policy
+ *   [AlarmStore.getFutureAlarms] has always applied to the records it pruned.
  * - A malformed record is removed with a diagnostic; it can neither be restored nor
  *   interpreted. Every other record is restored regardless.
  * - A record is **never** removed because the exact-alarm permission is missing at that
@@ -171,22 +173,50 @@ internal object ExactAlarms {
             return false
         }
 
+        // The receiver the alarm is (or would be) registered with. The overdue cleanup
+        // below needs it too: it cancels the registration of the very alarm it drops.
         val receiverClass = resolveReceiverClass(current, fallbackReceiverClass)
-        if (receiverClass == null) {
-            Logger.w(
-                LogTags.ALARM,
-                "Alarm '${current.id}' names no receiver class and no fallback is available — not restored"
-            )
-            return false
-        }
 
         if (current.atEpochMillis <= System.currentTimeMillis()) {
             // Documented policy: an overdue alarm is dropped, not fired as a catch-up.
+            //
+            // The registration is cancelled FIRST. A registration that stayed armed would
+            // deliver a broadcast for an alarm whose record is gone: the receiver would
+            // find no metadata for the task, and the task would be lost. The record is
+            // removed only after the cancellation was confirmed - a cancellation that
+            // failed keeps the record and its overflow file, because the alarm may still
+            // be armed and an armed alarm without its input is a broken alarm.
+            val cancellation = cancelRegisteredPendingIntents(
+                context,
+                current.id,
+                storedReceiverClassName = current.receiverClassName,
+                receiverClass = receiverClass
+            )
+            if (cancellation == AlarmCancellation.FAILED) {
+                Logger.e(
+                    LogTags.ALARM,
+                    "Alarm '${current.id}' was due at ${current.atEpochMillis}ms and is overdue — " +
+                        "its registration could not be cancelled, so the record is kept: the alarm " +
+                        "may still be armed."
+                )
+                return false
+            }
             AlarmStore.remove(context, current.id)
+            // The overflow file of the alarm is released together with its record: the
+            // registration is gone, so nothing can read the file any more.
+            OverflowFileRegistry.consumeAndDelete(context, current.id)
             Logger.w(
                 LogTags.ALARM,
                 "Alarm '${current.id}' was due at ${current.atEpochMillis}ms and is overdue — " +
                     "dropped instead of fired late."
+            )
+            return false
+        }
+
+        if (receiverClass == null) {
+            Logger.w(
+                LogTags.ALARM,
+                "Alarm '${current.id}' names no receiver class and no fallback is available — not restored"
             )
             return false
         }

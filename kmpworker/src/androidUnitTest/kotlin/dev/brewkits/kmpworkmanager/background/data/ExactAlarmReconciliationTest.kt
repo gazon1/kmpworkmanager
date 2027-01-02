@@ -28,6 +28,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAlarmManager
+import java.io.File
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -237,6 +238,27 @@ class ExactAlarmReconciliationTest {
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
         return NativeTaskScheduler(ctx)
     }
+
+    /**
+     * The registry entry of the overflow file of a task.
+     *
+     * The registry files the entry under the percent-encoded id - the ids of the tests
+     * below consist of letters, digits and dashes only, and those are encoded as they are.
+     */
+    private fun overflowEntryFile(id: String): File =
+        File(File(context.cacheDir, "overflow_registry"), id + ".path")
+
+    /** The path of the overflow file of a task, or `null` when the task has none. */
+    private fun overflowPath(id: String): String? {
+        val entry = overflowEntryFile(id)
+        return if (entry.exists()) entry.readText() else null
+    }
+
+    /**
+     * An input that does not fit into the extras of an intent: the scheduling path spills
+     * it into a file of the cache directory (above [NativeTaskScheduler.OVERFLOW_THRESHOLD_BYTES]).
+     */
+    private fun overflowingInput(): String = "{\"payload\":\"" + "x".repeat(20_000) + "\"}"
 
     /**
      * Waits until the observed thread has either finished or is waiting for the lock of the
@@ -1602,6 +1624,288 @@ class ExactAlarmReconciliationTest {
         assertNotNull(
             AlarmStore.find(context, id),
             "the record must survive a rollback that could not cancel the registration"
+        )
+    }
+
+    // ---- the resources of an exact alarm -----------------------------------------------
+
+    /**
+     * An overdue alarm is dropped - but its registration has to be cancelled first.
+     *
+     * A registration that stayed armed would deliver a broadcast for an alarm whose
+     * record is gone: the receiver would find no metadata for the task, and the task
+     * would be lost. The overdue alarm must not fire - and it must not fire *broken*.
+     */
+    @Test
+    fun anOverdueRegisteredAlarmMustBeCancelledBeforeItsRecordIsRemoved() {
+        val id = "task-overdue-registered"
+        val overdue = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1)
+        val record = metadata(id = id, atEpochMillis = overdue)
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+        assertEquals(1, scheduledAlarms().size, "precondition: exactly one registration")
+
+        val restored = ExactAlarms.reconcile(context, DefaultAlarmReceiver::class.java)
+
+        assertEquals(0, restored, "an overdue alarm is dropped, not restored")
+        assertTrue(
+            scheduledAlarms().isEmpty(),
+            "the registration of the overdue alarm must be cancelled - it must not fire without its record"
+        )
+        assertNull(
+            AlarmStore.find(context, id),
+            "the record of the dropped alarm must be removed"
+        )
+    }
+
+    /**
+     * An overdue alarm whose registration cannot be cancelled keeps everything.
+     *
+     * The registration may still be armed, so the record - and the overflow file the
+     * input of the alarm was spilled into - have to survive: an armed alarm without its
+     * input is a broken alarm. The record is recoverable - the reconciliation restores
+     * the alarm at the next start of the app.
+     */
+    @Test
+    @Config(shadows = [FailingCancellationShadow::class])
+    fun anOverdueAlarmWhoseRegistrationCannotBeCancelledKeepsItsRecordAndItsInput() {
+        val id = "task-overdue-failed-cancel"
+        val overdue = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1)
+        val record = metadata(id = id, atEpochMillis = overdue)
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+        val overflow = File(context.cacheDir, "kmp_input_overdue.json").apply { writeText("{}") }
+        OverflowFileRegistry.register(context, id, overflow.absolutePath)
+
+        FailingCancellationShadow.failNextCancellation = true
+        val restored = ExactAlarms.reconcile(context, DefaultAlarmReceiver::class.java)
+
+        assertEquals(0, restored, "an overdue alarm is dropped, not restored")
+        assertNotNull(
+            AlarmStore.find(context, id),
+            "the record must survive a cancellation that failed - the alarm may still be armed"
+        )
+        assertEquals(
+            1,
+            scheduledAlarms().size,
+            "the registration must survive a cancellation that failed"
+        )
+        assertTrue(overflow.exists(), "the overflow file must survive a cancellation that failed")
+        assertEquals(
+            overflow.absolutePath,
+            overflowPath(id),
+            "the registry entry must survive a cancellation that failed"
+        )
+    }
+
+    /**
+     * A cancellation that failed keeps the overflow file of the task.
+     *
+     * The alarm may still be armed, and the receiver of an armed alarm reads its input
+     * from that file: a file that was deleted anyway would leave the task without its
+     * input.
+     */
+    @Test
+    @Config(shadows = [FailingCancellationShadow::class])
+    fun aFailedCancellationKeepsTheOverflowInputFile() {
+        val id = "task-cancel-overflow"
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.MyWorker",
+                inputJson = overflowingInput(),
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+        assertEquals(ScheduleResult.ACCEPTED, result, "precondition: the alarm is scheduled")
+        val overflow = requireNotNull(overflowPath(id)) {
+            "precondition: the input of the alarm is spilled into a file"
+        }
+        assertTrue(File(overflow).exists(), "precondition: the overflow file exists")
+        assertEquals(1, scheduledAlarms().size, "precondition: exactly one registration")
+
+        FailingCancellationShadow.failNextCancellation = true
+        scheduler.cancel(id)
+
+        assertNotNull(
+            AlarmStore.find(context, id),
+            "the record must survive a failed cancellation - the alarm may still be armed"
+        )
+        assertEquals(
+            1,
+            scheduledAlarms().size,
+            "the registration must survive a failed cancellation"
+        )
+        assertTrue(
+            File(overflow).exists(),
+            "the overflow file must survive a failed cancellation - an armed alarm needs its input"
+        )
+        assertEquals(
+            overflow,
+            overflowPath(id),
+            "the registry entry must survive a failed cancellation"
+        )
+    }
+
+    /**
+     * The creation of the PendingIntent fails: the rollback releases the overflow file of
+     * the refused alarm together with its record.
+     */
+    @Test
+    @Config(shadows = [FailingPendingIntentShadow::class])
+    fun aFailedPendingIntentCreationCleansUpOverflowAfterSuccessfulRollback() {
+        val id = "task-failed-creation-overflow"
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.MyWorker",
+                inputJson = overflowingInput(),
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result, "the failure must be reported")
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may survive the failed creation")
+        assertNull(AlarmStore.find(context, id), "the record of the refused alarm must be rolled back")
+        assertNull(
+            overflowPath(id),
+            "the registry entry of the refused alarm must be released - the file is orphaned otherwise"
+        )
+        assertTrue(
+            context.cacheDir.listFiles { file -> file.name.startsWith("kmp_input_") }?.isEmpty() ?: true,
+            "the overflow file of the refused alarm must be deleted"
+        )
+    }
+
+    /**
+     * The registration of the new alarm is refused: the rollback releases the overflow
+     * file of the refused alarm together with its record.
+     */
+    @Test
+    @Config(shadows = [FailingRegistrationShadow::class])
+    fun aFailedRegistrationCleansUpOverflowAfterSuccessfulRollback() {
+        val id = "task-failed-registration-overflow"
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.MyWorker",
+                inputJson = overflowingInput(),
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result, "the refusal must be reported")
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may survive the refusal")
+        assertNull(AlarmStore.find(context, id), "the record of the refused alarm must be rolled back")
+        assertNull(
+            overflowPath(id),
+            "the registry entry of the refused alarm must be released - the file is orphaned otherwise"
+        )
+        assertTrue(
+            context.cacheDir.listFiles { file -> file.name.startsWith("kmp_input_") }?.isEmpty() ?: true,
+            "the overflow file of the refused alarm must be deleted"
+        )
+    }
+
+    /**
+     * The rollback could not cancel the registration: the record **and** the overflow file
+     * of the refused alarm survive - the alarm may still be armed, and an armed alarm
+     * without its input is a broken alarm.
+     */
+    @Test
+    @Config(shadows = [FailingRegistrationAndCancellationShadow::class])
+    fun aFailedRollbackPreservesOverflowForPotentiallyArmedAlarm() {
+        val id = "task-failed-rollback-overflow"
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.MyWorker",
+                inputJson = overflowingInput(),
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result, "the refusal must be reported")
+        assertNotNull(
+            AlarmStore.find(context, id),
+            "the record must survive a rollback that could not cancel the registration"
+        )
+        val overflow = requireNotNull(overflowPath(id)) {
+            "the registry entry of the refused alarm must survive - the alarm may still be armed"
+        }
+        assertTrue(
+            File(overflow).exists(),
+            "the overflow file must survive a rollback that could not cancel the registration"
+        )
+    }
+
+    /**
+     * A replacement whose new input fits into the intent releases the overflow file of the
+     * previous alarm: the previous registration is gone, so nothing can read that file
+     * any more, and it must not stay bound to the task id.
+     */
+    @Test
+    fun replacingLargeInputWithSmallInputDeletesPreviousOverflow() {
+        val id = "task-replace-overflow"
+        val scheduler = newScheduler(context)
+
+        val scheduled = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.MyWorker",
+                inputJson = overflowingInput(),
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+        assertEquals(ScheduleResult.ACCEPTED, scheduled, "precondition: the alarm is scheduled")
+        val overflow = requireNotNull(overflowPath(id)) {
+            "precondition: the input of the alarm is spilled into a file"
+        }
+        assertTrue(File(overflow).exists(), "precondition: the overflow file exists")
+
+        val replaced = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn(hours = 5)),
+                workerClassName = "com.example.MyWorker",
+                inputJson = "{\"v\":2}",
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.ACCEPTED, replaced, "the replacement must be accepted")
+        assertNull(
+            overflowPath(id),
+            "the registry entry of the previous alarm must be released - the file is orphaned otherwise"
+        )
+        assertFalse(
+            File(overflow).exists(),
+            "the overflow file of the previous alarm must be deleted - it is orphaned otherwise"
+        )
+        val intent = Shadows.shadowOf(scheduledAlarms().single().operation).savedIntent
+        assertEquals(
+            "{\"v\":2}",
+            intent.getStringExtra(AlarmReceiver.EXTRA_INPUT_JSON),
+            "the new alarm carries its input in the intent"
         )
     }
 }

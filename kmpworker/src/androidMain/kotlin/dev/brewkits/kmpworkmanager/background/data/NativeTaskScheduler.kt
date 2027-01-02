@@ -703,6 +703,13 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 return@synchronized ScheduleResult.REJECTED_OS_POLICY
             }
 
+            // The previous alarm is gone now (its registration is cancelled), so the
+            // overflow file it spilled its input into is released with it: nothing can
+            // read that file any more. The new alarm spills its own input when it is
+            // armed below - a new input that fits into the intent needs no file at all,
+            // and the file of the previous alarm must not stay bound to the task id.
+            OverflowFileRegistry.consumeAndDelete(context, id)
+
             // Save BEFORE arming, on purpose: the alarm can fire the instant it is set, and
             // AlarmReceiver/AlarmBootReceiver need the metadata to already be there. The cost of
             // that ordering is that a failure to arm leaves the row behind — so undo it here.
@@ -740,6 +747,10 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                     )
                 } else {
                     AlarmStore.remove(context, id)
+                    // The refused alarm spilled its input into a file before the
+                    // registration failed. Nothing can read that file any more, so it is
+                    // released together with the record of the refused alarm.
+                    OverflowFileRegistry.consumeAndDelete(context, id)
                 }
                 ScheduleResult.REJECTED_OS_POLICY
             }
@@ -909,12 +920,26 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // The metadata AND the PendingIntent of the alarm, under the lock the
         // reconciliation uses: a reconciliation that is running at this moment must not
         // re-create the alarm from an older snapshot of the store.
-        ExactAlarms.cancel(context, id, getAlarmReceiverClass())
+        val cancellation = ExactAlarms.cancel(context, id, getAlarmReceiverClass())
         // Free the overflow `cacheDir/kmp_input_*.json` file (if any) that was associated
         // with this task. Pre-fix the file lingered until the 24 h sweep ran;
         // schedule-then-cancel-heavy workloads (e.g. user spamming draft saves) leaked
         // megabytes into cacheDir. v2.5 QA fix.
-        OverflowFileRegistry.consumeAndDelete(context, id)
+        //
+        // The file is released only when the registration is really gone. A cancellation
+        // that FAILED means the registration may still be armed: the alarm would fire and
+        // its receiver would read the input from a file that no longer exists - the task
+        // would run without its input. The file (and its registry entry) stay in that case;
+        // the alarm that may still be armed keeps the data it needs.
+        if (cancellation == AlarmCancellation.FAILED) {
+            Logger.e(
+                LogTags.ALARM,
+                "The registration of alarm '$id' could not be cancelled — the overflow file of " +
+                    "the task is kept, the alarm may still be armed."
+            )
+        } else {
+            OverflowFileRegistry.consumeAndDelete(context, id)
+        }
         // `id` may also be a chainId (cancel() serves both standalone tasks and chains —
         // both are enqueued as WorkManager unique work under this same id). Chain steps
         // register their overflow files under a derived per-step key (see createWorkRequest),
