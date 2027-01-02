@@ -181,9 +181,9 @@ class ExactAlarmReconciliationTest {
      * and a log of the writes.
      *
      * The pause is the window the race of the KEEP policy needs: the scheduling request
-     * reads the records of the store and is held there, so a concurrent scheduling of the
-     * same id happens exactly between the question ("is there already an alarm for this
-     * id?") and the action ("save the metadata and arm the alarm"). The pause sits on the
+     * reads the record of the id and is held there, so a concurrent scheduling of the same
+     * id happens exactly between the question ("is there already an alarm for this id?")
+     * and the action ("save the metadata and arm the alarm"). The pause sits on the
      * observed thread only, so the test itself is never blocked by it.
      *
      * The writes are logged so that a test can prove that a request did not touch the
@@ -192,6 +192,7 @@ class ExactAlarmReconciliationTest {
      */
     private inner class PausingReaderPreferences(
         private val delegate: SharedPreferences,
+        private val pausedKey: String,
         private val pausedThread: () -> Thread?
     ) : SharedPreferences by delegate {
 
@@ -200,15 +201,18 @@ class ExactAlarmReconciliationTest {
         private val pausedOnce = AtomicBoolean(false)
         private val writes = Collections.synchronizedList(mutableListOf<String>())
 
-        override fun getAll(): Map<String, *> {
+        override fun getString(key: String, defValue: String?): String? {
             // The value is read first: the request has to see the state of the store as it
             // was before the concurrent scheduling.
-            val snapshot = delegate.all
-            if (Thread.currentThread() === pausedThread() && pausedOnce.compareAndSet(false, true)) {
+            val value = delegate.getString(key, defValue)
+            if (key == pausedKey &&
+                Thread.currentThread() === pausedThread() &&
+                pausedOnce.compareAndSet(false, true)
+            ) {
                 reached.countDown()
                 resume.await(30, TimeUnit.SECONDS)
             }
-            return snapshot
+            return value
         }
 
         override fun edit(): SharedPreferences.Editor = RecordingEditor(delegate.edit())
@@ -740,7 +744,8 @@ class ExactAlarmReconciliationTest {
 
         val keeperThread = AtomicReference<Thread>()
         val preferences = PausingReaderPreferences(
-            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE)
+            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE),
+            alarmKeyPrefix + id
         ) { keeperThread.get() }
         val scheduler = newScheduler(PausingContext(context, preferences))
 
@@ -850,7 +855,8 @@ class ExactAlarmReconciliationTest {
 
         val firstThread = AtomicReference<Thread>()
         val preferences = PausingReaderPreferences(
-            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE)
+            context.getSharedPreferences(alarmPrefsName, Context.MODE_PRIVATE),
+            alarmKeyPrefix + id
         ) { firstThread.get() }
         val scheduler = newScheduler(PausingContext(context, preferences))
 

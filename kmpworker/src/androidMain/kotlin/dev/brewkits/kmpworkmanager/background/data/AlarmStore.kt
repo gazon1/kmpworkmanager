@@ -23,8 +23,7 @@ import org.json.JSONObject
  * content survives reboots even if cacheDir files are cleared.
  *
  * **Callers:**
- * - [NativeTaskScheduler.scheduleExactAlarm] — saves metadata after successful scheduling
- * - [NativeTaskScheduler.cancel] — removes metadata when an alarm is cancelled
+ * - [ExactAlarms] — saves, reads and removes the metadata of an exact alarm
  * - [AlarmBootReceiver] — reads all metadata on BOOT_COMPLETED to reschedule future alarms
  */
 internal object AlarmStore {
@@ -79,18 +78,37 @@ internal object AlarmStore {
     /**
      * Every persisted alarm record — including the ones whose time has passed.
      *
-     * **Why this exists next to [getFutureAlarms].** [getFutureAlarms] prunes the records
-     * whose time has passed while it reads them, so it cannot answer "what did we persist"
-     * — it answers "what is still to come". The recovery of the alarms needs the first
-     * question: a record that is overdue has to be handled by an explicit policy (see
-     * [ExactAlarms.reconcile]), not be silently dropped by the read that is supposed to
-     * restore it.
+     * The recovery of the alarms needs every record: a record that is overdue has to be
+     * handled by an explicit policy (see [ExactAlarms.reconcile]), not be silently dropped
+     * by the read that is supposed to restore it.
      *
      * A malformed record is removed with a diagnostic: it cannot be restored, and it
      * cannot be interpreted either. Every other record is returned untouched, no matter
      * how old it is.
      */
-    fun all(context: Context): List<AlarmMetadata> {
+    fun all(context: Context): List<AlarmMetadata> = readRecords(context)
+
+    /**
+     * The persisted records whose time is still to come.
+     *
+     * **The read does not prune.** A record that belongs to an alarm which may still be
+     * armed is not this method's to remove: only [ExactAlarms.reconcile] decides what
+     * happens to an overdue record, and it cancels the registration of the alarm before it
+     * removes the record. A read that dropped the record on its own would leave an armed
+     * alarm without the metadata its receiver needs.
+     */
+    fun getFutureAlarms(context: Context): List<AlarmMetadata> {
+        val now = System.currentTimeMillis()
+        return readRecords(context).filter { it.atEpochMillis > now }
+    }
+
+    /**
+     * Reads every persisted record.
+     *
+     * A malformed record is removed with a diagnostic: it can neither be restored, nor
+     * interpreted.
+     */
+    private fun readRecords(context: Context): List<AlarmMetadata> {
         return try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val malformed = mutableListOf<String>()
@@ -162,8 +180,8 @@ internal object AlarmStore {
      * 1. A ghost entry in SharedPreferences — `AlarmStore.remove()` never ran
      * 2. A physical `kmp_input_*.json` file in `cacheDir` — `overflowFilePath` never deleted
      *
-     * `getFutureAlarms()` prunes past entries on BOOT_COMPLETED, but devices that rarely
-     * reboot accumulate both types of stale data. Call this at app startup or periodically.
+     * The reconciliation drops the overdue records, but devices that rarely reboot
+     * accumulate both types of stale data. Call this at app startup or periodically.
      *
      * @param maxAgeMs Cutoff relative to `now`. Entries/files older than this are removed.
      *   Default: 24 hours. The 24 h window ensures in-progress tasks (which run well within
@@ -181,7 +199,7 @@ internal object AlarmStore {
                 .filterKeys { it.startsWith(KEY_PREFIX) }
                 .filter { (_, value) ->
                     try {
-                        JSONObject(value as String).getLong("atMs") < cutoff
+                        parse(value as String).atEpochMillis < cutoff
                     } catch (e: Exception) {
                         true  // Malformed entry — remove it too
                     }
@@ -230,49 +248,4 @@ internal object AlarmStore {
         return totalRemoved
     }
 
-    /**
-     * Returns all persisted alarm entries whose scheduled time is in the future.
-     * Past alarms are cleaned up automatically during this call.
-     */
-    fun getFutureAlarms(context: Context): List<AlarmMetadata> {
-        return try {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val now = System.currentTimeMillis()
-            val expired = mutableListOf<String>()
-            val result = prefs.all
-                .filterKeys { it.startsWith(KEY_PREFIX) }
-                .mapNotNull { (key, value) ->
-                    try {
-                        val json = JSONObject(value as String)
-                        val atMs = json.getLong("atMs")
-                        if (atMs <= now) {
-                            expired.add(key)
-                            null
-                        } else {
-                            AlarmMetadata(
-                                id = json.getString("id"),
-                                atEpochMillis = atMs,
-                                workerClassName = json.getString("worker"),
-                                inputJson = if (json.has("json")) json.getString("json") else null
-                            )
-                        }
-                    } catch (e: Exception) {
-                        Logger.w(LogTags.ALARM, "Skipping malformed alarm entry '$key'")
-                        expired.add(key)
-                        null
-                    }
-                }
-            // Clean up past / malformed entries
-            if (expired.isNotEmpty()) {
-                val editor = prefs.edit()
-                expired.forEach { editor.remove(it) }
-                editor.apply()
-                Logger.d(LogTags.ALARM, "Pruned ${expired.size} expired alarm entries")
-            }
-            result
-        } catch (e: Exception) {
-            Logger.e(LogTags.ALARM, "Failed to read alarm metadata", e)
-            emptyList()
-        }
-    }
 }

@@ -1,6 +1,5 @@
 package dev.brewkits.kmpworkmanager.background.data
 
-import android.app.AlarmManager
 import android.content.Context
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -146,21 +145,6 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         internal const val CHAIN_STEP_OUTPUT_BUDGET_BYTES = 6144
         private const val ZOMBIE_FILE_MAX_AGE_MS = 24 * 60 * 60 * 1000L // 24 hours
 
-        /**
-         * Hard ceiling on the `inputJson` an exact alarm's [AlarmStore.save] will persist.
-         *
-         * Unlike the Intent-extra path (which spills anything over [OVERFLOW_THRESHOLD_BYTES]
-         * to a `cacheDir` file — see the overflow branch below), [AlarmStore] always writes
-         * the FULL `inputJson` string into `SharedPreferences` so the value survives a reboot
-         * even if `cacheDir` is cleared (see [AlarmStore]'s class doc). That design has no
-         * upper bound of its own — an unusually large `inputJson` would previously be written
-         * as-is, growing the single `SharedPreferences` XML file every exact-alarm task
-         * shares (bloating parse/write time for ALL of them, not just the large one). 200 KB
-         * is generous for the input-JSON use case this trigger type targets (a small payload
-         * describing what to do) while still catching a clearly-pathological value before it
-         * reaches persistent storage.
-         */
-        private const val MAX_ALARM_PERSISTED_INPUT_JSON_BYTES = 200_000
         private val cleanupStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /**
@@ -345,7 +329,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         }
 
         val result = when (trigger) {
-            is TaskTrigger.Exact -> scheduleExactAlarm(id, trigger, workerClassName, constraints, inputJson, policy)
+            is TaskTrigger.Exact -> scheduleExactAlarm(id, trigger, workerClassName, inputJson, policy)
             is TaskTrigger.Periodic -> schedulePeriodicWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)
             is TaskTrigger.ContentUri -> scheduleContentUriWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)
             is TaskTrigger.Windowed -> {
@@ -595,167 +579,21 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         id: String,
         trigger: TaskTrigger.Exact,
         workerClassName: String,
-        constraints: Constraints,
         inputJson: String?,
         policy: ExistingPolicy
-    ): ScheduleResult {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val canSchedule = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) alarmManager.canScheduleExactAlarms() else true
-
-        Logger.i(LogTags.ALARM, "Package: ${context.packageName}, canSchedule: $canSchedule")
-
-        // The whole decision and the whole action run in ONE critical section — the lock of
-        // [ExactAlarms], the same lock the reconciliation and the cancellation take.
-        //
-        // **Why the decision has to be inside it.** The `KEEP` policy asks "is there already
-        // an alarm for this id?" — and the answer is only meaningful together with the action
-        // that follows it. Decided outside the lock, the answer is a snapshot that another
-        // scheduling can invalidate in the window between the question and the action: a
-        // concurrent `REPLACE` saves its metadata and registers its PendingIntent, and the
-        // `KEEP` request — which saw nothing — then cancels that PendingIntent and overwrites
-        // that metadata. A `KEEP` would have turned into a `REPLACE`, and the request that
-        // arrived second would have won. Two concurrent `KEEP` requests race the same way:
-        // both can see nothing and both write.
-        //
-        // Inside the lock the question and the action are atomic: a scheduling either happens
-        // completely before the critical section (and the `KEEP` request sees its record and
-        // keeps it) or completely after it (and the `REPLACE` request replaces the alarm the
-        // `KEEP` request has just registered — which is what a `REPLACE` is for). The lock is
-        // **process-local**: it protects against the races inside one process, it says nothing
-        // about a second process.
-        //
-        // The order of the checks inside the section is the order they had before: the `KEEP`
-        // guard comes first, so a `KEEP` request for an id that is already armed is accepted
-        // without a permission, without a payload check and without a receiver — it changes
-        // nothing at all.
-        return synchronized(ExactAlarms.lock) {
-            if (policy == ExistingPolicy.KEEP && AlarmStore.getFutureAlarms(context).any { it.id == id }) {
-                Logger.i(
-                    LogTags.ALARM,
-                    "Exact alarm '$id' already exists and the policy is KEEP — keeping the existing alarm " +
-                        "(its worker, its input and its trigger time stay untouched)."
-                )
-                return@synchronized ScheduleResult.ACCEPTED
-            }
-
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && !canSchedule) {
-                Logger.e(LogTags.ALARM, "SCHEDULE_EXACT_ALARM permission not granted — rejecting exact alarm for '$id'")
-                return@synchronized ScheduleResult.REJECTED_OS_POLICY
-            }
-
-            // AlarmStore.save() below always persists the FULL inputJson into SharedPreferences
-            // (unlike the Intent-extra path just below, which spills large payloads to a
-            // cacheDir file) — reject clearly-pathological sizes now rather than silently
-            // bloating the shared alarms.xml file every exact-alarm task reads/writes.
-            if (inputJson != null && inputJson.encodeToByteArray().size > MAX_ALARM_PERSISTED_INPUT_JSON_BYTES) {
-                Logger.e(
-                    LogTags.ALARM,
-                    "Rejecting exact alarm '$id': inputJson (${inputJson.encodeToByteArray().size} bytes) exceeds " +
-                        "the $MAX_ALARM_PERSISTED_INPUT_JSON_BYTES byte limit for AlarmStore persistence. " +
-                        "Exact alarms persist their full input to SharedPreferences for reboot-survival; " +
-                        "use a smaller payload or a different trigger type for large inputs."
-                )
-                return@synchronized ScheduleResult.REJECTED_OS_POLICY
-            }
-
-            val receiverClass = getAlarmReceiverClass() ?: return@synchronized ScheduleResult.REJECTED_OS_POLICY
-
-            // The intent and the PendingIntent are built by [ExactAlarms] — the same path the
-            // reconciliation uses to restore an alarm. Two paths that build a PendingIntent
-            // would drift apart (a different request code, a different receiver, a different
-            // spill threshold), and the drift would only show up as an alarm that never fires.
-            val metadata = AlarmStore.AlarmMetadata(
-                id = id,
-                atEpochMillis = trigger.atEpochMillis,
-                workerClassName = workerClassName,
-                inputJson = inputJson,
-                // The receiver of the alarm is stored with it: the reconciliation has to rebuild
-                // the very same PendingIntent, and a host app may have its own receiver.
-                receiverClassName = receiverClass.name
-            )
-
-            // Cancel any stale PendingIntent first (idempotency guard — handles divergence between
-            // AlarmStore and AlarmManager state, e.g. after AlarmStore clear without AlarmManager cancel).
-            //
-            // The previous registration has to be cancelled with the receiver it was registered
-            // with: the component of a PendingIntent is part of its identity, so a receiver that
-            // changed (an app update that renamed the receiver) leaves the old registration
-            // alive — the old alarm would fire next to the new one, with a trigger time that
-            // was replaced long ago. The previous record is read before it is overwritten.
-            val previous = AlarmStore.find(context, id)
-            val cancellation = ExactAlarms.cancelRegisteredPendingIntents(
-                context,
-                id,
-                storedReceiverClassName = previous?.receiverClassName,
-                receiverClass = receiverClass
-            )
-            if (cancellation == AlarmCancellation.FAILED) {
-                // The previous registration may still be armed. A new registration on top of
-                // it would leave two alarms for one logical task, and the old one would
-                // fire with the trigger time that was replaced long ago. The record of the
-                // previous alarm stays as it is: the alarm that is still registered keeps
-                // the data it needs, and the reconciliation restores it at the next start.
-                Logger.e(
-                    LogTags.ALARM,
-                    "The registration of the previous alarm '$id' could not be cancelled — " +
-                        "the replacement is refused and the previous record is kept."
-                )
-                return@synchronized ScheduleResult.REJECTED_OS_POLICY
-            }
-
-            // The previous alarm is gone now (its registration is cancelled), so the
-            // overflow file it spilled its input into is released with it: nothing can
-            // read that file any more. The new alarm spills its own input when it is
-            // armed below - a new input that fits into the intent needs no file at all,
-            // and the file of the previous alarm must not stay bound to the task id.
-            OverflowFileRegistry.consumeAndDelete(context, id)
-
-            // Save BEFORE arming, on purpose: the alarm can fire the instant it is set, and
-            // AlarmReceiver/AlarmBootReceiver need the metadata to already be there. The cost of
-            // that ordering is that a failure to arm leaves the row behind — so undo it here.
-            //
-            // Arming can still fail after canScheduleExactAlarms() returned true, and it used to
-            // throw straight out of the public enqueue() — a caller that reasonably expects a
-            // ScheduleResult got a crash, and AlarmStore was left claiming an alarm AlarmManager
-            // never accepted. See the rollback below.
-            AlarmStore.save(context, metadata)
-
-            if (ExactAlarms.arm(context, metadata, receiverClass)) {
-                ScheduleResult.ACCEPTED
-            } else {
-                // Roll the stored metadata back: AlarmStore must never claim an alarm that
-                // AlarmManager does not hold — the `ExistingPolicy.KEEP` guard above would
-                // otherwise honour the phantom forever and silently swallow every later
-                // attempt to schedule the same id.
-                Logger.e(LogTags.ALARM, "AlarmManager refused exact alarm '$id' — rolling back stored metadata")
-                val rollback = ExactAlarms.cancelRegisteredPendingIntents(
-                    context,
-                    id,
-                    storedReceiverClassName = metadata.receiverClassName,
-                    receiverClass = receiverClass
-                )
-                if (rollback == AlarmCancellation.FAILED) {
-                    // The registration of the refused alarm could not be cancelled: it may
-                    // still be armed, so the record has to survive. An armed alarm without
-                    // its record would fire without the data of the task — the record, on the
-                    // other hand, is recoverable: the reconciliation restores the alarm at
-                    // the next start of the app.
-                    Logger.e(
-                        LogTags.ALARM,
-                        "The registration of the refused alarm '$id' could not be cancelled — " +
-                            "the record is kept, the alarm may still be armed."
-                    )
-                } else {
-                    AlarmStore.remove(context, id)
-                    // The refused alarm spilled its input into a file before the
-                    // registration failed. Nothing can read that file any more, so it is
-                    // released together with the record of the refused alarm.
-                    OverflowFileRegistry.consumeAndDelete(context, id)
-                }
-                ScheduleResult.REJECTED_OS_POLICY
-            }
-        }
-    }
+    ): ScheduleResult =
+        // The lifecycle of an exact alarm belongs to [ExactAlarms]: it is the one place that
+        // knows how a record, a registration in AlarmManager and an overflow file belong
+        // together, and the one place that takes the lock the reconciliation takes.
+        ExactAlarms.schedule(
+            context = context,
+            id = id,
+            atEpochMillis = trigger.atEpochMillis,
+            workerClassName = workerClassName,
+            inputJson = inputJson,
+            receiverClass = getAlarmReceiverClass(),
+            policy = policy
+        )
 
     private fun buildOneTimeWorkRequest(
         id: String,
@@ -920,26 +758,14 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // The metadata AND the PendingIntent of the alarm, under the lock the
         // reconciliation uses: a reconciliation that is running at this moment must not
         // re-create the alarm from an older snapshot of the store.
-        val cancellation = ExactAlarms.cancel(context, id, getAlarmReceiverClass())
-        // Free the overflow `cacheDir/kmp_input_*.json` file (if any) that was associated
-        // with this task. Pre-fix the file lingered until the 24 h sweep ran;
-        // schedule-then-cancel-heavy workloads (e.g. user spamming draft saves) leaked
-        // megabytes into cacheDir. v2.5 QA fix.
         //
-        // The file is released only when the registration is really gone. A cancellation
-        // that FAILED means the registration may still be armed: the alarm would fire and
-        // its receiver would read the input from a file that no longer exists - the task
-        // would run without its input. The file (and its registry entry) stay in that case;
-        // the alarm that may still be armed keeps the data it needs.
-        if (cancellation == AlarmCancellation.FAILED) {
-            Logger.e(
-                LogTags.ALARM,
-                "The registration of alarm '$id' could not be cancelled — the overflow file of " +
-                    "the task is kept, the alarm may still be armed."
-            )
-        } else {
-            OverflowFileRegistry.consumeAndDelete(context, id)
-        }
+        // The overflow `cacheDir/kmp_input_*.json` file of the task is released with them.
+        // Pre-fix the file lingered until the 24 h sweep ran; schedule-then-cancel-heavy
+        // workloads (e.g. user spamming draft saves) leaked megabytes into cacheDir.
+        // v2.5 QA fix. The file is released only when the registration is really gone — a
+        // cancellation that FAILED means the alarm may still be armed, and an armed alarm
+        // whose input file is gone would run without its input.
+        ExactAlarms.cancel(context, id, getAlarmReceiverClass())
         // `id` may also be a chainId (cancel() serves both standalone tasks and chains —
         // both are enqueued as WorkManager unique work under this same id). Chain steps
         // register their overflow files under a derived per-step key (see createWorkRequest),

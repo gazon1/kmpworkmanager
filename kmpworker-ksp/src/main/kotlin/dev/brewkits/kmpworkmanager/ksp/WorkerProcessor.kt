@@ -163,59 +163,129 @@ class WorkerProcessor(
         }
     }
 
-    // ── Android factory ────────────────────────────────────────────────────────
+    // ── the generated factories ─────────────────────────────────────────────────
 
+    /**
+     * Generates `AndroidWorkerFactoryGenerated` — the factory of the workers that extend
+     * the Android-only `AndroidWorker`.
+     *
+     * Its providers map is a `ConcurrentHashMap`: the entries may be read by worker threads
+     * concurrently with the app-startup writes of a DI container. `mutableMapOf()`
+     * (LinkedHashMap) is not thread-safe for concurrent reads during structural modification.
+     */
     private fun generateAndroidFactory(workers: List<WorkerInfo>) {
-        val packageName = "dev.brewkits.kmpworkmanager.generated"
-        val workerFactoryClass = ClassName("dev.brewkits.kmpworkmanager.background.domain", "AndroidWorkerFactory")
-        val androidWorkerClass = ClassName("dev.brewkits.kmpworkmanager.background.domain", "AndroidWorker")
-        val concurrentHashMapClass = ClassName("java.util.concurrent", "ConcurrentHashMap")
-
-        // ConcurrentHashMap: providers may be read by worker threads concurrently with
-        // app-startup writes (DI container overrides). mutableMapOf() (LinkedHashMap) is
-        // not thread-safe for concurrent reads during structural modification.
+        val workerType = ClassName("dev.brewkits.kmpworkmanager.background.domain", "AndroidWorker")
+        val concurrentHashMap = ClassName("java.util.concurrent", "ConcurrentHashMap")
         val providersInit = CodeBlock.builder().apply {
-            add("%T<String, () -> %T?>().apply {\n", concurrentHashMapClass, androidWorkerClass)
+            add("%T<String, () -> %T?>().apply {\n", concurrentHashMap, workerType)
             workers.forEach { worker ->
-                add("    put(%S) { %T() as %T }\n", worker.name, worker.className, androidWorkerClass)
+                add("    put(%S) { %T() as %T }\n", worker.name, worker.className, workerType)
                 // Alias entries resolve to the same factory lambda as the canonical name
                 worker.aliases.forEach { alias ->
-                    add("    put(%S) { %T() as %T }  // alias for %S\n", alias, worker.className, androidWorkerClass, worker.name)
+                    add(
+                        "    put(%S) { %T() as %T }  // alias for %S\n",
+                        alias, worker.className, workerType, worker.name
+                    )
                 }
             }
             add("}")
         }.build()
 
-        val fileSpec = FileSpec.builder(packageName, "AndroidWorkerFactoryGenerated")
-            .addFileComment(AUTO_GENERATED_HEADER.format(workers.size, "Android"))
-            .addType(
-                TypeSpec.classBuilder("AndroidWorkerFactoryGenerated")
-                    .addSuperinterface(workerFactoryClass)
-                    .addKdoc(
-                        "Auto-generated Android worker factory.\n\n" +
-                        "Override individual [providers] entries to supply workers from a DI container:\n" +
-                        "```kotlin\n" +
-                        "AndroidWorkerFactoryGenerated().also {\n" +
-                        "    it.providers[\"SyncWorker\"] = { get<SyncWorker>() }\n" +
-                        "}\n" +
-                        "```"
+        generateFactory(
+            generatedClassName = "AndroidWorkerFactoryGenerated",
+            platform = "Android",
+            workers = workers,
+            factoryInterface = ClassName("dev.brewkits.kmpworkmanager.background.domain", "AndroidWorkerFactory"),
+            workerType = workerType,
+            providersType = concurrentHashMap.parameterizedBy(
+                String::class.asClassName(),
+                LambdaTypeName.get(returnType = workerType.copy(nullable = true))
+            ),
+            providersInitializer = providersInit,
+            kdoc = ANDROID_FACTORY_KDOC
+        )
+    }
+
+    /**
+     * Generates `WorkerFactoryGenerated` — the factory of the workers that extend the
+     * portable Core `Worker` interface.
+     *
+     * Unlike the Android factory, this one references Core types only, so the generated
+     * source compiles in a JVM source set as well as an Android one. That is what makes the
+     * JVM backend usable with `@Worker`-annotated workers without a second annotation or a
+     * second processor.
+     *
+     * Its providers map is a plain `mutableMapOf` (not `ConcurrentHashMap`) so the generated
+     * file stays platform-neutral; the Android factory keeps the concurrent map because it
+     * is only ever compiled against a JVM runtime.
+     */
+    private fun generatePortableFactory(workers: List<WorkerInfo>) {
+        val workerType = ClassName("dev.brewkits.kmpworkmanager.background.domain", "Worker")
+        val providersInit = CodeBlock.builder().apply {
+            // The explicit type arguments matter: without them Kotlin infers the map's value
+            // type as `() -> Worker` (non-null), which does not match the declared
+            // `MutableMap<String, () -> Worker?>` property type (the map is invariant).
+            add("mutableMapOf<String, () -> %T?>(\n", workerType)
+            workers.forEach { worker ->
+                add("    %S to { %T() as %T },\n", worker.name, worker.className, workerType)
+                worker.aliases.forEach { alias ->
+                    add(
+                        "    %S to { %T() as %T },  // alias for %S\n",
+                        alias, worker.className, workerType, worker.name
                     )
+                }
+            }
+            add(")")
+        }.build()
+
+        generateFactory(
+            generatedClassName = "WorkerFactoryGenerated",
+            platform = "portable",
+            workers = workers,
+            factoryInterface = ClassName("dev.brewkits.kmpworkmanager.background.domain", "WorkerFactory"),
+            workerType = workerType,
+            providersType = ClassName("kotlin.collections", "MutableMap").parameterizedBy(
+                String::class.asClassName(),
+                LambdaTypeName.get(returnType = workerType.copy(nullable = true))
+            ),
+            providersInitializer = providersInit,
+            kdoc = PORTABLE_FACTORY_KDOC
+        )
+    }
+
+    /**
+     * Generates one aggregating worker factory.
+     *
+     * The Android factory and the portable factory differ in their name, in the worker type
+     * they hold and in the map they use — the rest of the generated file is the same, so it
+     * is written once here.
+     */
+    private fun generateFactory(
+        generatedClassName: String,
+        platform: String,
+        workers: List<WorkerInfo>,
+        factoryInterface: ClassName,
+        workerType: ClassName,
+        providersType: TypeName,
+        providersInitializer: CodeBlock,
+        kdoc: String
+    ) {
+        val fileSpec = FileSpec.builder(PACKAGE_NAME, generatedClassName)
+            .addFileComment(AUTO_GENERATED_HEADER.format(workers.size, platform))
+            .addType(
+                TypeSpec.classBuilder(generatedClassName)
+                    .addSuperinterface(factoryInterface)
+                    .addKdoc(kdoc)
                     .addProperty(
-                        PropertySpec.builder(
-                            "providers",
-                            ClassName("java.util.concurrent", "ConcurrentHashMap").parameterizedBy(
-                                String::class.asClassName(),
-                                LambdaTypeName.get(returnType = androidWorkerClass.copy(nullable = true))
-                            )
-                        )
-                            .initializer(providersInit)
+                        PropertySpec.builder("providers", providersType)
+                            .initializer(providersInitializer)
                             .build()
                     )
                     .addFunction(
                         FunSpec.builder("createWorker")
                             .addModifiers(KModifier.OVERRIDE)
                             .addParameter("workerClassName", String::class)
-                            .returns(androidWorkerClass.copy(nullable = true))
+                            .returns(workerType.copy(nullable = true))
                             .addStatement("return providers[workerClassName]?.invoke()")
                             .build()
                     )
@@ -227,89 +297,7 @@ class WorkerProcessor(
         // an aggregating output — and it declares the files it was built from. See
         // dependenciesOf() for why the second half is not optional.
         fileSpec.writeTo(codeGenerator, dependenciesOf(workers))
-        logger.info("Generated: $packageName.AndroidWorkerFactoryGenerated")
-    }
-
-    // ── Portable factory ────────────────────────────────────────────────────────
-
-    /**
-     * Generates `WorkerFactoryGenerated` — a factory for workers that extend the portable
-     * Core `Worker` interface.
-     *
-     * Unlike the Android factory, this one references Core types only, so the generated
-     * source compiles in a JVM source set as well as an Android one. That is what makes the
-     * JVM backend usable with `@Worker`-annotated workers without a second annotation or a
-     * second processor.
-     *
-     * The providers map is a plain `mutableMapOf` (not `ConcurrentHashMap`) so the generated
-     * file stays platform-neutral; the Android factory keeps the concurrent map because it
-     * is only ever compiled against a JVM runtime.
-     */
-    private fun generatePortableFactory(workers: List<WorkerInfo>) {
-        val packageName = "dev.brewkits.kmpworkmanager.generated"
-        val workerFactoryClass = ClassName("dev.brewkits.kmpworkmanager.background.domain", "WorkerFactory")
-        val workerClass = ClassName("dev.brewkits.kmpworkmanager.background.domain", "Worker")
-
-        val providersInit = CodeBlock.builder().apply {
-            // The explicit type arguments matter: without them Kotlin infers the map's value
-            // type as `() -> Worker` (non-null), which does not match the declared
-            // `MutableMap<String, () -> Worker?>` property type (the map is invariant).
-            add("mutableMapOf<String, () -> %T?>(\n", workerClass)
-            workers.forEach { worker ->
-                add("    %S to { %T() as %T },\n", worker.name, worker.className, workerClass)
-                worker.aliases.forEach { alias ->
-                    add(
-                        "    %S to { %T() as %T },  // alias for %S\n",
-                        alias, worker.className, workerClass, worker.name
-                    )
-                }
-            }
-            add(")")
-        }.build()
-
-        val typeBuilder = TypeSpec.classBuilder("WorkerFactoryGenerated")
-            .addSuperinterface(workerFactoryClass)
-            .addKdoc(
-                "Auto-generated portable worker factory.\n\n" +
-                "Override individual [providers] entries to supply workers from a DI container:\n" +
-                "```kotlin\n" +
-                "WorkerFactoryGenerated().also {\n" +
-                "    it.providers[\"SyncWorker\"] = { get<SyncWorker>() }\n" +
-                "}\n" +
-                "```"
-            )
-
-        typeBuilder
-            .addProperty(
-                PropertySpec.builder(
-                    "providers",
-                    ClassName("kotlin.collections", "MutableMap").parameterizedBy(
-                        String::class.asClassName(),
-                        LambdaTypeName.get(returnType = workerClass.copy(nullable = true))
-                    )
-                )
-                    .initializer(providersInit)
-                    .build()
-            )
-            .addFunction(
-                FunSpec.builder("createWorker")
-                    .addModifiers(KModifier.OVERRIDE)
-                    .addParameter("workerClassName", String::class)
-                    .returns(workerClass.copy(nullable = true))
-                    .addStatement("return providers[workerClassName]?.invoke()")
-                    .build()
-            )
-
-        val fileSpec = FileSpec.builder(packageName, "WorkerFactoryGenerated")
-            .addFileComment(AUTO_GENERATED_HEADER.format(workers.size, "portable"))
-            .addType(typeBuilder.build())
-            .build()
-
-        // The factory is built from ALL @Worker-annotated classes of its platform, so it is
-        // an aggregating output — and it declares the files it was built from. See
-        // dependenciesOf() for why the second half is not optional.
-        fileSpec.writeTo(codeGenerator, dependenciesOf(workers))
-        logger.info("Generated: $packageName.WorkerFactoryGenerated")
+        logger.info("Generated: $PACKAGE_NAME.$generatedClassName")
     }
 
     /**
@@ -352,11 +340,32 @@ class WorkerProcessor(
     }
 
     companion object {
+        /** The package of the generated factories. */
+        private const val PACKAGE_NAME = "dev.brewkits.kmpworkmanager.generated"
+
         private val AUTO_GENERATED_HEADER = """
             AUTO-GENERATED by KSP WorkerProcessor — do not edit manually.
             Regenerate by rebuilding the project.
             Generated from %d @Worker annotated %s classes.
         """.trimIndent()
+
+        private const val ANDROID_FACTORY_KDOC =
+            "Auto-generated Android worker factory.\n\n" +
+                "Override individual [providers] entries to supply workers from a DI container:\n" +
+                "```kotlin\n" +
+                "AndroidWorkerFactoryGenerated().also {\n" +
+                "    it.providers[\"SyncWorker\"] = { get<SyncWorker>() }\n" +
+                "}\n" +
+                "```"
+
+        private const val PORTABLE_FACTORY_KDOC =
+            "Auto-generated portable worker factory.\n\n" +
+                "Override individual [providers] entries to supply workers from a DI container:\n" +
+                "```kotlin\n" +
+                "WorkerFactoryGenerated().also {\n" +
+                "    it.providers[\"SyncWorker\"] = { get<SyncWorker>() }\n" +
+                "}\n" +
+                "```"
     }
 }
 
