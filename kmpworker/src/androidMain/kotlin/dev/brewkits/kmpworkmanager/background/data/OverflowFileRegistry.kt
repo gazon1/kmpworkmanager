@@ -4,6 +4,7 @@ import android.content.Context
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
 import java.io.File
+import java.util.UUID
 
 /**
  * Tracks the `cacheDir/kmp_input_*.json` overflow files keyed by their owning task id.
@@ -59,9 +60,6 @@ internal object OverflowFileRegistry {
     private var legacyMigrationDone = false
     private val migrationLock = Any()
 
-    private fun registryDir(context: Context): File =
-        File(context.cacheDir, REGISTRY_DIR_NAME)
-
     /**
      * Percent-encodes every byte outside `[A-Za-z0-9-]`. Injective (distinct inputs never
      * collide) and always produces a filesystem-safe, traversal-safe name — see class doc.
@@ -83,7 +81,7 @@ internal object OverflowFileRegistry {
     }
 
     private fun entryFile(context: Context, taskId: String): File =
-        File(registryDir(context), encodeTaskIdForFilename(taskId) + ENTRY_SUFFIX)
+        File(File(context.cacheDir, REGISTRY_DIR_NAME), encodeTaskIdForFilename(taskId) + ENTRY_SUFFIX)
 
     /**
      * Writes `path` for `taskId`, atomically (temp file + rename, same volume as
@@ -226,6 +224,33 @@ internal object OverflowFileRegistry {
     }
 
     /**
+     * Writes [content] into a fresh overflow file of the cache directory and files it
+     * under [key].
+     *
+     * The overflow file is the one owner of the input of a task that does not fit into the
+     * extras of a broadcast (or into the payload of a work request): the path is handed to
+     * the receiver of the alarm, and the registry entry is what lets a cancellation find
+     * the file again and delete it.
+     *
+     * @param key the registry key of the owner of the file — the id of a task, or the
+     *   derived key of a chain step (see [chainStepKey]).
+     * @return the absolute path of the file, or `null` when it could not be written.
+     */
+    fun spill(context: Context, key: String, content: String): String? {
+        val file = File(context.cacheDir, "kmp_input_${UUID.randomUUID()}.json")
+        return try {
+            file.bufferedWriter().use { it.write(content) }
+            // Register it, so that the cancellation of the owner finds the file again.
+            register(context, key, file.absolutePath)
+            file.absolutePath
+        } catch (e: Exception) {
+            Logger.w(LogTags.ALARM, "OverflowFileRegistry.spill failed for '$key': ${e.message}", e)
+            file.delete()
+            null
+        }
+    }
+
+    /**
      * Separator between the parts of a registry key: a chain id and its step, a task id and
      * the id of one of its executions.
      *
@@ -265,7 +290,7 @@ internal object OverflowFileRegistry {
     fun consumeAndDeleteForChain(context: Context, chainId: String): Int {
         migrateLegacyEntriesIfNeeded(context)
         val encodedPrefix = encodeTaskIdForFilename("$chainId$KEY_SEPARATOR")
-        val dir = registryDir(context)
+        val dir = File(context.cacheDir, REGISTRY_DIR_NAME)
         val matches = try {
             dir.listFiles { file -> file.name.startsWith(encodedPrefix) && file.name.endsWith(ENTRY_SUFFIX) }
         } catch (e: Exception) {

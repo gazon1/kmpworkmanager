@@ -1,9 +1,6 @@
 package dev.brewkits.kmpworkmanager.background.data
 
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
@@ -11,6 +8,7 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.WorkRequest
 import dev.brewkits.kmpworkmanager.KmpWorkManagerRuntime
 import dev.brewkits.kmpworkmanager.backend.EXACT_FOLLOW_UP_UNSUPPORTED
 import dev.brewkits.kmpworkmanager.backend.validateChainPolicy
@@ -147,21 +145,6 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         internal const val CHAIN_STEP_OUTPUT_BUDGET_BYTES = 6144
         private const val ZOMBIE_FILE_MAX_AGE_MS = 24 * 60 * 60 * 1000L // 24 hours
 
-        /**
-         * Hard ceiling on the `inputJson` an exact alarm's [AlarmStore.save] will persist.
-         *
-         * Unlike the Intent-extra path (which spills anything over [OVERFLOW_THRESHOLD_BYTES]
-         * to a `cacheDir` file — see the overflow branch below), [AlarmStore] always writes
-         * the FULL `inputJson` string into `SharedPreferences` so the value survives a reboot
-         * even if `cacheDir` is cleared (see [AlarmStore]'s class doc). That design has no
-         * upper bound of its own — an unusually large `inputJson` would previously be written
-         * as-is, growing the single `SharedPreferences` XML file every exact-alarm task
-         * shares (bloating parse/write time for ALL of them, not just the large one). 200 KB
-         * is generous for the input-JSON use case this trigger type targets (a small payload
-         * describing what to do) while still catching a clearly-pathological value before it
-         * reaches persistent storage.
-         */
-        private const val MAX_ALARM_PERSISTED_INPUT_JSON_BYTES = 200_000
         private val cleanupStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /**
@@ -346,7 +329,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         }
 
         val result = when (trigger) {
-            is TaskTrigger.Exact -> scheduleExactAlarm(id, trigger, workerClassName, constraints, inputJson, policy)
+            is TaskTrigger.Exact -> scheduleExactAlarm(id, trigger, workerClassName, inputJson, policy)
             is TaskTrigger.Periodic -> schedulePeriodicWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)
             is TaskTrigger.ContentUri -> scheduleContentUriWork(id, trigger, workerClassName, constraints, inputJson, policy, taskMeta)
             is TaskTrigger.Windowed -> {
@@ -518,11 +501,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 .setInitialDelay(effectiveInitialDelayMs, TimeUnit.MILLISECONDS)
                 .setConstraints(wmConstraints)
                 .setInputData(payload)
-                .setBackoffCriteria(
-                    workData.backoffPolicy(constraints),
-                    workData.backoffDelayMs(constraints),
-                    TimeUnit.MILLISECONDS
-                )
+                .applyBackoff(constraints)
                 .addTag(TAG_KMP_TASK)
                 .addTag("type-periodic")
                 .addTag("id-$id")
@@ -600,114 +579,21 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         id: String,
         trigger: TaskTrigger.Exact,
         workerClassName: String,
-        constraints: Constraints,
         inputJson: String?,
         policy: ExistingPolicy
-    ): ScheduleResult {
-        if (policy == ExistingPolicy.KEEP && AlarmStore.getFutureAlarms(context).any { it.id == id }) {
-            return ScheduleResult.ACCEPTED
-        }
-
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val canSchedule = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) alarmManager.canScheduleExactAlarms() else true
-
-        Logger.i(LogTags.ALARM, "Package: ${context.packageName}, canSchedule: $canSchedule")
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && !canSchedule) {
-            Logger.e(LogTags.ALARM, "SCHEDULE_EXACT_ALARM permission not granted — rejecting exact alarm for '$id'")
-            return ScheduleResult.REJECTED_OS_POLICY
-        }
-
-        // AlarmStore.save() below always persists the FULL inputJson into SharedPreferences
-        // (unlike the Intent-extra path just below, which spills large payloads to a
-        // cacheDir file) — reject clearly-pathological sizes now rather than silently
-        // bloating the shared alarms.xml file every exact-alarm task reads/writes.
-        if (inputJson != null && inputJson.encodeToByteArray().size > MAX_ALARM_PERSISTED_INPUT_JSON_BYTES) {
-            Logger.e(
-                LogTags.ALARM,
-                "Rejecting exact alarm '$id': inputJson (${inputJson.encodeToByteArray().size} bytes) exceeds " +
-                    "the $MAX_ALARM_PERSISTED_INPUT_JSON_BYTES byte limit for AlarmStore persistence. " +
-                    "Exact alarms persist their full input to SharedPreferences for reboot-survival; " +
-                    "use a smaller payload or a different trigger type for large inputs."
-            )
-            return ScheduleResult.REJECTED_OS_POLICY
-        }
-
-        val receiverClass = getAlarmReceiverClass() ?: return ScheduleResult.REJECTED_OS_POLICY
-
-        val intent = Intent(context, receiverClass).apply {
-            putExtra(AlarmReceiver.EXTRA_TASK_ID, id)
-            putExtra(AlarmReceiver.EXTRA_WORKER_CLASS, workerClassName)
-            
-            if (inputJson != null) {
-                val bytes = inputJson.encodeToByteArray()
-                if (bytes.size <= OVERFLOW_THRESHOLD_BYTES) {
-                    putExtra(AlarmReceiver.EXTRA_INPUT_JSON, inputJson)
-                } else {
-                    val tempFile = java.io.File(context.cacheDir, "kmp_input_${java.util.UUID.randomUUID()}.json")
-                    try {
-                        tempFile.bufferedWriter().use { it.write(inputJson) }
-                        putExtra(AlarmReceiver.EXTRA_INPUT_JSON_FILE, tempFile.absolutePath)
-                        // Register so cancel(id) can find and delete this file. v2.5 QA fix —
-                        // previously the file was orphaned in cacheDir until the 24 h sweep ran.
-                        OverflowFileRegistry.register(context, id, tempFile.absolutePath)
-                    } catch (e: Exception) {
-                        return ScheduleResult.REJECTED_OS_POLICY
-                    }
-                }
-            }
-        }
-
-        // Cancel any stale PendingIntent first (idempotency guard — handles divergence between
-        // AlarmStore and AlarmManager state, e.g. after AlarmStore clear without AlarmManager cancel).
-        cancelAlarmManagerPendingIntent(id)
-
-        val pendingIntent = PendingIntent.getBroadcast(
-            context, taskIdToRequestCode(id), intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    ): ScheduleResult =
+        // The lifecycle of an exact alarm belongs to [ExactAlarms]: it is the one place that
+        // knows how a record, a registration in AlarmManager and an overflow file belong
+        // together, and the one place that takes the lock the reconciliation takes.
+        ExactAlarms.schedule(
+            context = context,
+            id = id,
+            atEpochMillis = trigger.atEpochMillis,
+            workerClassName = workerClassName,
+            inputJson = inputJson,
+            receiverClass = getAlarmReceiverClass(),
+            policy = policy
         )
-
-        // Save BEFORE arming, on purpose: the alarm can fire the instant it is set, and
-        // AlarmReceiver/AlarmBootReceiver need the metadata to already be there. The cost of
-        // that ordering is that a failure to arm leaves the row behind — so undo it here.
-        //
-        // Arming can still fail after canScheduleExactAlarms() returned true, and it used to
-        // throw straight out of the public enqueue() — a caller that reasonably expects a
-        // ScheduleResult got a crash, and AlarmStore was left claiming an alarm AlarmManager
-        // never accepted. See armExactAlarm for the rollback and why it catches broadly.
-        AlarmStore.save(context, AlarmStore.AlarmMetadata(id, trigger.atEpochMillis, workerClassName, inputJson))
-        return armExactAlarm(alarmManager, id, trigger.atEpochMillis, pendingIntent)
-    }
-
-    /**
-     * Arms the alarm and rolls the [AlarmStore] row back if AlarmManager refuses it.
-     *
-     * Returns [ScheduleResult.ACCEPTED] when the alarm is armed. On refusal the stored
-     * metadata and the PendingIntent are both removed, so [AlarmStore] never claims an alarm that
-     * AlarmManager does not hold — a divergence the `ExistingPolicy.KEEP` guard in
-     * [scheduleExactAlarm] would otherwise honour forever, silently swallowing every later
-     * attempt to schedule the same id.
-     *
-     * Caught broadly rather than as `SecurityException` alone: the exact type varies by API
-     * level and OEM (revoked SCHEDULE_EXACT_ALARM, vendor alarm quotas, and no
-     * `canScheduleExactAlarms()` check at all below API 31), and guessing a narrower set
-     * would reopen the orphan-row bug for every type not listed. Nothing is swallowed — the
-     * failure is logged and surfaced as a typed [ScheduleResult].
-     */
-    @OptIn(AndroidOnly::class)
-    private fun armExactAlarm(
-        alarmManager: AlarmManager,
-        id: String,
-        atEpochMillis: Long,
-        pendingIntent: PendingIntent
-    ): ScheduleResult = try {
-        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atEpochMillis, pendingIntent)
-        ScheduleResult.ACCEPTED
-    } catch (e: Exception) {
-        Logger.e(LogTags.ALARM, "AlarmManager refused exact alarm '$id' — rolling back stored metadata", e)
-        AlarmStore.remove(context, id)
-        cancelAlarmManagerPendingIntent(id)
-        ScheduleResult.REJECTED_OS_POLICY
-    }
 
     private fun buildOneTimeWorkRequest(
         id: String,
@@ -743,11 +629,7 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
             .setConstraints(wmConstraints)
             .setInputData(payload)
-            .setBackoffCriteria(
-                workData.backoffPolicy(constraints),
-                workData.backoffDelayMs(constraints),
-                TimeUnit.MILLISECONDS
-            )
+            .applyBackoff(constraints)
             .addTag(TAG_KMP_TASK)
             .addTag("type-$taskType")
             .addTag("id-$id")
@@ -770,6 +652,35 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
 
         return builder.build()
     }
+
+    /**
+     * Applies the backoff policy of a task — unless the task waits for an idle device.
+     *
+     * **Why the exception.** WorkManager does not support the combination of a backoff
+     * policy and a device-idle constraint: `OneTimeWorkRequest.Builder.build()` (and its
+     * periodic twin) throws `IllegalArgumentException("Cannot set backoff criteria on an
+     * idle mode job")` when the request carries both. The library attached a backoff
+     * policy to *every* request it built, so a task with [SystemConstraint.DEVICE_IDLE] was
+     * rejected outright — a perfectly valid request that the OS would have accepted.
+     *
+     * The idle constraint itself is untouched: it is still part of the WorkManager
+     * constraints (see `NativeWorkDataBuilder.buildConstraints`), only the backoff is left
+     * out. A request without [SystemConstraint.DEVICE_IDLE] keeps its policy, its delay
+     * and its jitter exactly as before.
+     *
+     * `internal` and not `private` so that a unit test can drive this decision through the
+     * real builder instead of through the source text of this file.
+     */
+    internal fun <B : WorkRequest.Builder<B, *>> B.applyBackoff(constraints: Constraints): B =
+        if (SystemConstraint.DEVICE_IDLE in constraints.systemConstraints) {
+            this
+        } else {
+            setBackoffCriteria(
+                workData.backoffPolicy(constraints),
+                workData.backoffDelayMs(constraints),
+                TimeUnit.MILLISECONDS
+            )
+        }
 
     /**
      * `TaskPriority.kt`'s KDoc documents `CRITICAL`/`HIGH` -> `setExpedited()`, `NORMAL`/`LOW` ->
@@ -844,16 +755,17 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         // part of the task and a cancel has to reach them too. The pending follow-up is
         // dropped with them - a cancelled task must not run once more.
         workManager.cancelUniqueWork(NativeExecutionWork.executionWorkName(id))
-        AlarmStore.remove(context, id)
-        // Also cancel the actual PendingIntent from AlarmManager.
-        // AlarmStore.remove() only removes the SharedPreferences metadata — the alarm
-        // would still fire without this call.
-        cancelAlarmManagerPendingIntent(id)
-        // Free the overflow `cacheDir/kmp_input_*.json` file (if any) that was associated
-        // with this task. Pre-fix the file lingered until the 24 h sweep ran;
-        // schedule-then-cancel-heavy workloads (e.g. user spamming draft saves) leaked
-        // megabytes into cacheDir. v2.5 QA fix.
-        OverflowFileRegistry.consumeAndDelete(context, id)
+        // The metadata AND the PendingIntent of the alarm, under the lock the
+        // reconciliation uses: a reconciliation that is running at this moment must not
+        // re-create the alarm from an older snapshot of the store.
+        //
+        // The overflow `cacheDir/kmp_input_*.json` file of the task is released with them.
+        // Pre-fix the file lingered until the 24 h sweep ran; schedule-then-cancel-heavy
+        // workloads (e.g. user spamming draft saves) leaked megabytes into cacheDir.
+        // v2.5 QA fix. The file is released only when the registration is really gone — a
+        // cancellation that FAILED means the alarm may still be armed, and an armed alarm
+        // whose input file is gone would run without its input.
+        ExactAlarms.cancel(context, id, getAlarmReceiverClass())
         // `id` may also be a chainId (cancel() serves both standalone tasks and chains —
         // both are enqueued as WorkManager unique work under this same id). Chain steps
         // register their overflow files under a derived per-step key (see createWorkRequest),
@@ -896,32 +808,6 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             task.immediateSupported && task.workerClassName == workerClassName
         }
         workManager.cancelAllWorkByTag("worker-$workerClassName")
-    }
-
-    /**
-     * Cancels the AlarmManager PendingIntent for the given task ID.
-     * Uses FLAG_NO_CREATE to look up the existing PendingIntent without creating a new one.
-     * Safe to call even if no alarm was ever scheduled for this ID.
-     */
-    private fun cancelAlarmManagerPendingIntent(id: String) {
-        val receiverClass = getAlarmReceiverClass() ?: return
-        try {
-            val intent = Intent(context, receiverClass).apply {
-                putExtra(AlarmReceiver.EXTRA_TASK_ID, id)
-            }
-            val existingPi = PendingIntent.getBroadcast(
-                context, taskIdToRequestCode(id), intent,
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-            )
-            if (existingPi != null) {
-                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                alarmManager.cancel(existingPi)
-                existingPi.cancel()
-                Logger.d(LogTags.ALARM, "Cancelled AlarmManager PendingIntent for '$id'")
-            }
-        } catch (e: Exception) {
-            Logger.w(LogTags.ALARM, "Failed to cancel AlarmManager PendingIntent for '$id': ${e.message}")
-        }
     }
 
     override fun cancelAll() {
@@ -1107,5 +993,4 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
         }
     }
 
-    private fun taskIdToRequestCode(id: String): Int = PendingIntentCodes.forTaskId(id)
 }

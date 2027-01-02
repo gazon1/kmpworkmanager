@@ -9,8 +9,6 @@ import dev.brewkits.kmpworkmanager.background.domain.TaskTrigger
 import dev.brewkits.kmpworkmanager.utils.BackoffJitter
 import dev.brewkits.kmpworkmanager.utils.LogTags
 import dev.brewkits.kmpworkmanager.utils.Logger
-import java.io.IOException
-import java.util.UUID
 
 /**
  * The WorkManager payload of the tasks: the data of a work request, its constraints and its
@@ -218,16 +216,10 @@ internal class NativeWorkDataBuilder(private val context: Context) {
      * of the same task.
      */
     private fun spillToDisk(overflowKey: String, inputJson: String, builder: Data.Builder): Data {
-        val tempFile = java.io.File(context.cacheDir, "kmp_input_" + UUID.randomUUID() + ".json")
-        try {
-            tempFile.bufferedWriter().use { it.write(inputJson) }
-            // Register so cancel(taskId) can find and delete this file. v2.5 QA fix -
-            // previously the file leaked until the 24 h sweep ran.
-            OverflowFileRegistry.register(context, overflowKey, tempFile.absolutePath)
-            return builder.putString(NativeTaskScheduler.KEY_INPUT_JSON_FILE, tempFile.absolutePath).build()
-        } catch (e: IOException) {
-            Logger.e(LogTags.SCHEDULER, "Failed to spill overflow JSON to cacheDir", e)
-            throw IllegalArgumentException("JSON too large and failed to spill to disk", e)
-        }
+        // Register so cancel(taskId) can find and delete this file. v2.5 QA fix -
+        // previously the file leaked until the 24 h sweep ran.
+        val path = OverflowFileRegistry.spill(context, overflowKey, inputJson)
+            ?: throw IllegalArgumentException("JSON too large and failed to spill to disk")
+        return builder.putString(NativeTaskScheduler.KEY_INPUT_JSON_FILE, path).build()
     }
 }

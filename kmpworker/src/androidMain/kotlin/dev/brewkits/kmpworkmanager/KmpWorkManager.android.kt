@@ -17,6 +17,8 @@ import androidx.work.Configuration
 import androidx.work.DelegatingWorkerFactory
 import androidx.work.WorkManager
 import dev.brewkits.kmpworkmanager.background.data.AlarmStore
+import dev.brewkits.kmpworkmanager.background.data.DefaultAlarmReceiver
+import dev.brewkits.kmpworkmanager.background.data.ExactAlarms
 import dev.brewkits.kmpworkmanager.background.data.KmpWorkerFactory
 import dev.brewkits.kmpworkmanager.background.data.NativeTaskScheduler
 import dev.brewkits.kmpworkmanager.background.domain.AndroidWorkerFactory
@@ -218,6 +220,22 @@ internal object KmpWorkManagerAndroid {
             // when no workers are running yet, so there's no risk of racing with an active worker.
             cleanupStaleOverflowFiles(created, context)
 
+            // Reconcile the persisted exact alarms with AlarmManager.
+            //
+            // AlarmManager forgets its alarms at a reboot AND at a force stop of the app,
+            // and the app only learns about a force stop when it is started again — which
+            // is exactly here. The metadata of the alarms survives in the AlarmStore, so
+            // this is where the alarms that are still to come are armed again.
+            //
+            // The reconciliation runs on the IO dispatcher: it reads the store and talks to
+            // AlarmManager, and `initialize()` is documented to be called from
+            // `Application.onCreate()` on the main thread. The ORDERING guarantee is:
+            // the initialization itself is complete before the reconciliation starts, and
+            // the reconciliation is idempotent — a later trigger (the boot receiver, the
+            // permission-changed receiver) that runs before it finishes finds the same
+            // state and arms nothing twice.
+            reconcilePersistedExactAlarms(created, context)
+
             Logger.i("KmpWorkManager", "✅ Initialized (no DI framework required)")
         }
     }
@@ -275,6 +293,26 @@ internal object KmpWorkManagerAndroid {
                 }
             } catch (e: Exception) {
                 Logger.w("KmpWorkManager", "Error cleaning up stale overflow files", e)
+            }
+        }
+    }
+
+    /**
+     * Arms the persisted exact alarms that AlarmManager has forgotten.
+     *
+     * See [ExactAlarms.reconcile] for what the reconciliation does — in particular for the
+     * policy of an overdue alarm and for the fact that a missing permission never deletes
+     * a valid record.
+     */
+    private fun reconcilePersistedExactAlarms(registry: AndroidServiceRegistry, context: Context) {
+        registry.cleanupScope.launch {
+            try {
+                ExactAlarms.reconcile(context, DefaultAlarmReceiver::class.java)
+            } catch (e: Exception) {
+                // A failure to restore the alarms must not take the app down: the tasks
+                // stay persisted and the next trigger (a start, a boot, the permission
+                // grant) tries again.
+                Logger.w("KmpWorkManager", "Failed to reconcile the persisted exact alarms", e)
             }
         }
     }
