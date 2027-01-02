@@ -10,6 +10,26 @@ import dev.brewkits.kmpworkmanager.utils.Logger
 import java.util.UUID
 
 /**
+ * The outcome of cancelling the registration of an exact alarm.
+ *
+ * The distinction matters: a cancellation that **failed** is not a cancellation. The
+ * registration may still be armed, and the caller decides on the record of the alarm — a
+ * record that is removed while its alarm is still armed would leave the alarm without the
+ * data the library needs to run the task.
+ */
+internal enum class AlarmCancellation {
+
+    /** No registration was found — the normal outcome of a repeated cancellation. */
+    NOT_REGISTERED,
+
+    /** A registration was found and cancelled. */
+    CANCELLED,
+
+    /** The cancellation failed with an exception — a registration may still be armed. */
+    FAILED,
+}
+
+/**
  * The one place where the persisted exact alarms and the alarms of AlarmManager are brought
  * in line (issue #82).
  *
@@ -232,14 +252,21 @@ internal object ExactAlarms {
             receiverClass
         ) ?: return false
 
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            PendingIntentCodes.forTaskId(metadata.id),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         return try {
+            // The whole arming is one guarded operation: the creation of the PendingIntent
+            // is part of it. A failure of the creation used to escape the try block and
+            // travel out of the scheduler, which left the caller without a result and the
+            // store with a record of an alarm that was never registered.
+            //
+            // There is no suspending code in this path, so a CancellationException cannot
+            // occur here — the catch is limited to Exception on purpose.
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                PendingIntentCodes.forTaskId(metadata.id),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
             val alarmManager = alarmManager(context)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setExactAndAllowWhileIdle(
@@ -277,17 +304,37 @@ internal object ExactAlarms {
      * The registration is cancelled **before** the record is removed: a record must never
      * claim an alarm that is still armed, and a cancellation that failed to find the
      * registration must not pretend that the alarm is gone.
+     *
+     * A cancellation that **failed** is not a cancellation: the record stays, because the
+     * registration may still be armed, and an armed alarm without its record would fire
+     * without the data the library needs to run the task. The record is recoverable — the
+     * reconciliation restores it at the next start of the app.
+     *
+     * @return the outcome of the cancellation.
      */
-    fun cancel(context: Context, id: String, receiverClass: Class<out AlarmReceiver>?) =
+    fun cancel(
+        context: Context,
+        id: String,
+        receiverClass: Class<out AlarmReceiver>?
+    ): AlarmCancellation =
         synchronized(lock) {
             val metadata = AlarmStore.find(context, id)
-            cancelRegisteredPendingIntents(
+            val outcome = cancelRegisteredPendingIntents(
                 context,
                 id,
                 storedReceiverClassName = metadata?.receiverClassName,
                 receiverClass = receiverClass
             )
-            AlarmStore.remove(context, id)
+            if (outcome == AlarmCancellation.FAILED) {
+                Logger.e(
+                    LogTags.ALARM,
+                    "The registration of alarm '$id' could not be cancelled — the record is kept, " +
+                        "the alarm may still be armed."
+                )
+            } else {
+                AlarmStore.remove(context, id)
+            }
+            outcome
         }
 
     /**
@@ -308,6 +355,11 @@ internal object ExactAlarms {
      * loaded any more, and the registration of that receiver still has to be found. The
      * component of the lookup intent is the one the registration was created with — the
      * package of the app and the name of the receiver class.
+     *
+     * A failure is **not** swallowed into a success: the caller has to know that a
+     * registration may still be armed, because it decides on the record of the alarm.
+     *
+     * @return the outcome of the cancellation.
      */
     @Suppress("TooGenericExceptionCaught") // The exact type varies by API level and OEM.
     fun cancelRegisteredPendingIntents(
@@ -315,11 +367,13 @@ internal object ExactAlarms {
         id: String,
         storedReceiverClassName: String? = null,
         receiverClass: Class<out AlarmReceiver>? = null
-    ) {
+    ): AlarmCancellation {
         val candidates = LinkedHashSet<String>()
         storedReceiverClassName?.let { candidates.add(it) }
         receiverClass?.let { candidates.add(it.name) }
         candidates.add(DefaultAlarmReceiver::class.java.name)
+        var cancelled = false
+        var failed = false
         for (candidate in candidates) {
             try {
                 // The component of the registration is the package of the context (the app)
@@ -339,11 +393,23 @@ internal object ExactAlarms {
                 if (existing != null) {
                     alarmManager(context).cancel(existing)
                     existing.cancel()
+                    cancelled = true
                     Logger.d(LogTags.ALARM, "Cancelled AlarmManager PendingIntent for '$id'")
                 }
             } catch (e: Exception) {
-                Logger.w(LogTags.ALARM, "Failed to cancel AlarmManager PendingIntent for '$id'", e)
+                // The registration may still be armed — the caller has to know that.
+                failed = true
+                Logger.w(
+                    LogTags.ALARM,
+                    "Failed to cancel AlarmManager PendingIntent for '$id' — it may still be armed",
+                    e
+                )
             }
+        }
+        return when {
+            failed -> AlarmCancellation.FAILED
+            cancelled -> AlarmCancellation.CANCELLED
+            else -> AlarmCancellation.NOT_REGISTERED
         }
     }
 

@@ -1,6 +1,7 @@
 package dev.brewkits.kmpworkmanager.background.data
 
 import android.app.AlarmManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -24,6 +25,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAlarmManager
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -84,6 +87,7 @@ class ExactAlarmReconciliationTest {
     @Before
     fun setUp() {
         ShadowAlarmManager.reset()
+        FailingCancellationShadow.failNextCancellation = false
         // The exact-alarm permission is granted unless a test says otherwise. The flag is a
         // static of the shadow, so it has to be set for every test explicitly.
         ShadowAlarmManager.setCanScheduleExactAlarms(true)
@@ -1291,5 +1295,313 @@ class ExactAlarmReconciliationTest {
         assertEquals(1, restored, "the alarm must still reach a receiver")
         val intent = Shadows.shadowOf(scheduledAlarms().single().operation).savedIntent
         assertEquals(DefaultAlarmReceiver::class.java.name, intent.component?.className)
+    }
+
+    // ---- the failures of the operations against AlarmManager ---------------------------
+
+    /**
+     * The system refuses the cancellation of a registration.
+     *
+     * A cancellation that failed is not a cancellation: the registration may still be
+     * armed, so the record of the alarm has to survive it.
+     *
+     * The flag is needed because the shadow of the alarm manager drops the previous
+     * registration of the same PendingIntent when a new alarm is set — the failure has
+     * to hit the cancellation of the scheduler, not that one.
+     */
+    @Implements(AlarmManager::class)
+    class FailingCancellationShadow : ShadowAlarmManager() {
+        companion object {
+            /** The next cancellation of a registration fails. */
+            @JvmStatic
+            var failNextCancellation: Boolean = false
+        }
+
+        @Implementation
+        protected override fun cancel(operation: PendingIntent?) {
+            if (failNextCancellation) {
+                failNextCancellation = false
+                throw IllegalStateException("the system refused the cancellation")
+            }
+            super.cancel(operation)
+        }
+    }
+
+    /**
+     * The system refuses the registration of an alarm.
+     *
+     * The rollback of the refused alarm can still cancel the registration — the record is
+     * removed again.
+     */
+    @Implements(AlarmManager::class)
+    class FailingRegistrationShadow : ShadowAlarmManager() {
+        @Implementation
+        protected override fun setExactAndAllowWhileIdle(
+            type: Int,
+            triggerAtTime: Long,
+            operation: PendingIntent?
+        ) {
+            throw IllegalStateException("the system refused the registration")
+        }
+    }
+
+    /**
+     * The system refuses the registration of an alarm **and** the rollback cannot cancel
+     * the registration either.
+     *
+     * The record survives then: the alarm may still be armed, and a record is recoverable
+     * — the reconciliation restores the alarm at the next start of the app.
+     */
+    @Implements(AlarmManager::class)
+    class FailingRegistrationAndCancellationShadow : ShadowAlarmManager() {
+        private var cancellationFails = false
+
+        @Implementation
+        protected override fun setExactAndAllowWhileIdle(
+            type: Int,
+            triggerAtTime: Long,
+            operation: PendingIntent?
+        ) {
+            // The registration is refused — and the rollback cannot cancel it either.
+            cancellationFails = true
+            throw IllegalStateException("the system refused the registration")
+        }
+
+        @Implementation
+        protected override fun cancel(operation: PendingIntent?) {
+            if (cancellationFails) {
+                cancellationFails = false
+                throw IllegalStateException("the system refused the cancellation")
+            }
+            super.cancel(operation)
+        }
+    }
+
+    /**
+     * The system refuses the creation of the PendingIntent.
+     *
+     * The lookup of an existing registration still answers "there is none" — only the
+     * creation of a new one fails.
+     */
+    @Implements(PendingIntent::class)
+    class FailingPendingIntentShadow {
+        companion object {
+            @JvmStatic
+            @Implementation
+            fun getBroadcast(
+                context: Context?,
+                requestCode: Int,
+                intent: Intent?,
+                flags: Int
+            ): PendingIntent? {
+                if (flags and PendingIntent.FLAG_NO_CREATE != 0) return null
+                throw IllegalStateException("the system refused the creation of the PendingIntent")
+            }
+        }
+    }
+
+    /**
+     * A cancellation that failed must not remove the record of the alarm.
+     *
+     * The registration may still be armed: a record that is removed anyway would leave an
+     * alarm that fires without the data of its task.
+     */
+    @Test
+    @Config(shadows = [FailingCancellationShadow::class])
+    fun aFailedCancellationDoesNotRemoveTheRecordOfTheAlarm() {
+        val id = "task-failed-cancel"
+        val at = futureIn()
+        val record = metadata(id = id, atEpochMillis = at, worker = "com.example.OldWorker")
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+        assertEquals(1, scheduledAlarms().size, "precondition: exactly one registration")
+
+        val scheduler = newScheduler(context)
+        FailingCancellationShadow.failNextCancellation = true
+        scheduler.cancel(id)
+
+        val kept = AlarmStore.find(context, id)
+        assertNotNull(
+            kept,
+            "a failed cancellation must not remove the record — the registration may still be armed"
+        )
+        assertEquals(at, kept.atEpochMillis, "the record must be the one of the registered alarm")
+        assertEquals("com.example.OldWorker", kept.workerClassName)
+        assertEquals(
+            1,
+            scheduledAlarms().size,
+            "the registration is still armed — the cancellation failed, nothing was cancelled"
+        )
+    }
+
+    /**
+     * A replacement whose previous registration cannot be cancelled is refused.
+     *
+     * The previous alarm stays as it is: its record describes the alarm that is still
+     * armed, and no second alarm is created next to it.
+     */
+    @Test
+    @Config(shadows = [FailingCancellationShadow::class])
+    fun aFailedCancellationOfThePreviousRegistrationRefusesTheReplacement() {
+        val id = "task-failed-replace"
+        val old = futureIn(hours = 1)
+        val record = metadata(id = id, atEpochMillis = old, worker = "com.example.OldWorker")
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+        assertEquals(1, scheduledAlarms().size, "precondition: exactly one registration")
+
+        val scheduler = newScheduler(context)
+        FailingCancellationShadow.failNextCancellation = true
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn(hours = 5)),
+                workerClassName = "com.example.NewWorker",
+                inputJson = "{\"v\":2}",
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result, "the replacement must be refused")
+        val kept = AlarmStore.find(context, id)
+        assertNotNull(kept, "the record of the previous alarm must survive the refused replacement")
+        assertEquals(old, kept.atEpochMillis, "the record must be the one of the previous alarm")
+        assertEquals("com.example.OldWorker", kept.workerClassName, "the worker must be the previous one")
+        assertEquals(
+            1,
+            scheduledAlarms().size,
+            "the previous registration must survive — a second alarm must not be created"
+        )
+        assertEquals(
+            old,
+            scheduledAlarms().single().triggerAtMs,
+            "the previous trigger time must survive the refused replacement"
+        )
+    }
+
+    /** A cancellation without a registration is the normal, idempotent case. */
+    @Test
+    fun aCancellationWithoutARegistrationRemovesTheRecord() {
+        val id = "task-cancel-without-registration"
+        persist(metadata(id = id, atEpochMillis = futureIn()))
+        assertTrue(scheduledAlarms().isEmpty(), "precondition: AlarmManager has no registration")
+
+        val scheduler = newScheduler(context)
+        scheduler.cancel(id)
+
+        assertNull(AlarmStore.find(context, id), "a cancellation without a registration removes the record")
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may appear out of a cancellation")
+    }
+
+    /** A second cancellation after a successful one is safe and changes nothing. */
+    @Test
+    fun aRepeatedCancelAfterASuccessfulCancellationIsSafe() {
+        val id = "task-cancel-twice"
+        val record = metadata(id = id, atEpochMillis = futureIn())
+        persist(record)
+        assertTrue(
+            ExactAlarms.arm(context, record, DefaultAlarmReceiver::class.java),
+            "precondition: the alarm is registered in AlarmManager"
+        )
+
+        val scheduler = newScheduler(context)
+        scheduler.cancel(id)
+        scheduler.cancel(id)
+
+        assertNull(AlarmStore.find(context, id), "the record must be gone")
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may survive the cancellation")
+    }
+
+    /**
+     * The creation of the PendingIntent fails: the failure is reported, not thrown, and it
+     * leaves no registration and no record behind.
+     */
+    @Test
+    @Config(shadows = [FailingPendingIntentShadow::class])
+    fun aFailedCreationOfThePendingIntentLeavesNoUncontrolledState() {
+        val id = "task-failed-creation"
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.NewWorker",
+                inputJson = null,
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(
+            ScheduleResult.REJECTED_OS_POLICY,
+            result,
+            "the failure of the creation must be reported as a result, not thrown out of the scheduler"
+        )
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may survive the failed creation")
+        assertNull(AlarmStore.find(context, id), "no record may survive the failed creation")
+    }
+
+    /**
+     * The registration of the new alarm is refused: the rollback removes the record again,
+     * so the store does not claim an alarm that AlarmManager does not hold.
+     */
+    @Test
+    @Config(shadows = [FailingRegistrationShadow::class])
+    fun aFailedRegistrationOfTheNewAlarmLeavesNoPhantomRecord() {
+        val id = "task-failed-registration"
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = futureIn()),
+                workerClassName = "com.example.NewWorker",
+                inputJson = null,
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result, "the refused alarm must be reported")
+        assertTrue(scheduledAlarms().isEmpty(), "no registration may survive the refused registration")
+        assertNull(
+            AlarmStore.find(context, id),
+            "the record of the refused alarm must be rolled back — the store must not claim an alarm"
+        )
+    }
+
+    /**
+     * The registration is refused **and** the rollback cannot cancel the registration: the
+     * record survives, because the alarm may still be armed — and a record is recoverable,
+     * the reconciliation restores the alarm at the next start of the app.
+     */
+    @Test
+    @Config(shadows = [FailingRegistrationAndCancellationShadow::class])
+    fun aFailedRollbackKeepsTheRecordSoThatTheReconciliationCanRestoreTheAlarm() {
+        val id = "task-failed-rollback"
+        val at = futureIn()
+        val scheduler = newScheduler(context)
+
+        val result = runBlocking {
+            scheduler.enqueue(
+                id = id,
+                trigger = TaskTrigger.Exact(atEpochMillis = at),
+                workerClassName = "com.example.NewWorker",
+                inputJson = null,
+                policy = ExistingPolicy.REPLACE
+            )
+        }
+
+        assertEquals(ScheduleResult.REJECTED_OS_POLICY, result, "the refused alarm must be reported")
+        assertTrue(scheduledAlarms().isEmpty(), "the registration itself was refused")
+        assertNotNull(
+            AlarmStore.find(context, id),
+            "the record must survive a rollback that could not cancel the registration"
+        )
     }
 }

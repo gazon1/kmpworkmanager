@@ -683,12 +683,25 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
             // alive — the old alarm would fire next to the new one, with a trigger time that
             // was replaced long ago. The previous record is read before it is overwritten.
             val previous = AlarmStore.find(context, id)
-            ExactAlarms.cancelRegisteredPendingIntents(
+            val cancellation = ExactAlarms.cancelRegisteredPendingIntents(
                 context,
                 id,
                 storedReceiverClassName = previous?.receiverClassName,
                 receiverClass = receiverClass
             )
+            if (cancellation == AlarmCancellation.FAILED) {
+                // The previous registration may still be armed. A new registration on top of
+                // it would leave two alarms for one logical task, and the old one would
+                // fire with the trigger time that was replaced long ago. The record of the
+                // previous alarm stays as it is: the alarm that is still registered keeps
+                // the data it needs, and the reconciliation restores it at the next start.
+                Logger.e(
+                    LogTags.ALARM,
+                    "The registration of the previous alarm '$id' could not be cancelled — " +
+                        "the replacement is refused and the previous record is kept."
+                )
+                return@synchronized ScheduleResult.REJECTED_OS_POLICY
+            }
 
             // Save BEFORE arming, on purpose: the alarm can fire the instant it is set, and
             // AlarmReceiver/AlarmBootReceiver need the metadata to already be there. The cost of
@@ -708,13 +721,26 @@ open class NativeTaskScheduler(private val context: Context) : BackgroundTaskSch
                 // otherwise honour the phantom forever and silently swallow every later
                 // attempt to schedule the same id.
                 Logger.e(LogTags.ALARM, "AlarmManager refused exact alarm '$id' — rolling back stored metadata")
-                AlarmStore.remove(context, id)
-                ExactAlarms.cancelRegisteredPendingIntents(
+                val rollback = ExactAlarms.cancelRegisteredPendingIntents(
                     context,
                     id,
                     storedReceiverClassName = metadata.receiverClassName,
                     receiverClass = receiverClass
                 )
+                if (rollback == AlarmCancellation.FAILED) {
+                    // The registration of the refused alarm could not be cancelled: it may
+                    // still be armed, so the record has to survive. An armed alarm without
+                    // its record would fire without the data of the task — the record, on the
+                    // other hand, is recoverable: the reconciliation restores the alarm at
+                    // the next start of the app.
+                    Logger.e(
+                        LogTags.ALARM,
+                        "The registration of the refused alarm '$id' could not be cancelled — " +
+                            "the record is kept, the alarm may still be armed."
+                    )
+                } else {
+                    AlarmStore.remove(context, id)
+                }
                 ScheduleResult.REJECTED_OS_POLICY
             }
         }
